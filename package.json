@@ -1,6 +1,6 @@
 {
   "name": "kav-ai-agentic",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -13,5 +13,5 @@
   "engines": {
     "node": ">=20"
   },
-  "description": "Kav AI Agentic v4.0: Multi-Step Hebrew Voice AI Agent with Persistent Audio IDs, Background Tzintuk Tasks, Reasoning Models, DOCX/ZIP Mailer & Smart Media Player for Yemot HaMashiach"
+  "description": "Kav AI Agentic v5.0: Hebrew voice agent for Yemot HaMashiach with full-song search, resumable personal player, Google Cloud TTS, Flash-Lite models, background tasks and DOCX/ZIP mailer"
 }

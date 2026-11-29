@@ -93,7 +93,9 @@ function createZipBuffer(entries) {
 // 2. מחולל מסמכי Microsoft Word (.docx) תקני עם עברית מלאה מימין לשמאל (RTL)
 // ============================================================================
 function escXml(s) {
-  return String(s || '')
+  return String(s ?? '')
+    // תווי בקרה אסורים ב-XML והיו משחיתים את קובץ הוורד
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -337,7 +339,7 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
 <body dir="rtl" style="margin:0;padding:24px 12px;background-color:#f1f5f9;font-family:'Segoe UI',Arial,Helvetica,sans-serif;direction:rtl;text-align:right;">
   <div dir="rtl" style="max-width:720px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 20px rgba(15,23,42,0.08);border:1px solid #e2e8f0;">
     <div style="background:linear-gradient(135deg,#1e3a8a 0%,#2563eb 60%,#0ea5e9 100%);padding:24px 28px;color:#ffffff;">
-      <div style="font-size:12px;opacity:0.9;margin-bottom:6px;letter-spacing:0.4px;">${escXml(badgeText || 'קו AI החכם • תהילה גרסה 4.0')}</div>
+      <div style="font-size:12px;opacity:0.9;margin-bottom:6px;letter-spacing:0.4px;">${escXml(badgeText || 'קו AI החכם • תהילה גרסה 5.0')}</div>
       <h1 style="margin:0;font-size:22px;font-weight:700;line-height:1.4;color:#ffffff;">${escXml(subject || 'סיכום ומסמכים מקו AI')}</h1>
     </div>
     <div style="padding:26px 28px;direction:rtl;text-align:right;">
@@ -358,6 +360,9 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
 function normalizeSpokenEmailInput(raw) {
   if (!raw) return '';
   let s = String(raw).trim().toLowerCase();
+  // כתובת שכבר כתובה בשלמותה נלקחת כמות שהיא, בלי להדביק אליה מילים סמוכות
+  const whole = /(?:^|[\s<(:"'])([a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})(?=$|[\s>),;"'!?]|\.(?:\s|$))/.exec(s);
+  if (whole) return whole[1];
   s = s
     .replace(/\s*שטרודל\s*|\s*כרוכית\s*|\s+at\s+/gi, '@')
     .replace(/\s*נקודה\s*|\s+dot\s+/gi, '.')
