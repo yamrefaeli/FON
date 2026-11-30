@@ -588,8 +588,9 @@ async function findSoundCloudFullSongs(searchQueries, names, songTitle, limit = 
     else if (allMatchNames.some(n => nameMatches(hay, n)) && (!songTitle || nameMatches(hay, songTitle) || uniqQueries.some(q => nameMatches(hay, q)))) score = 3;
     else if (uniqQueries.some(q => nameMatches(hay, q))) score = 2;
     else if (names.some(n => nameMatches(hay, n)) || (songTitle && nameMatches(hay, songTitle))) score = 1;
-    // העדפה לשירים מקוריים על פני רמיקסים ארוכים כשלא ביקשו רמיקס
-    if (!/רמיקס|remix/i.test(songTitle || '') && /remix|רמיקס/i.test(item.title)) score -= 0.5;
+    // העדפה חזקה לגרסה המקורית על פני רמיקס/קאבר כשלא ביקשו אותם במפורש
+    if (!/רמיקס|remix/i.test(songTitle || '') && /remix|רמיקס|bootleg|edit/i.test(item.title)) score -= 1.5;
+    if (!/קאבר|cover/i.test(songTitle || '') && /cover|קאבר/i.test(item.title)) score -= 1.0;
     return { ...item, score };
   }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
 
@@ -1380,14 +1381,13 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   const failed = new Set();
   const succeeded = new Set();
 
-  // חיפוש מקבילי באתרי המוזיקה + Apple Music metadata (שמספק גם כתיב רשמי באנגלית כמו Unicorn!) + SoundCloud + YouTube
+  // שלב 1 מהיר (~2 שניות): אתרי המוזיקה + Apple Music metadata + SoundCloud במקביל!
   const commercialPromise = findCommercialReleases(names.length ? names : [songTitle], names.length ? songTitle : '');
 
   const scPromise = (async () => {
     const baseQ = [...(names.length ? [names[0]] : []), songTitle].filter(Boolean).join(' ').trim();
     const scQueries = [baseQ];
     for (const al of names.slice(1, 3)) scQueries.push([al, songTitle].filter(Boolean).join(' ').trim());
-    // מעשירים בשם השיר והזמר הרשמיים שחזרו מ-Apple Music (למשל "יוניקורן" -> "Noa Kirel Unicorn")!
     try {
       const comm = await commercialPromise;
       if (comm && comm[0]) scQueries.push(`${comm[0].artist} ${comm[0].track}`.trim());
@@ -1396,10 +1396,6 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
     if (list.length) succeeded.add('SoundCloud');
     return list;
   })().catch(() => { failed.add('SoundCloud'); return []; });
-
-  const ytPromise = findYoutubeFullSongs(names, songTitle, limit)
-    .then(list => { if (list.length) succeeded.add('YouTube'); return list; })
-    .catch(() => { failed.add('YouTube'); return []; });
 
   await Promise.all(sites.flatMap(site => terms.map(async term => {
     try {
@@ -1432,21 +1428,30 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   }
 
   const blocked = [];
-  const [siteSongs, scSongs, ytSongs, commercial] = await Promise.all([
+  const [siteSongs, scSongs, commercial] = await Promise.all([
     postsToSongs(uniqueEntries, names, songTitle, blocked),
     scPromise,
-    ytPromise,
     commercialPromise
   ]);
 
-  let songs = [
+  let fastSongs = [
     ...siteSongs,
     ...scSongs,
-    ...ytSongs,
     ...musicStore.tracks.filter(t => matchesRequest(t.title + ' ' + mediaFileName(t.audioUrl), names, songTitle))
   ];
-  songs = sortSongs(songs).slice(0, limit + 4);
-  songs = (await Promise.all(songs.map(probeAudio))).filter(Boolean).slice(0, limit);
+  fastSongs = sortSongs(fastSongs).slice(0, limit + 3);
+  let songs = (await Promise.all(fastSongs.map(probeAudio))).filter(Boolean).slice(0, limit);
+
+  // שלב 2 (גיבוי בלבד כשאין שיר מלא ב-SoundCloud או באתרי המוזיקה): חילוץ מ-YouTube
+  if (!songs.length) {
+    try {
+      const ytSongs = await findYoutubeFullSongs(names, songTitle, limit);
+      if (ytSongs.length) {
+        succeeded.add('YouTube');
+        songs = (await Promise.all(ytSongs.slice(0, limit + 2).map(probeAudio))).filter(Boolean).slice(0, limit);
+      }
+    } catch (e) { failed.add('YouTube'); }
+  }
 
   return {
     status: songs.length ? 'ok' : 'not_found',
