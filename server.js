@@ -50,6 +50,63 @@ const KEYS = keyList(process.env.GEMINI_API_KEYS);
 // איחוד אוטומטי של מפתחות ה-TTS ומפתחות הטקסט למניעת חנק מכסה
 const TTS_KEYS = uniqueList([...keyList(process.env.GEMINI_TTS_KEYS), ...KEYS]);
 const GROQ_KEYS = keyList(process.env.GROQ_API_KEYS);
+const CF_IMAGE_MODEL = String(process.env.CF_IMAGE_MODEL || '').trim() || '@cf/black-forest-labs/flux-1-schnell';
+const CF_ACCOUNTS = (() => {
+  const out = [];
+  const raw = String(process.env.CF_WORKERS_ACCOUNTS || '').trim();
+  if (raw) {
+    if (raw.startsWith('[')) {
+      try {
+        for (const item of JSON.parse(raw)) {
+          const aid = String(item.accountId || item.account_id || '').trim();
+          const tok = String(item.token || item.apiToken || item.api_token || '').trim();
+          if (aid && tok) out.push({ accountId: aid, token: tok });
+        }
+      } catch (e) {}
+    } else {
+      for (const pair of keyList(raw)) {
+        const idx = pair.indexOf(':');
+        if (idx > 0) {
+          const aid = pair.slice(0, idx).trim();
+          const tok = pair.slice(idx + 1).trim();
+          if (aid && tok) out.push({ accountId: aid, token: tok });
+        }
+      }
+    }
+  }
+  const singleAid = String(process.env.CF_ACCOUNT_ID || '').trim();
+  const cfTokens = keyList(process.env.CF_API_TOKENS || process.env.CF_API_TOKEN || '');
+  if (singleAid && cfTokens.length) {
+    for (const tok of cfTokens) {
+      if (!out.some(x => x.accountId === singleAid && x.token === tok)) {
+        out.push({ accountId: singleAid, token: tok });
+      }
+    }
+  }
+  return out;
+})();
+
+const keyCooldownUntil = new Map();
+function markKeyCooldown(key, status) {
+  if (!key) return;
+  const ms = (status === 401 || status === 403 || status === 402) ? 300000 : 60000;
+  keyCooldownUntil.set(key, Date.now() + ms);
+}
+function pickKeyFromPool(list, rotField) {
+  if (!list.length) return null;
+  const now = Date.now();
+  for (let i = 0; i < list.length; i++) {
+    const idx = (rot[rotField] || 0) % list.length;
+    rot[rotField] = (rot[rotField] || 0) + 1;
+    const candidate = list[idx];
+    const id = typeof candidate === 'string' ? candidate : candidate.token;
+    if ((keyCooldownUntil.get(id) || 0) <= now) return candidate;
+  }
+  const idx = (rot[rotField] || 0) % list.length;
+  rot[rotField] = (rot[rotField] || 0) + 1;
+  return list[idx];
+}
+
 const MAPS_KEY = String(process.env.GOOGLE_MAPS_API_KEY || '').trim();
 const SEARCH_KEY = String(process.env.GOOGLE_SEARCH_KEY || MAPS_KEY || KEYS[0] || '').trim();
 const SEARCH_CX = String(process.env.GOOGLE_SEARCH_CX || '').trim();
@@ -846,7 +903,7 @@ async function gem(model, body, deadline, pool, opt) {
   const tries = list.length + (opt.retries === undefined ? 1 : opt.retries);
   let err = model + ' failed', status = 0;
   for (let i = 0; i < tries; i++) {
-    const key = list[rot[pool]++ % list.length];
+    const key = pickKeyFromPool(list, pool);
     try {
       const r = await http(GBASE + model + ':generateContent', {
         method: 'POST',
@@ -860,7 +917,8 @@ async function gem(model, body, deadline, pool, opt) {
       }
       status = r.status;
       err = model + ' ' + r.status + ' ' + (await r.text()).slice(0, 220);
-      if (!RETRY_STATUS.includes(r.status)) break;
+      if (r.status === 429 || r.status === 401 || r.status === 403) markKeyCooldown(key, r.status);
+      if (!RETRY_STATUS.includes(r.status) && r.status !== 401 && r.status !== 403) break;
     } catch (e) {
       if (isBudget(e)) throw e;
       status = 0;
@@ -1426,12 +1484,14 @@ function extractUrlsFromGroqMessage(msg) {
 }
 
 async function singleGroqStaggeredQuery(query, idx, deadline) {
-  // סעיף 3: דירוג שליחה בהפרש של כ-40 אלפיות שנייה + חלוקת עומס בין שני מודלים נפרדים ב-Groq!
+  // סעיף 3: דירוג שליחה בהפרש של כ-40 אלפיות שנייה + רוטציה על כל מפתחות הגיבוי של Groq
   if (idx > 0) await sleep(idx * GROQ_STAGGER_MS);
   if (!GROQ_KEYS.length) return { query, error: 'GROQ_API_KEYS missing' };
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const key = GROQ_KEYS[(rot.groq++) % GROQ_KEYS.length];
+  const maxAttempts = Math.max(3, GROQ_KEYS.length + 1);
+  let lastErr = 'rate_limited_after_retries';
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const key = pickKeyFromPool(GROQ_KEYS, 'groq');
     const model = GROQ_SEARCH_MODELS[(idx + attempt) % GROQ_SEARCH_MODELS.length];
     try {
       const r = await http(GROQ_BASE, {
@@ -1451,11 +1511,15 @@ async function singleGroqStaggeredQuery(query, idx, deadline) {
         })
       }, 20000, deadline);
 
-      if (r.status === 429) {
-        const resetHdr = r.headers.get('x-ratelimit-reset-tokens') || '';
-        const secMatch = /(\d+(?:\.\d+)?)s/.exec(resetHdr);
-        const waitMs = secMatch ? Math.min(4500, Math.ceil(Number(secMatch[1]) * 1000) + 150) : (1200 * (attempt + 1));
-        await sleep(waitMs);
+      if (r.status === 429 || r.status === 401 || r.status === 402 || r.status === 403 || r.status >= 500) {
+        markKeyCooldown(key, r.status);
+        lastErr = 'HTTP ' + r.status;
+        if (r.status === 429 && GROQ_KEYS.length <= 1) {
+          const resetHdr = r.headers.get('x-ratelimit-reset-tokens') || '';
+          const secMatch = /(\d+(?:\.\d+)?)s/.exec(resetHdr);
+          const waitMs = secMatch ? Math.min(4500, Math.ceil(Number(secMatch[1]) * 1000) + 150) : (1200 * (attempt + 1));
+          await sleep(waitMs);
+        }
         continue;
       }
       if (!r.ok) return { query, error: 'HTTP ' + r.status };
@@ -1467,11 +1531,12 @@ async function singleGroqStaggeredQuery(query, idx, deadline) {
       return { query, model_used: model, result: text || 'אין תוצאות', urls };
     } catch (e) {
       if (isBudget(e)) throw e;
-      if (attempt === 2) return { query, error: e.message };
-      await sleep(500);
+      lastErr = e.message;
+      if (attempt === maxAttempts - 1) return { query, error: lastErr };
+      await sleep(350);
     }
   }
-  return { query, error: 'rate_limited_after_retries' };
+  return { query, error: lastErr };
 }
 
 async function tryGoogleCustomWebSearch(query, deadline) {
@@ -1671,8 +1736,8 @@ async function runDeepReasoningExpert(args, s, deadline) {
   ];
   let lastErr = 'לא ידוע';
   for (const plan of plans) {
-    for (let k = 0; k < Math.min(3, GROQ_KEYS.length); k++) {
-      const key = GROQ_KEYS[rot.groq++ % GROQ_KEYS.length];
+    for (let k = 0; k < Math.max(1, GROQ_KEYS.length); k++) {
+      const key = pickKeyFromPool(GROQ_KEYS, 'groq');
       try {
         const r = await http(GROQ_BASE, {
           method: 'POST',
@@ -1691,7 +1756,10 @@ async function runDeepReasoningExpert(args, s, deadline) {
         }, 60000, deadline);
         if (!r.ok) {
           lastErr = `${plan.model} HTTP ${r.status}`;
-          if (r.status === 429) continue;
+          if (r.status === 429 || r.status === 401 || r.status === 402 || r.status === 403 || r.status >= 500) {
+            markKeyCooldown(key, r.status);
+            continue;
+          }
           break;
         }
         const j = await r.json();
@@ -1873,6 +1941,60 @@ const GEN_IMAGE_DECL = {
   }
 };
 
+async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
+  if (!CF_ACCOUNTS.length) throw new Error('CF_WORKERS_ACCOUNTS missing');
+  const dims = {
+    '1:1': { width: 1024, height: 1024 },
+    '16:9': { width: 1024, height: 576 },
+    '9:16': { width: 576, height: 1024 },
+    '4:3': { width: 1024, height: 768 },
+    '3:4': { width: 768, height: 1024 }
+  }[aspectRatio] || { width: 1024, height: 1024 };
+
+  let lastErr = 'Cloudflare AI failed';
+  for (let i = 0; i < CF_ACCOUNTS.length; i++) {
+    const acc = pickKeyFromPool(CF_ACCOUNTS, 'cf');
+    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acc.accountId)}/ai/run/${CF_IMAGE_MODEL}`;
+    try {
+      const r = await http(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + acc.token, 'User-Agent': CRAWLER_UA },
+        body: JSON.stringify({
+          prompt: String(prompt).slice(0, 1200),
+          width: dims.width,
+          height: dims.height,
+          num_steps: 4
+        })
+      }, 45000, deadline);
+
+      if (!r.ok) {
+        lastErr = `Cloudflare HTTP ${r.status}`;
+        if (r.status === 429 || r.status === 401 || r.status === 403 || r.status >= 500) {
+          markKeyCooldown(acc.token, r.status);
+          continue;
+        }
+        throw new Error(lastErr);
+      }
+
+      const ct = String(r.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        const j = await r.json();
+        const b64 = j && j.result && (j.result.image || j.result.base64);
+        if (!b64) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || 'לא התקבלה תמונה מ-Cloudflare');
+        return { base64: b64, mimeType: 'image/jpeg', ext: 'jpg' };
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length < 1000) throw new Error('קובץ תמונה ריק מ-Cloudflare');
+      const isPng = ct.includes('png');
+      return { base64: buf.toString('base64'), mimeType: isPng ? 'image/png' : 'image/jpeg', ext: isPng ? 'png' : 'jpg' };
+    } catch (e) {
+      if (isBudget(e)) throw e;
+      lastErr = e.message;
+    }
+  }
+  throw new Error(lastErr);
+}
+
 async function generateOneGeminiImage(prompt, aspectRatio, deadline) {
   const j = await gem(IMAGE_MODEL, {
     contents: [{ role: 'user', parts: [{ text: String(prompt).slice(0, 1200) }] }],
@@ -1886,27 +2008,43 @@ async function generateOneGeminiImage(prompt, aspectRatio, deadline) {
 }
 
 async function runGenerateImage(args, s, deadline) {
-  if (!KEYS.length) return { error: 'GEMINI_API_KEYS missing' };
+  if (!CF_ACCOUNTS.length && !KEYS.length) return { error: 'חסרים מפתחות יצירת תמונות (CF_WORKERS_ACCOUNTS או GEMINI_API_KEYS)' };
   const count = Math.min(4, Math.max(1, parseInt(args.count, 10) || 1));
   const validRatios = ['1:1', '16:9', '9:16', '4:3', '3:4'];
   const aspectRatio = validRatios.includes(args.aspect_ratio) ? args.aspect_ratio : '1:1';
   let files = [];
 
-  if (/^imagen-/i.test(IMAGE_MODEL)) {
-    const key = KEYS[rot.text++ % KEYS.length];
-    const r = await http(GBASE + IMAGE_MODEL + ':predict', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ instances: [{ prompt: String(args.prompt).slice(0, 1000) }], parameters: { sampleCount: count, aspectRatio } })
-    }, 45000, deadline);
-    if (!r.ok) throw new Error('שגיאה ביצירת תמונה: ' + r.status);
-    const j = await r.json();
-    files = (j.predictions || []).map((p, idx) => ({ filename: `generated_image_${idx + 1}.png`, base64: p.bytesBase64Encoded, mimeType: p.mimeType || 'image/png' }));
-  } else {
-    const settled = await Promise.allSettled(Array.from({ length: count }, () => generateOneGeminiImage(args.prompt, aspectRatio, deadline)));
+  // 1. עדיפות ראשונה: Cloudflare Workers AI (Flux חינמי עם רוטציית מפתחות/חשבונות)
+  if (CF_ACCOUNTS.length) {
+    const settled = await Promise.allSettled(
+      Array.from({ length: count }, () => generateOneCloudflareImage(args.prompt, aspectRatio, deadline))
+    );
     const okImgs = settled.filter(x => x.status === 'fulfilled').map(x => x.value);
-    if (!okImgs.length) throw new Error(settled[0] && settled[0].reason ? settled[0].reason.message : 'שגיאה ביצירת התמונה');
-    files = okImgs.map((img, idx) => ({ filename: `generated_image_${idx + 1}.${img.ext}`, base64: img.base64, mimeType: img.mimeType }));
+    if (okImgs.length) {
+      files = okImgs.map((img, idx) => ({ filename: `generated_image_${idx + 1}.${img.ext}`, base64: img.base64, mimeType: img.mimeType }));
+    } else if (!KEYS.length) {
+      throw new Error(settled[0] && settled[0].reason ? settled[0].reason.message : 'שגיאה ביצירת התמונה ב-Cloudflare');
+    }
+  }
+
+  // 2. גיבוי (או ראשי כשאין מפתחות Cloudflare): Gemini Image
+  if (!files.length && KEYS.length) {
+    if (/^imagen-/i.test(IMAGE_MODEL)) {
+      const key = pickKeyFromPool(KEYS, 'text');
+      const r = await http(GBASE + IMAGE_MODEL + ':predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ instances: [{ prompt: String(args.prompt).slice(0, 1000) }], parameters: { sampleCount: count, aspectRatio } })
+      }, 45000, deadline);
+      if (!r.ok) throw new Error('שגיאה ביצירת תמונה: ' + r.status);
+      const j = await r.json();
+      files = (j.predictions || []).map((p, idx) => ({ filename: `generated_image_${idx + 1}.png`, base64: p.bytesBase64Encoded, mimeType: p.mimeType || 'image/png' }));
+    } else {
+      const settled = await Promise.allSettled(Array.from({ length: count }, () => generateOneGeminiImage(args.prompt, aspectRatio, deadline)));
+      const okImgs = settled.filter(x => x.status === 'fulfilled').map(x => x.value);
+      if (!okImgs.length) throw new Error(settled[0] && settled[0].reason ? settled[0].reason.message : 'שגיאה ביצירת התמונה');
+      files = okImgs.map((img, idx) => ({ filename: `generated_image_${idx + 1}.${img.ext}`, base64: img.base64, mimeType: img.mimeType }));
+    }
   }
 
   return await dispatchOrRequireEmailConfirmation(s, args.recipient_email, {
