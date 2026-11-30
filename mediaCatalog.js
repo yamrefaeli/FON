@@ -561,15 +561,75 @@ function extractVideosFromYtInitialData(data, limit = 12) {
   return videos;
 }
 
+function parseIsoDurationToSeconds(iso) {
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(String(iso || '').trim());
+  if (!m) return 0;
+  return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0);
+}
+
+function formatDurationSeconds(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (!s) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
 async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
   const q = String(query || '').trim();
   if (!q) return [];
 
-  // 1. חיפוש ישיר ב-YouTube HTML (מהיר ומדויק ביותר בעברית)
+  // 0. עדיפות ראשונה: YouTube Data API v3 הרשמי (מהיר ב-~500ms וללא חסימות ענן)
+  const ytApiKey = String(process.env.YOUTUBE_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '').trim();
+  if (ytApiKey) {
+    try {
+      const maxRes = Math.min(20, Math.max(limit + 5, 10));
+      const su = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&regionCode=IL&relevanceLanguage=he&safeSearch=moderate&maxResults=${maxRes}&q=${encodeURIComponent(q)}&key=${encodeURIComponent(ytApiKey)}`;
+      const sj = JSON.parse(await fetchTextSafe(su, 6500));
+      const items = (sj.items || []).filter(it => it && it.id && it.id.videoId && it.snippet);
+      if (items.length) {
+        const ids = items.map(it => it.id.videoId).join(',');
+        let durMap = {};
+        try {
+          const vu = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(ids)}&key=${encodeURIComponent(ytApiKey)}`;
+          const vj = JSON.parse(await fetchTextSafe(vu, 5500));
+          for (const v of (vj.items || [])) {
+            durMap[v.id] = parseIsoDurationToSeconds(v.contentDetails && v.contentDetails.duration);
+          }
+        } catch (e) {}
+
+        const apiResults = [];
+        for (const it of items) {
+          const vid = it.id.videoId;
+          const title = decodeBasicEntities(it.snippet.title || '');
+          const author = decodeBasicEntities(it.snippet.channelTitle || '');
+          const durationSeconds = durMap[vid] || 0;
+          if (!title || BLOCKED_CONTENT_RE.test(title) || BLOCKED_CONTENT_RE.test(author)) continue;
+          if (minDurationSeconds > 0 && durationSeconds > 0 && durationSeconds < minDurationSeconds) continue;
+          apiResults.push({
+            videoId: vid,
+            title,
+            author,
+            durationText: formatDurationSeconds(durationSeconds),
+            durationSeconds,
+            publishedAtMs: Date.parse(it.snippet.publishedAt || '') || 0,
+            youtubeUrl: `https://www.youtube.com/watch?v=${vid}`
+          });
+          if (apiResults.length >= limit) break;
+        }
+        if (apiResults.length) return apiResults;
+      }
+    } catch (e) {}
+  }
+
+  // 1. גיבוי חיפוש ישיר ב-YouTube HTML
   try {
     const html = await fetchTextSafe(
       `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
-      8500,
+      7500,
       4 * 1024 * 1024,
       { 'User-Agent': BROWSER_UA, 'Accept-Language': 'he-IL,he;q=0.9,en;q=0.8' }
     );
@@ -597,7 +657,7 @@ async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
         videoId: v.videoId,
         title: decodeBasicEntities(v.title),
         author: decodeBasicEntities(v.author || ''),
-        durationText: v.lengthSeconds ? `${Math.floor(v.lengthSeconds / 60)}:${String(v.lengthSeconds % 60).padStart(2, '0')}` : '',
+        durationText: formatDurationSeconds(v.lengthSeconds || 0),
         durationSeconds: v.lengthSeconds || 0,
         youtubeUrl: `https://www.youtube.com/watch?v=${v.videoId}`
       }));
@@ -613,17 +673,23 @@ async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
 async function resolveViaInnertube(videoId) {
   const clients = [
     {
-      clientName: 'IOS',
-      clientVersion: '19.29.1',
-      deviceMake: 'Apple',
-      deviceModel: 'iPhone16,2',
-      ua: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.60.19',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12L',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
     },
     {
-      clientName: 'ANDROID',
-      clientVersion: '19.29.37',
-      androidSdkVersion: 34,
-      ua: 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip'
+      clientName: 'IOS',
+      clientVersion: '19.45.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.1.0.22B83',
+      ua: 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)'
     },
     {
       clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -806,15 +872,18 @@ function getYtDlpCookiesArgs() {
   } catch (e) { return []; }
 }
 
+let ytDlpActiveCount = 0;
 async function resolveViaYtDlp(youtubeUrl) {
+  if (ytDlpActiveCount >= 2) return null; // מניעת עומס CPU על שרת Render חינמי
   const bin = await ensureYtDlpBinary();
   if (!bin) return null;
+  ytDlpActiveCount++;
   try {
     const args = [
       '--no-playlist',
       '--no-warnings',
       '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-      '--extractor-args', 'youtube:player_client=tv,web_embedded,ios,android',
+      '--extractor-args', 'youtube:player_client=android_vr,tv,web_embedded,ios',
       '-g',
       ...getYtDlpCookiesArgs(),
       youtubeUrl
@@ -824,6 +893,8 @@ async function resolveViaYtDlp(youtubeUrl) {
     return firstUrl || null;
   } catch (e) {
     return null;
+  } finally {
+    ytDlpActiveCount--;
   }
 }
 
@@ -843,10 +914,10 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
 
   const canonicalUrl = `https://www.youtube.com/watch?v=${vid}`;
 
-  // שלב 1: yt-dlp (המנוע האמין ביותר בשרתי ענן) או Innertube מהיר
-  let audioUrl = await resolveViaYtDlp(canonicalUrl);
-  if (!audioUrl) audioUrl = await resolveViaInnertube(vid);
+  // שלב 1: Innertube (ANDROID_VR / IOS) ב-HTTP קל ומהיר (ללא עומס CPU)
+  let audioUrl = await resolveViaInnertube(vid);
 
+  // שלב 2: Invidious / Piped ב-HTTP במקביל
   if (!audioUrl) {
     try {
       audioUrl = await Promise.any([
@@ -856,9 +927,11 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
     } catch (e) {}
   }
 
-  if (!audioUrl) {
-    audioUrl = await resolveViaCobalt(canonicalUrl);
-  }
+  // שלב 3: yt-dlp כגיבוי חזק עם הגבלת תהליכים מקביליים
+  if (!audioUrl) audioUrl = await resolveViaYtDlp(canonicalUrl);
+
+  // שלב 4: Cobalt כגיבוי אחרון
+  if (!audioUrl) audioUrl = await resolveViaCobalt(canonicalUrl);
 
   if (audioUrl) {
     resolvedAudioCache.set(vid, { url: audioUrl, expiresAt: Date.now() + 20 * 60000 });
@@ -1083,23 +1156,25 @@ async function findYoutubeFullSongs(names, songTitle, limit = 6) {
     return { v, exact };
   }).sort((a, b) => b.exact - a.exact);
 
-  const topToResolve = scored.slice(0, Math.min(limit + 2, 6));
+  const topToResolve = scored.slice(0, Math.min(limit, 3));
   const resolved = await Promise.allSettled(topToResolve.map(({ v }) => resolveYoutubeAudioUrl(v.youtubeUrl)));
 
   const out = [];
   topToResolve.forEach(({ v, exact }, idx) => {
     const audioUrl = resolved[idx].status === 'fulfilled' ? resolved[idx].value : null;
     if (!audioUrl) return;
+    const pubMs = v.publishedAtMs || (Date.now() - idx * 1000);
     out.push({
       id: 'yt_' + v.videoId,
+      videoId: v.videoId,
       type: 'song',
       title: v.title.slice(0, 150),
       source: v.author ? `יוטיוב - ${v.author}${v.durationText ? ' (' + v.durationText + ')' : ''}` : 'יוטיוב (שיר מלא)',
       pageUrl: v.youtubeUrl,
       youtubeUrl: v.youtubeUrl,
       audioUrl,
-      publishedAt: Date.now() - idx * 1000,
-      publishedHe: v.durationText ? `אורך: ${v.durationText}` : '',
+      publishedAt: pubMs,
+      publishedHe: v.publishedAtMs ? formatDateHe(v.publishedAtMs) : (v.durationText ? `אורך: ${v.durationText}` : ''),
       mediaKind: 'audio',
       downloadAllowed: true,
       albumArticle: false,
@@ -1263,23 +1338,24 @@ async function scrapeFreshMusicTracks() {
     }
   };
   await Promise.allSettled([
-    ...sources.map(async src => collect(parseFeedPosts(await fetchTextSafe(src.url, 9000)), src.name)),
+    ...sources.map(async src => collect(parseFeedPosts(await fetchTextSafe(src.url, 8000)), src.name)),
     ...musicSites().map(async site => collect(await searchSite(site, 'סינגל'), site.name)),
-    ...DEFAULT_ISRAELI_SEED_QUERIES.map(async q => {
+    ...DEFAULT_ISRAELI_SEED_QUERIES.slice(0, 4).map(async q => {
       const vids = await searchYoutubeVideos(q, 1, 60);
       if (!vids[0]) return;
-      const audioUrl = await resolveYoutubeAudioUrl(vids[0].youtubeUrl).catch(() => null);
+      const audioUrl = await resolveViaInnertube(vids[0].videoId).catch(() => null);
       if (audioUrl) {
         found.push({
           id: 'yt_' + vids[0].videoId,
+          videoId: vids[0].videoId,
           type: 'song',
           title: vids[0].title.slice(0, 150),
           source: 'YouTube ישראל (שיר מלא)',
           pageUrl: vids[0].youtubeUrl,
           youtubeUrl: vids[0].youtubeUrl,
           audioUrl,
-          publishedAt: Date.now(),
-          publishedHe: vids[0].durationText ? `אורך: ${vids[0].durationText}` : '',
+          publishedAt: vids[0].publishedAtMs || Date.now(),
+          publishedHe: vids[0].publishedAtMs ? formatDateHe(vids[0].publishedAtMs) : (vids[0].durationText ? `אורך: ${vids[0].durationText}` : ''),
           mediaKind: 'audio',
           downloadAllowed: true,
           albumArticle: false,
