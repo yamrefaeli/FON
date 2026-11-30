@@ -150,9 +150,40 @@ function createRtlDocxBuffer({ title, content }) {
   }
 
   let inCode = false;
+  let tableRows = [];
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const xmlRows = tableRows.map((cells, rIdx) => {
+      const isHeader = rIdx === 0;
+      const xmlCells = cells.map(cell => `<w:tc>
+        <w:tcPr>
+          <w:tcBorders>
+            <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+            <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+            <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+            <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+          </w:tcBorders>
+          ${isHeader ? '<w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/>' : ''}
+          <w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar>
+        </w:tcPr>
+        <w:p>
+          <w:pPr><w:bidi/><w:jc w:val="right"/><w:spacing w:before="40" w:after="40"/></w:pPr>
+          ${buildDocxRuns(isHeader ? `**${cell.replace(/\*\*/g, '')}**` : cell, 21, isHeader ? '1E3A8A' : '1E293B')}
+        </w:p>
+      </w:tc>`).join('');
+      return `<w:tr>${xmlCells}</w:tr>`;
+    }).join('');
+    paragraphs.push(`<w:tbl>
+      <w:tblPr><w:bidiVisual/><w:tblW w:w="5000" w:type="pct"/></w:tblPr>
+      ${xmlRows}
+    </w:tbl>`);
+    tableRows = [];
+  };
+
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith('```')) {
+      flushTable();
       inCode = !inCode;
       continue;
     }
@@ -174,6 +205,13 @@ function createRtlDocxBuffer({ title, content }) {
       continue;
     }
 
+    if (/^\|.+\|$/.test(trimmed)) {
+      const cells = trimmed.slice(1, -1).split('|').map(c => c.trim());
+      if (!cells.every(c => /^[-:\s]+$/.test(c))) tableRows.push(cells);
+      continue;
+    }
+    flushTable();
+
     if (!trimmed) {
       paragraphs.push('<w:p><w:pPr><w:bidi/><w:spacing w:before="60" w:after="60"/></w:pPr></w:p>');
       continue;
@@ -183,6 +221,7 @@ function createRtlDocxBuffer({ title, content }) {
     const h2 = /^##\s+(.+)/.exec(trimmed);
     const h3 = /^###\s+(.+)/.exec(trimmed);
     const bullet = /^[-*•]\s+(.+)/.exec(trimmed);
+    const numbered = /^(\d+)[.)]\s+(.+)/.exec(trimmed);
 
     if (h1 || h2 || h3) {
       const text = (h1 || h2 || h3)[1];
@@ -201,14 +240,16 @@ function createRtlDocxBuffer({ title, content }) {
           <w:t>${escXml(text.replace(/\*\*/g, ''))}</w:t>
         </w:r>
       </w:p>`);
-    } else if (bullet) {
+    } else if (bullet || numbered) {
+      const prefix = numbered ? `${numbered[1]}. ` : '• ';
+      const bodyTxt = numbered ? numbered[2] : bullet[1];
       paragraphs.push(`<w:p>
         <w:pPr>
           <w:bidi/><w:jc w:val="right"/>
           <w:ind w:right="360"/>
           <w:spacing w:before="40" w:after="60"/>
         </w:pPr>
-        ${buildDocxRuns('• ' + bullet[1], 23)}
+        ${buildDocxRuns(prefix + bodyTxt, 23)}
       </w:p>`);
     } else {
       paragraphs.push(`<w:p>
@@ -217,6 +258,7 @@ function createRtlDocxBuffer({ title, content }) {
       </w:p>`);
     }
   }
+  flushTable();
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
