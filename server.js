@@ -5003,6 +5003,11 @@ async function runSelftest() {
       must(tracks.length, 'לא נשאבו סינגלים מאף מקור');
       return { tracks: tracks.length, sources: [...new Set(tracks.map(t => t.source))] };
     }),
+    check('israeli_full_song', true, async () => {
+      const res = await findFullSongs({ artist: 'נועה קירל', aliases: ['Noa Kirel'], title: 'יוניקורן', limit: 2 });
+      must(res.status === 'ok' && res.songs.length > 0, 'לא נמצא שיר מלא לבדיקה (נועה קירל - יוניקורן)');
+      return { title: res.songs[0].title, source: res.songs[0].source, size_bytes: res.songs[0].sizeBytes || 0 };
+    }),
     check('ffmpeg', true, async () => {
       must(FFMPEG, 'ffmpeg לא זמין');
       await execFileP(FFMPEG, ['-version'], { timeout: 8000 });
