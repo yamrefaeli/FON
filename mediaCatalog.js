@@ -1,122 +1,238 @@
 const crypto = require('crypto');
 const dns = require('dns');
+const fs = require('fs');
 const net = require('net');
+const os = require('os');
+const path = require('path');
+const { execFile } = require('child_process');
 const { XMLParser } = require('fast-xml-parser');
 
 const CRAWLER_UA = 'Mozilla/5.0 (compatible; KavAI/5.0)';
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 // processEntities כבוי: פידים גדולים עם אלפי ישויות היו עלולים להפיל את הפענוח. הפענוח נעשה ב-decodeEntities.
 const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', processEntities: false });
 
 // ============================================================================
-// מאגר צדדי של פודקאסטים, רדיו ושיעורי תורה — נטען ונשלף רק לפי בקשת המשתמש
+// מאגר צדדי נרחב של פודקאסטים, רדיו (רשת ב', 103FM, גל"צ) ותכניות טלוויזיה
+// ללא שיעורי תורה וללא מיסיון/נצרות — נטען ונשלף רק לפי בקשת המשתמש
 // ============================================================================
 const CURATED_PODCASTS_AND_RADIO = [
-  // --- חדשות ואקטואליה ---
+  // --- כאן רשת ב' וחדשות ---
   {
     id: 'kan_hourly',
-    category: 'חדשות ואקטואליה',
+    category: 'חדשות ואקטואליה - כאן רשת ב',
     name: 'חדשות כאן - מהדורת השעה',
-    keywords: ['חדשות כאן', 'מהדורת השעה', 'חדשות', 'רשת ב חדשות', 'מבזק'],
+    keywords: ['חדשות כאן', 'מהדורת השעה', 'חדשות', 'רשת ב חדשות', 'מבזק', 'כאן'],
     type: 'audio_rss',
     url: 'https://www.spreaker.com/show/6095076/episodes/feed',
     description: 'מהדורת החדשות העדכנית של כאן רשת ב המתעדכנת מדי שעה עגולה (כ-5 דקות).'
   },
   {
     id: 'kan_reshet_bet',
-    category: 'חדשות ואקטואליה',
+    category: 'חדשות ואקטואליה - כאן רשת ב',
     name: 'כאן רשת ב - בחצי היום והנבחרים',
-    keywords: ['כאן רשת ב', 'בחצי היום', 'אקטואליה', 'ראיונות כאן'],
+    keywords: ['כאן רשת ב', 'רשת ב', 'בחצי היום', 'אקטואליה', 'ראיונות כאן', 'אסתי פרז'],
     type: 'audio_rss',
     url: 'https://omny.fm/shows/kan-news/playlists/podcast.rss',
     description: 'הראיונות, הפרשנויות והכתבות המרכזיות מתוכניות האקטואליה של כאן רשת ב.'
   },
   {
-    id: 'kol_chai_news',
-    category: 'חדשות ואקטואליה חרדית',
-    name: 'רדיו קול חי - מבזקי חדשות',
-    keywords: ['קול חי', 'חדשות קול חי', '93'],
-    type: 'headlines_rss',
-    url: 'https://www.93fm.co.il/feed/',
-    description: 'מבזקי חדשות וכותרות שוטפות מאתר רדיו קול חי.'
+    id: 'kan_kalman_liberman',
+    category: 'חדשות ואקטואליה - כאן רשת ב',
+    name: 'קלמן ליברמן - כאן רשת ב',
+    keywords: ['קלמן ליברמן', 'קלמן ליבסקינד', 'אסף ליברמן', 'רשת ב', 'כאן רשת ב'],
+    type: 'audio_rss',
+    url: 'https://omny.fm/shows/kan-4240/playlists/podcast.rss',
+    description: 'תוכנית הבוקר המרכזית של כאן רשת ב עם קלמן ליבסקינד ואסף ליברמן.'
   },
   {
-    id: 'jdn_news',
-    category: 'חדשות ואקטואליה חרדית',
-    name: 'חדשות JDN - מבזקים שוטפים',
-    keywords: ['jdn', 'חדשות חרדים', 'מבזקי jdn'],
-    type: 'headlines_rss',
-    url: 'https://www.jdn.co.il/feed/',
-    description: 'כותרות ודיווחים שוטפים מהעולם החרדי והכללי מאתר JDN.'
+    id: 'kan_dekel_segal',
+    category: 'חדשות ואקטואליה - כאן רשת ב',
+    name: 'כאן רשת ב - דקל סגל ואקטואליה',
+    keywords: ['דקל סגל', 'ירון דקל', 'עמית סגל', 'רשת ב', 'כאן רשת ב'],
+    type: 'audio_rss',
+    url: 'https://omny.fm/shows/kan-2715/playlists/podcast.rss',
+    description: 'פרשנויות וראיונות אקטואליים מכאן רשת ב.'
+  },
+  {
+    id: 'kan_od_yom',
+    category: 'פודקאסטים - כאן הסכתים',
+    name: 'עוד יום - הפודקאסט היומי של כאן',
+    keywords: ['עוד יום', 'כאן הסכתים', 'כאן', 'אקטואליה', 'תמר אלמוג'],
+    type: 'audio_rss',
+    url: 'ytsearch:עוד יום כאן הסכתים פודקאסט',
+    description: 'סיפור אחד מעמיק בכל יום מאחורי כותרות החדשות של כאן.'
+  },
+  {
+    id: 'kan_english',
+    category: 'חדשות באנגלית - כאן',
+    name: 'Kan English News - חדשות כאן באנגלית',
+    keywords: ['kan english', 'חדשות באנגלית', 'english news'],
+    type: 'audio_rss',
+    url: 'https://omny.fm/shows/kan-english-news/playlists/podcast.rss',
+    description: 'מהדורת החדשות היומית של תאגיד השידור כאן באנגלית.'
   },
 
-  // --- תורה, הלכה וחסידות ---
+  // --- רדיו 103FM ---
   {
-    id: 'rav_chota',
-    category: 'תורה והלכה',
-    name: 'הרב בנימין חותה - הלכה יומית ושיעורים',
-    keywords: ['הרב חותה', 'בנימין חותה', 'הלכה', 'הלכה יומית', 'שיעור הלכה'],
+    id: 'fm103_ben_yinon',
+    category: 'רדיו 103FM',
+    name: '103FM - בן כספית וינון מגל',
+    keywords: ['103', '103fm', 'מאה ושלוש', 'בן כספית', 'ינון מגל', 'בן וינון'],
     type: 'audio_rss',
-    url: 'https://feeds.transistor.fm/a1c278d1-5049-41f1-aeae-c200557f75e2',
-    description: 'שיעורי הלכה ברורים, אקטואליים ומרתקים מפי הרב בנימין חותה.'
+    url: 'https://omny.fm/shows/103bey-yinon/playlists/podcast.rss',
+    description: 'תוכנית האקטואליה והדיונים הסוערת של בן כספית וינון מגל ב-103FM.'
   },
   {
-    id: 'zrikat_chasidut',
-    category: 'תורה וחסידות',
-    name: 'זריקת חסידות - הפודקאסט',
-    keywords: ['זריקת חסידות', 'חסידות', 'פרשת שבוע', 'חיזוק'],
+    id: 'fm103_segal_berko',
+    category: 'רדיו 103FM',
+    name: '103FM - אראל סג"ל, ברקוביץ׳ ותוכניות הבוקר',
+    keywords: ['103', '103fm', 'מאה ושלוש', 'אראל סגל', 'ברקוביץ', 'גולן יוכפז', 'ענת דוידוב'],
     type: 'audio_rss',
-    url: 'https://rss.buzzsprout.com/749555.rss',
-    description: 'רעיונות עמוקים וקצרים מתורת החסידות לחיי היומיום.'
+    url: 'ytsearch:103fm אראל סג"ל אייל ברקוביץ תוכנית',
+    description: 'קטעים מלאים וראיונות מתוכניות האקטואליה של רדיו 103FM.'
   },
   {
-    id: 'nekuda_pnimit',
-    category: 'חסידות והתבודדות',
-    name: 'הנקודה הפנימית - רן ובר (רבי נחמן מברסלב)',
-    keywords: ['רן ובר', 'הנקודה הפנימית', 'ברסלב', 'רבי נחמן', 'התבודדות'],
+    id: 'fm103_sport',
+    category: 'רדיו 103FM',
+    name: '103FM - תוכנית הספורט',
+    keywords: ['103 ספורט', 'תוכנית הספורט 103', 'רון קופמן', 'משה פרימו', 'ספורט 103fm'],
     type: 'audio_rss',
-    url: 'https://anchor.fm/s/7b47fefc/podcast/rss',
-    description: 'שיעורים ושיחות חיזוק בתורת רבי נחמן מברסלב עם רן ובר.'
+    url: 'ytsearch:103fm תוכנית הספורט',
+    description: 'תוכנית הספורט המרכזית של רדיו 103FM עם פרשנויות וראיונות.'
   },
   {
-    id: 'kakedem_tora',
-    category: 'תורה ואמונה',
-    name: 'כקדם - לחדש חיי תורה',
-    keywords: ['כקדם', 'תורה ואמונה', 'מוסר'],
+    id: 'fm103_didy_entertainment',
+    category: 'רדיו 103FM',
+    name: '103FM - דידי הררי, שי שטרן ובידור',
+    keywords: ['דידי הררי', '103 בידור', 'שי שטרן', '103fm'],
     type: 'audio_rss',
-    url: 'https://anchor.fm/s/fefe92d8/podcast/rss',
-    description: 'פודקאסט בנושאי תורה, אמונה ומוסר בעיון מתחדש.'
-  },
-  {
-    id: 'yesivat_hakotel',
-    category: 'תורה וישיבות',
-    name: 'שיעורי ישיבת הכותל - הרב ברוך וידר',
-    keywords: ['ישיבת הכותל', 'הרב ברוך וידר', 'שיחת מוסר'],
-    type: 'audio_rss',
-    url: 'https://anchor.fm/s/b76d9f2c/podcast/rss',
-    description: 'שיחות ושיעורי תורה מישיבת הכותל בירושלים.'
+    url: 'ytsearch:103fm דידי הררי',
+    description: 'תוכניות הבידור, המוזיקה והראיונות של רדיו 103FM.'
   },
 
-  // --- מוזיקה, ראיונות ותרבות יהודית ---
+  // --- גלי צה"ל וגלגלצ ---
   {
-    id: 'menachem_toker',
-    category: 'מוזיקה וראיונות',
-    name: 'פודקאסטר - מנחם טוקר',
-    keywords: ['מנחם טוקר', 'טוקר', 'מוזיקה חסידית', 'זמרים'],
+    id: 'glz_main',
+    category: 'גלי צה"ל וגלגלצ',
+    name: 'גלי צה"ל - כל התוכניות והראיונות',
+    keywords: ['גלצ', 'גלי צהל', 'רזי ברקאי', 'רינו צרור', 'אפי טריגר', 'נכון להבוקר'],
     type: 'audio_rss',
-    url: 'https://rss.buzzsprout.com/2569538.rss',
-    description: 'שיחות פתוחות, סיפורים ומוזיקה עם מנחם טוקר ואמני המוזיקה היהודית.'
+    url: 'https://omny.fm/shows/glz/playlists/glz.rss',
+    description: 'מיטב התוכניות, הראיונות והשיחות של גלי צה"ל.'
   },
   {
-    id: 'choshvim_tov',
-    category: 'פסיכולוגיה וצמיחה אישית',
-    name: 'חושבים טוב - יהודית כץ',
-    keywords: ['חושבים טוב', 'יהודית כץ', 'פסיכולוגיה חיובית', 'מודעות'],
+    id: 'glz_news',
+    category: 'גלי צה"ל וגלגלצ',
+    name: 'גלי צה"ל - מהדורות החדשות',
+    keywords: ['חדשות גלצ', 'יומן הבוקר', 'יומן הצהריים', 'גלי צהל חדשות'],
     type: 'audio_rss',
-    url: 'https://feeds.simplecast.com/w2pVTj5d',
-    description: 'פודקאסט מוביל בעברית על פסיכולוגיה חיובית, הרגלים ואיכות חיים.'
+    url: 'https://omny.fm/shows/glz/playlists/news.rss',
+    description: 'מהדורות החדשות והיומנים של גלי צה"ל.'
+  },
+  {
+    id: 'glglz_music',
+    category: 'גלי צה"ל וגלגלצ',
+    name: 'גלגלצ - ספיישלים ופלייליסט',
+    keywords: ['גלגלצ', 'מצעד גלגלצ', 'מוזיקה גלגלצ', 'המצעד השנתי'],
+    type: 'audio_rss',
+    url: 'https://omny.fm/shows/glglz/playlists/glglz-playlist.rss',
+    description: 'הספיישלים, המצעדים ותוכניות המוזיקה של גלגלצ.'
   },
 
-  // --- היסטוריה, מדע, טכנולוגיה וכלכלה ---
+  // --- תכניות טלוויזיה ישראליות מיוטיוב (כאן 11, קשת 12, רשת 13) ---
+  {
+    id: 'tv_kupa_rashit',
+    category: 'טלוויזיה - כאן 11',
+    name: 'קופה ראשית - פרקים וקטעים (כאן 11)',
+    keywords: ['קופה ראשית', 'כוכבה', 'רמזי', 'אמנון טיטינסקי', 'כאן 11', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:קופה ראשית פרק מלא כאן 11',
+    description: 'פרקים מלאים ומערכונים נבחרים של קופה ראשית מכאן 11.'
+  },
+  {
+    id: 'tv_eretz_nehederet',
+    category: 'טלוויזיה - קשת 12',
+    name: 'ארץ נהדרת - מערכונים ותכניות (קשת 12)',
+    keywords: ['ארץ נהדרת', 'קשת 12', 'איל קיציס', 'מערכונים', 'סאטירה', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:ארץ נהדרת מערכונים מלא',
+    description: 'המערכונים והקטעים הבולטים מתוכנית הסאטירה ארץ נהדרת.'
+  },
+  {
+    id: 'tv_zehu_ze',
+    category: 'טלוויזיה - כאן 11',
+    name: 'זהו זה! - תכניות ושירים (כאן 11)',
+    keywords: ['זהו זה', 'כאן 11', 'מוני מושונוב', 'גידי גוב', 'שלמה בראבא', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:זהו זה כאן 11 תוכנית מלאה',
+    description: 'תוכניות מלאות, מערכונים וביצועים מוזיקליים של זהו זה! בכאן 11.'
+  },
+  {
+    id: 'tv_slicha_al_hasheela',
+    category: 'טלוויזיה - כאן 11',
+    name: 'סליחה על השאלה - פרקים מלאים (כאן 11)',
+    keywords: ['סליחה על השאלה', 'כאן 11', 'תכנית טלוויזיה', 'ראיונות'],
+    type: 'audio_rss',
+    url: 'ytsearch:סליחה על השאלה כאן 11 פרק מלא',
+    description: 'פרקים מלאים של סדרת הדוקו-ראיונות הפופולרית סליחה על השאלה.'
+  },
+  {
+    id: 'tv_uvda',
+    category: 'טלוויזיה - תחקירים ודוקו',
+    name: 'עובדה עם אילנה דיין - תחקירים (קשת 12)',
+    keywords: ['עובדה', 'אילנה דיין', 'תחקיר', 'קשת 12', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:עובדה אילנה דיין כתבה מלאה',
+    description: 'תחקירים, סרטים וכתבות עומק מתוכנית עובדה.'
+  },
+  {
+    id: 'tv_hatzinor',
+    category: 'טלוויזיה - רשת 13',
+    name: 'הצינור עם גיא לרר (רשת 13)',
+    keywords: ['הצינור', 'גיא לרר', 'רשת 13', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:הצינור רשת 13 תכנית',
+    description: 'קטעים ותחקירים חברתיים מתוכנית הצינור ברשת 13.'
+  },
+  {
+    id: 'tv_buba_shel_layla',
+    category: 'טלוויזיה - ספורט ובידור',
+    name: 'בובה של לילה - מערכונים ותכניות',
+    keywords: ['בובה של לילה', 'אלי יצפאן', 'שוקו', 'ספורט', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:בובה של לילה קטעים מלאים',
+    description: 'מערכונים, חיקויים וקטעים מצחיקים מתוכנית בובה של לילה.'
+  },
+  {
+    id: 'tv_kan_docu',
+    category: 'טלוויזיה - כאן 11',
+    name: 'כאן דוקו - סרטי תעודה מלאים',
+    keywords: ['כאן דוקו', 'דוקו', 'סרט תעודה', 'כאן 11', 'היסטוריה ישראלית'],
+    type: 'audio_rss',
+    url: 'ytsearch:כאן דוקו סרט תיעודי מלא',
+    description: 'סרטי תעודה ותחקיר מלאים מבית כאן 11.'
+  },
+  {
+    id: 'tv_hadashot_erev',
+    category: 'טלוויזיה - מהדורות חדשות',
+    name: 'חדשות הערב - כאן 11 וחדשות 12',
+    keywords: ['חדשות הערב', 'חדשות 11', 'חדשות 12', 'מהדורה מרכזית', 'טלוויזיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:חדשות הערב כאן 11 מהדורה מלאה',
+    description: 'מהדורות החדשות המרכזיות והכתבות מהטלוויזיה הישראלית.'
+  },
+
+  // --- פודקאסטים מובילים בישראל ---
+  {
+    id: 'osim_all',
+    category: 'היסטוריה, מדע וידע כללי',
+    name: 'רשת עושים היסטוריה - הערוץ הראשי',
+    keywords: ['עושים היסטוריה', 'רן לוי', 'מדע', 'היסטוריה', 'עושים רפואה'],
+    type: 'audio_rss',
+    url: 'https://www.spreaker.com/show/4552198/episodes/feed',
+    description: 'מיטב הפרקים מרשת הפודקאסטים עושים היסטוריה במדע, היסטוריה, רפואה ומשפט.'
+  },
   {
     id: 'osim_tech',
     category: 'טכנולוגיה ומדע',
@@ -127,13 +243,22 @@ const CURATED_PODCASTS_AND_RADIO = [
     description: 'מאחורי הקלעים של עולם הטכנולוגיה, הסייבר והבינה המלאכותית מרשת עושים היסטוריה.'
   },
   {
-    id: 'osim_all',
-    category: 'היסטוריה, מדע וידע כללי',
-    name: 'רשת עושים היסטוריה - הערוץ הראשי',
-    keywords: ['עושים היסטוריה', 'רן לוי', 'מדע', 'היסטוריה', 'עושים רפואה'],
+    id: 'hatshuva',
+    category: 'פודקאסטים - ידע כללי ומדע',
+    name: 'התשובה עם דורון פישלר',
+    keywords: ['התשובה', 'דורון פישלר', 'מדע', 'שאלות ותשובות', 'פודקאסט'],
     type: 'audio_rss',
-    url: 'https://www.spreaker.com/show/4552198/episodes/feed',
-    description: 'מיטב הפרקים מרשת הפודקאסטים עושים היסטוריה במדע, היסטוריה, רפואה ומשפט.'
+    url: 'ytsearch:התשובה דורון פישלר פודקאסט',
+    description: 'תשובות מרתקות ומשעשעות לשאלות הגדולות והמוזרות בחיים.'
+  },
+  {
+    id: 'kan_hayot_kis',
+    category: 'כלכלה וכסף',
+    name: 'חיות כיס - כאן הסכתים',
+    keywords: ['חיות כיס', 'שאול אמסטרדמסקי', 'כלכלה', 'כסף', 'כאן הסכתים'],
+    type: 'audio_rss',
+    url: 'ytsearch:חיות כיס כאן הסכתים פודקאסט',
+    description: 'פודקאסט הכלכלה המוביל בישראל בגובה העיניים.'
   },
   {
     id: 'keshbagrosh',
@@ -145,13 +270,40 @@ const CURATED_PODCASTS_AND_RADIO = [
     description: 'סיפורים מרתקים על כלכלה, כסף ומשברים פיננסיים בארץ ובעולם.'
   },
   {
-    id: 'osim_tanach',
-    category: 'תנ"ך והיסטוריה',
-    name: 'עושים תנ"ך - יותם שטיינמן',
-    keywords: ['עושים תנך', 'תנ"ך', 'ארכיאולוגיה', 'תקופת המקרא'],
+    id: 'kan_shir_echad',
+    category: 'מוזיקה וראיונות',
+    name: 'שיר אחד - כאן הסכתים',
+    keywords: ['שיר אחד', 'סיפור של שיר', 'מוזיקה ישראלית', 'כאן הסכתים'],
     type: 'audio_rss',
-    url: 'https://www.spreaker.com/show/4231125/episodes/feed',
-    description: 'מסע היסטורי אל תקופת המקרא והמזרח הקדום.'
+    url: 'ytsearch:שיר אחד כאן הסכתים פודקאסט',
+    description: 'הסיפורים האמיתיים והמרגשים שמאחורי הקלאסיקות של המוזיקה הישראלית.'
+  },
+  {
+    id: 'choshvim_tov',
+    category: 'פסיכולוגיה וצמיחה אישית',
+    name: 'חושבים טוב - יהודית כץ',
+    keywords: ['חושבים טוב', 'יהודית כץ', 'פסיכולוגיה חיובית', 'מודעות'],
+    type: 'audio_rss',
+    url: 'https://feeds.simplecast.com/w2pVTj5d',
+    description: 'פודקאסט מוביל בעברית על פסיכולוגיה חיובית, הרגלים ואיכות חיים.'
+  },
+  {
+    id: 'geekonomy',
+    category: 'פודקאסטים - טכנולוגיה וראיונות',
+    name: 'גיקונומי - ראם שרמן ודורון ניר',
+    keywords: ['גיקונומי', 'geekonomy', 'הייטק', 'ראיונות עומק', 'טכנולוגיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:גיקונומי פודקאסט פרק מלא',
+    description: 'שיחות עומק ארוכות ומרתקות על הייטק, פוליטיקה, מדע ותרבות.'
+  },
+  {
+    id: 'bizman_sheavadtem',
+    category: 'פודקאסטים - טכנולוגיה ובינה מלאכותית',
+    name: 'בזמן שעבדתם - דני פלד ודרור גלוברמן',
+    keywords: ['בזמן שעבדתם', 'דרור גלוברמן', 'דני פלד', 'בינה מלאכותית', 'טכנולוגיה'],
+    type: 'audio_rss',
+    url: 'ytsearch:בזמן שעבדתם פודקאסט פרק מלא',
+    description: 'סיכום שבועי של מה שקרה בעולם הטכנולוגיה, החדשנות וה-AI.'
   },
   {
     id: 'schar_sofrim',
@@ -161,6 +313,24 @@ const CURATED_PODCASTS_AND_RADIO = [
     type: 'audio_rss',
     url: 'https://feeds.captivate.fm/sofrim/',
     description: 'שיחות מרתקות על כתיבה, שפה ותרבות עברית.'
+  },
+  {
+    id: 'hapodium',
+    category: 'פודקאסטים - ספורט',
+    name: 'הפודיום - פודקאסט הספורט והכדורגל',
+    keywords: ['הפודיום', 'אורן יוסיפוביץ', 'כדורגל', 'ספורט', 'פודקאסט ספורט'],
+    type: 'audio_rss',
+    url: 'ytsearch:הפודיום פודקאסט פרק מלא',
+    description: 'פודקאסט הספורט הפופולרי בישראל על כדורגל ישראלי ואירופי.'
+  },
+  {
+    id: 'menachem_toker',
+    category: 'מוזיקה וראיונות',
+    name: 'פודקאסטר - מנחם טוקר',
+    keywords: ['מנחם טוקר', 'טוקר', 'מוזיקה יהודית', 'זמרים'],
+    type: 'audio_rss',
+    url: 'https://rss.buzzsprout.com/2569538.rss',
+    description: 'שיחות פתוחות, סיפורים ומוזיקה עם מנחם טוקר ואמני המוזיקה היהודית.'
   },
   {
     id: 'live_kcm',
@@ -173,7 +343,7 @@ const CURATED_PODCASTS_AND_RADIO = [
   }
 ];
 
-const BLOCKED_CONTENT_RE = /שירי הבשורה|wordsoflife|messianic|ישוע(?![א-ת])/i;
+const BLOCKED_CONTENT_RE = /שירי הבשורה|wordsoflife|messianic|ישוע(?![א-ת])|\bישו\b|המשיח ישוע|הברית החדשה|יהודים למען ישוע|jews for jesus|אמונה משיחית|הבשורה על פי|כנסייה|מיסיון|מיסיונר|\bjesus\b|\bchrist\b|\bgospel\b|\bchristian\b/i;
 
 // ============================================================================
 // שליפה בטוחה מהרשת: חסימת כתובות פנימיות (SSRF) ומגבלת גודל
@@ -210,12 +380,14 @@ async function safeFetch(url, opt = {}) {
   let current = String(url);
   for (let hop = 0; hop < 6; hop++) {
     current = await assertPublicUrl(current);
-    const r = await fetch(current, {
+    const fetchInit = {
       method: opt.method || 'GET',
       headers: { 'User-Agent': CRAWLER_UA, ...(opt.headers || {}) },
       redirect: 'manual',
       signal
-    });
+    };
+    if (opt.body !== undefined) fetchInit.body = opt.body;
+    const r = await fetch(current, fetchInit);
     const loc = r.status >= 300 && r.status < 400 && r.headers && r.headers.get('location');
     if (!loc) return r;
     current = new URL(loc, current).href;
@@ -238,10 +410,10 @@ async function readTextLimited(r, maxBytes) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function fetchTextSafe(url, timeoutMs = 10000, maxBytes = 6 * 1024 * 1024) {
+async function fetchTextSafe(url, timeoutMs = 10000, maxBytes = 6 * 1024 * 1024, extraHeaders = {}) {
   const r = await safeFetch(url, {
     timeoutMs,
-    headers: { 'Accept': 'application/rss+xml,application/xml,text/xml,application/json,text/html,*/*' }
+    headers: { 'Accept': 'application/rss+xml,application/xml,text/xml,application/json,text/html,*/*', ...extraHeaders }
   });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return await readTextLimited(r, maxBytes);
@@ -295,11 +467,9 @@ function skeletonToken(t) {
   return x.replace(/(.)\1+/g, '$1');
 }
 
-// בלי התאמה "בערך": שרוליק ושמוליק הם אנשים שונים. כתיבים נוספים מגיעים ברשימת הכתיבים החלופיים.
 function tokenMatches(want, have) {
   const a = skeletonToken(want);
   if (a === skeletonToken(have)) return true;
-  // אות שימוש בתחילת מילה: "ובערי", "לריבו"
   return have.length > 3 && /^[ובלהמשכ]/.test(have) && skeletonToken(have.slice(1)) === a;
 }
 
@@ -312,6 +482,389 @@ function nameMatches(haystack, name) {
 
 const SEARCH_STOPWORDS = /^(שיר|שירים|שירו|סינגל|סינגלים|נגן|תנגן|השמע|תשמיע|של|את|חדש|חדשה|חדשים|האחרון|אחרון|להורדה|תוריד|הורד|לי|בבקשה|new|song|single|by|the)$/i;
 const cleanSearchTerm = s => String(s || '').split(/\s+/).filter(w => w && !SEARCH_STOPWORDS.test(w)).join(' ').trim();
+
+// ============================================================================
+// מנוע חיפוש וחילוץ אודיו מלא מיוטיוב (לכל שיר ישראלי מכל סגנון + תכניות TV)
+// פועל דרך safeFetch כדי לשמור על הגנת SSRF מלאה
+// ============================================================================
+const INVIDIOUS_INSTANCES = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://yt.artemislena.eu',
+  'https://invidious.privacyredirect.com'
+];
+
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.tokhmi.xyz',
+  'https://api.piped.private.coffee'
+];
+
+const resolvedAudioCache = new Map(); // videoId -> { url, expiresAt }
+
+function parseDurationToSeconds(text) {
+  const parts = String(text || '').trim().split(':').map(n => parseInt(n, 10));
+  if (parts.some(isNaN)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function extractYoutubeVideoId(input) {
+  const s = String(input || '').trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(s)) return s;
+  const m = s.match(/(?:v=|youtu\.be\/|\/embed\/|\/shorts\/|\/live\/)([a-zA-Z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
+function extractVideosFromYtInitialData(data, limit = 12) {
+  const videos = [];
+  const seen = new Set();
+
+  function walk(node) {
+    if (!node || typeof node !== 'object' || videos.length >= limit) return;
+    if (node.videoRenderer && node.videoRenderer.videoId) {
+      const vr = node.videoRenderer;
+      const vid = vr.videoId;
+      if (!seen.has(vid)) {
+        seen.add(vid);
+        const title = decodeBasicEntities(
+          (vr.title && vr.title.runs && vr.title.runs.map(r => r.text).join('')) ||
+          (vr.title && vr.title.simpleText) || ''
+        );
+        const author = decodeBasicEntities(
+          (vr.ownerText && vr.ownerText.runs && vr.ownerText.runs[0] && vr.ownerText.runs[0].text) || ''
+        );
+        const durationText = (vr.lengthText && vr.lengthText.simpleText) || '';
+        const durationSeconds = parseDurationToSeconds(durationText);
+        if (title && !BLOCKED_CONTENT_RE.test(title) && !BLOCKED_CONTENT_RE.test(author)) {
+          videos.push({
+            videoId: vid,
+            title,
+            author,
+            durationText,
+            durationSeconds,
+            youtubeUrl: `https://www.youtube.com/watch?v=${vid}`
+          });
+        }
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+    } else {
+      for (const k of Object.keys(node)) walk(node[k]);
+    }
+  }
+
+  walk(data);
+  return videos;
+}
+
+async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+
+  // 1. חיפוש ישיר ב-YouTube HTML (מהיר ומדויק ביותר בעברית)
+  try {
+    const html = await fetchTextSafe(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+      8500,
+      4 * 1024 * 1024,
+      { 'User-Agent': BROWSER_UA, 'Accept-Language': 'he-IL,he;q=0.9,en;q=0.8' }
+    );
+    const m = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+    if (m) {
+      const parsed = JSON.parse(m[1]);
+      let results = extractVideosFromYtInitialData(parsed, limit + 8);
+      if (minDurationSeconds > 0) {
+        const filtered = results.filter(v => !v.durationSeconds || v.durationSeconds >= minDurationSeconds);
+        if (filtered.length) results = filtered;
+      }
+      if (results.length) return results.slice(0, limit);
+    }
+  } catch (e) {}
+
+  // 2. גיבוי דרך שרתי Invidious במקביל
+  const invTasks = INVIDIOUS_INSTANCES.map(async base => {
+    const raw = await fetchTextSafe(`${base}/api/v1/search?q=${encodeURIComponent(q)}&type=video&region=IL`, 6500);
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || !arr.length) throw new Error('empty');
+    return arr
+      .filter(v => v.videoId && v.title && !BLOCKED_CONTENT_RE.test(v.title) && (!minDurationSeconds || !v.lengthSeconds || v.lengthSeconds >= minDurationSeconds))
+      .slice(0, limit)
+      .map(v => ({
+        videoId: v.videoId,
+        title: decodeBasicEntities(v.title),
+        author: decodeBasicEntities(v.author || ''),
+        durationText: v.lengthSeconds ? `${Math.floor(v.lengthSeconds / 60)}:${String(v.lengthSeconds % 60).padStart(2, '0')}` : '',
+        durationSeconds: v.lengthSeconds || 0,
+        youtubeUrl: `https://www.youtube.com/watch?v=${v.videoId}`
+      }));
+  });
+
+  try {
+    return await Promise.any(invTasks);
+  } catch (e) {}
+
+  return [];
+}
+
+async function resolveViaInnertube(videoId) {
+  const clients = [
+    {
+      clientName: 'IOS',
+      clientVersion: '19.29.1',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      ua: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'
+    },
+    {
+      clientName: 'ANDROID',
+      clientVersion: '19.29.37',
+      androidSdkVersion: 34,
+      ua: 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip'
+    },
+    {
+      clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      clientVersion: '2.0',
+      ua: BROWSER_UA
+    }
+  ];
+
+  for (const c of clients) {
+    try {
+      const r = await safeFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        timeoutMs: 6500,
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': c.ua,
+          'Accept-Language': 'he-IL,he;q=0.9'
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: c.clientName,
+              clientVersion: c.clientVersion,
+              deviceMake: c.deviceMake,
+              deviceModel: c.deviceModel,
+              androidSdkVersion: c.androidSdkVersion,
+              hl: 'he',
+              gl: 'IL'
+            },
+            thirdParty: c.clientName.startsWith('TVHTML5') ? { embedUrl: 'https://www.youtube.com/' } : undefined
+          },
+          videoId
+        })
+      });
+      if (!r.ok) continue;
+      const j = JSON.parse(await readTextLimited(r, 2 * 1024 * 1024));
+      const formats = ((j.streamingData && j.streamingData.adaptiveFormats) || [])
+        .concat((j.streamingData && j.streamingData.formats) || []);
+      const audioStreams = formats
+        .filter(f => f.url && String(f.mimeType || '').startsWith('audio/'))
+        .sort((a, b) => {
+          const aMp4 = String(a.mimeType || '').includes('mp4') ? 1 : 0;
+          const bMp4 = String(b.mimeType || '').includes('mp4') ? 1 : 0;
+          if (aMp4 !== bMp4) return bMp4 - aMp4;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+      if (audioStreams[0] && audioStreams[0].url) return audioStreams[0].url;
+      const muxed = formats.find(f => f.url && String(f.mimeType || '').includes('mp4'));
+      if (muxed && muxed.url) return muxed.url;
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function resolveViaInvidious(videoId) {
+  const tasks = INVIDIOUS_INSTANCES.map(async base => {
+    const raw = await fetchTextSafe(`${base}/api/v1/videos/${videoId}?local=true`, 6000);
+    const j = JSON.parse(raw);
+    const af = (j.adaptiveFormats || []).filter(f => f.url && String(f.type || '').startsWith('audio/'));
+    af.sort((a, b) => {
+      const aMp4 = String(a.type || '').includes('mp4') ? 1 : 0;
+      const bMp4 = String(b.type || '').includes('mp4') ? 1 : 0;
+      if (aMp4 !== bMp4) return bMp4 - aMp4;
+      return (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0);
+    });
+    if (af[0] && af[0].url) return af[0].url.startsWith('/') ? base + af[0].url : af[0].url;
+    const fs = (j.formatStreams || []).find(f => f.url);
+    if (fs && fs.url) return fs.url.startsWith('/') ? base + fs.url : fs.url;
+    throw new Error('no audio stream');
+  });
+  try { return await Promise.any(tasks); } catch (e) { return null; }
+}
+
+async function resolveViaPiped(videoId) {
+  const tasks = PIPED_INSTANCES.map(async base => {
+    const raw = await fetchTextSafe(`${base}/streams/${videoId}`, 6000);
+    const j = JSON.parse(raw);
+    const streams = (j.audioStreams || []).filter(s => s.url);
+    streams.sort((a, b) => {
+      const aM4a = String(a.mimeType || '').includes('mp4') ? 1 : 0;
+      const bM4a = String(b.mimeType || '').includes('mp4') ? 1 : 0;
+      if (aM4a !== bM4a) return bM4a - aM4a;
+      return (b.bitrate || 0) - (a.bitrate || 0);
+    });
+    if (streams[0] && streams[0].url) return streams[0].url;
+    throw new Error('no piped audio');
+  });
+  try { return await Promise.any(tasks); } catch (e) { return null; }
+}
+
+async function resolveViaCobalt(youtubeUrl) {
+  const endpoints = [
+    process.env.COBALT_API_URL,
+    'https://api.cobalt.tools/',
+    'https://cobalt-api.kwiatekmiki.com/'
+  ].filter(Boolean);
+
+  for (const ep of endpoints) {
+    try {
+      const r = await safeFetch(ep, {
+        method: 'POST',
+        timeoutMs: 6500,
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ url: youtubeUrl, downloadMode: 'audio', audioFormat: 'mp3' })
+      });
+      if (r.ok) {
+        const j = JSON.parse(await readTextLimited(r, 512 * 1024));
+        if (j && j.url) return j.url;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+let ytDlpInitPromise = null;
+let resolvedYtDlpBin = null;
+
+function execFileAsync(bin, args, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) return reject(err);
+      resolve(String(stdout || '').trim());
+    });
+  });
+}
+
+async function ensureYtDlpBinary() {
+  if (resolvedYtDlpBin) return resolvedYtDlpBin;
+  if (ytDlpInitPromise) return await ytDlpInitPromise;
+
+  ytDlpInitPromise = (async () => {
+    const envBin = String(process.env.YTDLP_PATH || '').trim();
+    const candidates = [envBin, 'yt-dlp'].filter(Boolean);
+    for (const c of candidates) {
+      try {
+        await execFileAsync(c, ['--version'], 4000);
+        resolvedYtDlpBin = c;
+        return c;
+      } catch (e) {}
+    }
+
+    // על שרתי Linux (כמו Render), מוריד פעם אחת את הבינארי הרשמי העצמאי ל-/tmp/yt-dlp
+    if (process.platform === 'linux') {
+      const target = path.join(os.tmpdir(), 'yt-dlp');
+      try {
+        if (fs.existsSync(target) && fs.statSync(target).size > 1000000) {
+          resolvedYtDlpBin = target;
+          return target;
+        }
+        const dlUrl = process.arch === 'arm64'
+          ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64'
+          : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+        const r = await safeFetch(dlUrl, { timeoutMs: 25000 });
+        if (r.ok) {
+          const buf = Buffer.from(await r.arrayBuffer());
+          if (buf.length > 1000000) {
+            fs.writeFileSync(target, buf, { mode: 0o755 });
+            fs.chmodSync(target, 0o755);
+            resolvedYtDlpBin = target;
+            return target;
+          }
+        }
+      } catch (e) {}
+    }
+    return null;
+  })().finally(() => { ytDlpInitPromise = null; });
+
+  return await ytDlpInitPromise;
+}
+
+function getYtDlpCookiesArgs() {
+  const b64 = String(process.env.YTDLP_COOKIES_B64 || '').trim();
+  if (!b64) return [];
+  const cookiePath = path.join(os.tmpdir(), 'yt_cookies.txt');
+  try {
+    if (!fs.existsSync(cookiePath)) {
+      fs.writeFileSync(cookiePath, Buffer.from(b64, 'base64').toString('utf8'));
+    }
+    return ['--cookies', cookiePath];
+  } catch (e) { return []; }
+}
+
+async function resolveViaYtDlp(youtubeUrl) {
+  const bin = await ensureYtDlpBinary();
+  if (!bin) return null;
+  try {
+    const args = [
+      '--no-playlist',
+      '--no-warnings',
+      '-f', 'bestaudio[ext=m4a]/bestaudio/best',
+      '--extractor-args', 'youtube:player_client=tv,web_embedded,ios,android',
+      '-g',
+      ...getYtDlpCookiesArgs(),
+      youtubeUrl
+    ];
+    const out = await execFileAsync(bin, args, 14000);
+    const firstUrl = out.split(/\r?\n/).map(s => s.trim()).find(u => /^https?:\/\//i.test(u));
+    return firstUrl || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveYoutubeAudioUrl(youtubeUrl) {
+  const raw = String(youtubeUrl || '').trim();
+  if (!raw) return null;
+
+  let vid = extractYoutubeVideoId(raw);
+  if (!vid && !/^https?:\/\//i.test(raw)) {
+    const found = await searchYoutubeVideos(raw, 1, 50);
+    if (found[0]) vid = found[0].videoId;
+  }
+  if (!vid) return null;
+
+  const cached = resolvedAudioCache.get(vid);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
+
+  const canonicalUrl = `https://www.youtube.com/watch?v=${vid}`;
+
+  // שלב 1: yt-dlp (המנוע האמין ביותר בשרתי ענן) או Innertube מהיר
+  let audioUrl = await resolveViaYtDlp(canonicalUrl);
+  if (!audioUrl) audioUrl = await resolveViaInnertube(vid);
+
+  if (!audioUrl) {
+    try {
+      audioUrl = await Promise.any([
+        resolveViaInvidious(vid).then(u => { if (!u) throw new Error('null'); return u; }),
+        resolveViaPiped(vid).then(u => { if (!u) throw new Error('null'); return u; })
+      ]);
+    } catch (e) {}
+  }
+
+  if (!audioUrl) {
+    audioUrl = await resolveViaCobalt(canonicalUrl);
+  }
+
+  if (audioUrl) {
+    resolvedAudioCache.set(vid, { url: audioUrl, expiresAt: Date.now() + 20 * 60000 });
+  }
+  return audioUrl || null;
+}
 
 // ============================================================================
 // חילוץ קבצי שמע מכתבה
@@ -329,7 +882,6 @@ function cleanMediaUrl(raw) {
   } catch (e) { return ''; }
 }
 
-// מחזיר [{ url, kind: 'audio'|'video', downloadAllowed }] — קבצי שמע לפני וידאו
 function extractMediaFromHtml(html) {
   const text = String(html || '').replace(/\\\//g, '/');
   const noDownload = new Set();
@@ -364,12 +916,27 @@ function mediaFileName(url) {
 const itemIdFor = url => 'sg_' + crypto.createHash('sha1').update(String(url)).digest('hex').slice(0, 10);
 
 // ============================================================================
-// מקורות מוזיקה: אתרי WordPress שמפרסמים קבצי שמע בגלוי בכתבות
+// מקורות מוזיקה: אתרי WordPress ישראליים + שאיבת שירים מלאים מיוטיוב מכל הסגנונות
 // ============================================================================
 const DEFAULT_MUSIC_SITES = [
   { name: 'JDN', base: 'https://www.jdn.co.il', latest: 'https://www.jdn.co.il/category/music/feed/' },
   { name: 'המחדש', base: 'https://hm-news.co.il', latest: 'https://hm-news.co.il/feed/' },
   { name: 'אמס', base: 'https://www.emess.co.il', latest: 'https://www.emess.co.il/feed/' }
+];
+
+const DEFAULT_ISRAELI_SEED_QUERIES = [
+  'אייל גולן שיר מלא',
+  'עומר אדם שיר מלא',
+  'שלמה ארצי שיר מלא',
+  'עידן רייכל שיר מלא',
+  'ישי ריבו שיר מלא',
+  'חנן בן ארי שיר מלא',
+  'טונה שיר מלא',
+  'נועה קירל שיר מלא',
+  'אריק איינשטיין שיר מלא',
+  'יהודה פוליקר שיר מלא',
+  'פאר טסי שיר מלא',
+  'עדן חסון שיר מלא'
 ];
 
 function envJsonArray(name) {
@@ -431,7 +998,6 @@ function songFromPost(post, media, sourceName) {
     publishedHe: formatDateHe(post.dateMs),
     mediaKind: media.kind,
     downloadAllowed: media.downloadAllowed,
-    // כתבה על אלבום: הקובץ המצורף עשוי להיות רצועה אחת או טעימה
     albumArticle: /אלבום/.test(post.title),
     possibleSample: /טעימה|טעימות|דוגמית|סמפלר|sampler|preview/i.test(post.title + ' ' + String(post.html).replace(/<[^>]+>/g, ' ').slice(0, 1500))
   };
@@ -443,15 +1009,23 @@ function matchesRequest(text, names, songTitle) {
   return artistOk && titleOk && (names.length > 0 || !!songTitle);
 }
 
-// בודק שהקובץ קיים וגדול מספיק כדי להיות שיר מלא (ולא קטע טעימה)
+// בודק שהקובץ קיים וגדול מספיק כדי להיות שיר מלא (מעל 700KB, לעולם לא 30 שניות)
 async function probeAudio(song) {
   try {
-    const r = await safeFetch(song.audioUrl, { method: 'HEAD', timeoutMs: 7000 });
-    if (r.status === 405 || r.status === 403 || r.status === 501) return { ...song, sizeBytes: 0 };
-    if (!r.ok) return null;
+    const isGoogleVideo = /googlevideo\.com\/videoplayback/i.test(song.audioUrl);
+    const r = await safeFetch(song.audioUrl, isGoogleVideo
+      ? { method: 'GET', timeoutMs: 7000, headers: { Range: 'bytes=0-1023' } }
+      : { method: 'HEAD', timeoutMs: 7000 });
+    if (r.body && r.body.cancel) r.body.cancel().catch(() => {});
+    if (r.status === 405 || r.status === 403 || r.status === 501) {
+      return isGoogleVideo ? song : { ...song, sizeBytes: 0 };
+    }
+    if (!r.ok && r.status !== 206) return null;
     const type = String(r.headers.get('content-type') || '').toLowerCase();
-    if (type && !/audio|video|octet-stream|mpeg|mp4/.test(type)) return null;
-    const size = Number(r.headers.get('content-length') || 0);
+    if (type && !/audio|video|octet-stream|mpeg|mp4|webm/.test(type)) return null;
+    const contentRange = String(r.headers.get('content-range') || '');
+    const rangeTotal = /\/(\d+)$/.exec(contentRange);
+    const size = rangeTotal ? Number(rangeTotal[1]) : Number(r.headers.get('content-length') || 0);
     if (size && size < 700 * 1024) return null;
     return { ...song, sizeBytes: size };
   } catch (e) { return null; }
@@ -479,7 +1053,6 @@ async function postsToSongs(entries, names, songTitle, blocked) {
       const body = articleBody(page);
       if (DOWNLOAD_BLOCKED_RE.test(body || page)) { blocked.push({ title: post.title, pageUrl: post.link, source }); return; }
       const found = extractMediaFromHtml(body || page)
-        // מחוץ לגוף הכתבה עלול להיות שמע של כתבה אחרת, ולכן נדרשת התאמה בשם הקובץ
         .filter(m => body || matchesRequest(mediaFileName(m.url), names, songTitle));
       media = found.find(m => m.kind === 'audio') || found[0] || null;
     } catch (e) {}
@@ -487,6 +1060,57 @@ async function postsToSongs(entries, names, songTitle, blocked) {
     if (media) songs.push({ ...songFromPost(post, media, source), titleMatch: true });
   }));
   return songs;
+}
+
+async function findYoutubeFullSongs(names, songTitle, limit = 6) {
+  const qBase = [...(names.length ? [names[0]] : []), songTitle].filter(Boolean).join(' ').trim();
+  if (!qBase) return [];
+
+  const ytQuery = /מחרוזת|אלבום|הופעה|שיר|רמיקס|קאבר|לייב|פלייליסט/i.test(qBase)
+    ? qBase
+    : `${qBase} שיר מלא`;
+
+  let candidates = await searchYoutubeVideos(ytQuery, Math.max(8, limit + 4), 50);
+  if (!candidates.length && ytQuery !== qBase) {
+    candidates = await searchYoutubeVideos(qBase, Math.max(8, limit + 4), 45);
+  }
+  if (!candidates.length) return [];
+
+  // תעדוף תוצאות שתואמות בכותרת/ערוץ לשם הזמר והשיר המבוקש
+  const scored = candidates.map(v => {
+    const hay = `${v.title} ${v.author}`;
+    const exact = matchesRequest(hay, names, songTitle) ? 2 : (names.some(n => nameMatches(hay, n)) || (songTitle && nameMatches(hay, songTitle)) ? 1 : 0);
+    return { v, exact };
+  }).sort((a, b) => b.exact - a.exact);
+
+  const topToResolve = scored.slice(0, Math.min(limit + 2, 6));
+  const resolved = await Promise.allSettled(topToResolve.map(({ v }) => resolveYoutubeAudioUrl(v.youtubeUrl)));
+
+  const out = [];
+  topToResolve.forEach(({ v, exact }, idx) => {
+    const audioUrl = resolved[idx].status === 'fulfilled' ? resolved[idx].value : null;
+    if (!audioUrl) return;
+    out.push({
+      id: 'yt_' + v.videoId,
+      type: 'song',
+      title: v.title.slice(0, 150),
+      source: v.author ? `יוטיוב - ${v.author}${v.durationText ? ' (' + v.durationText + ')' : ''}` : 'יוטיוב (שיר מלא)',
+      pageUrl: v.youtubeUrl,
+      youtubeUrl: v.youtubeUrl,
+      audioUrl,
+      publishedAt: Date.now() - idx * 1000,
+      publishedHe: v.durationText ? `אורך: ${v.durationText}` : '',
+      mediaKind: 'audio',
+      downloadAllowed: true,
+      albumArticle: false,
+      possibleSample: false,
+      titleMatch: exact > 0,
+      durationText: v.durationText,
+      durationSeconds: v.durationSeconds
+    });
+  });
+
+  return out;
 }
 
 // מידע בלבד על יציאות מסחריות (Apple Music). קטעי הטעימה לא מושמעים ולא מוצגים כשירים.
@@ -526,7 +1150,6 @@ function buildNameList(artist, aliases) {
 function sortSongs(songs) {
   const byUrl = new Map();
   for (const s of songs) if (!byUrl.has(s.audioUrl)) byUrl.set(s.audioUrl, s);
-  // סדר: שם הזמר בכותרת, קובץ שמע לפני וידאו, ואז החדש ביותר
   return [...byUrl.values()].sort((a, b) =>
     (Number(b.titleMatch !== false) - Number(a.titleMatch !== false)) ||
     (a.mediaKind === b.mediaKind ? 0 : a.mediaKind === 'audio' ? -1 : 1) ||
@@ -534,8 +1157,9 @@ function sortSongs(songs) {
 }
 
 /**
- * חיפוש שירים מלאים לפי זמר ו/או שם שיר.
- * מחזיר רק התאמות אמיתיות; אם לא נמצא — status: 'not_found' (לעולם לא שיר אחר כתחליף).
+ * חיפוש שירים מלאים לפי זמר, סגנון ו/או שם שיר מכל רחבי המוזיקה הישראלית.
+ * משלב שאיבה מאתרי מוזיקה ישראליים + חיפוש וחילוץ שירים מלאים מיוטיוב + אימות גודל (מעל 700KB).
+ * אם לא נמצא — מחזיר status: 'not_found' (לעולם לא שיר אחר כתחליף).
  */
 async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6, extraPageUrls = [] } = {}) {
   const names = buildNameList(artist, aliases);
@@ -544,7 +1168,7 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
     const latest = await getMusicCatalog();
     return {
       status: latest.length ? 'ok' : 'not_found', songs: latest.slice(0, limit),
-      searched_sources: musicSites().map(s => s.name), failed_sources: [], blocked_pages: [], commercial_releases: []
+      searched_sources: [...musicSites().map(s => s.name), 'YouTube'], failed_sources: [], blocked_pages: [], commercial_releases: []
     };
   }
 
@@ -554,6 +1178,13 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   const failed = new Set();
   const succeeded = new Set();
 
+  // חיפוש מקבילי באתרי המוזיקה + YouTube + Apple Music metadata
+  const ytPromise = findYoutubeFullSongs(names, songTitle, limit)
+    .then(list => { if (list.length) succeeded.add('YouTube'); return list; })
+    .catch(() => { failed.add('YouTube'); return []; });
+
+  const commercialPromise = findCommercialReleases(names.length ? names : [songTitle], names.length ? songTitle : '');
+
   await Promise.all(sites.flatMap(site => terms.map(async term => {
     try {
       const posts = await searchSite(site, term);
@@ -562,7 +1193,6 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
     } catch (e) { failed.add(site.name); }
   })));
 
-  // כתובות כתבות שנמצאו בחיפוש רשת כללי — רק מהאתרים המוכרים
   const allowedHosts = sites.map(s => new URL(s.base).hostname.replace(/^www\./, ''));
   await Promise.allSettled([...new Set(extraPageUrls)].filter(u => {
     try { return allowedHosts.includes(new URL(u).hostname.replace(/^www\./, '')); } catch (e) { return false; }
@@ -585,15 +1215,20 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
     uniqueEntries.push(e);
   }
 
-  const commercialPromise = findCommercialReleases(names.length ? names : [songTitle], names.length ? songTitle : '');
   const blocked = [];
-  let songs = await postsToSongs(uniqueEntries, names, songTitle, blocked);
-  // גם במאגר הסינגלים האחרונים שכבר נשאב ברקע
-  songs.push(...musicStore.tracks.filter(t => matchesRequest(t.title + ' ' + mediaFileName(t.audioUrl), names, songTitle)));
+  const [siteSongs, ytSongs, commercial] = await Promise.all([
+    postsToSongs(uniqueEntries, names, songTitle, blocked),
+    ytPromise,
+    commercialPromise
+  ]);
+
+  let songs = [
+    ...siteSongs,
+    ...ytSongs,
+    ...musicStore.tracks.filter(t => matchesRequest(t.title + ' ' + mediaFileName(t.audioUrl), names, songTitle))
+  ];
   songs = sortSongs(songs).slice(0, limit + 4);
   songs = (await Promise.all(songs.map(probeAudio))).filter(Boolean).slice(0, limit);
-
-  const commercial = await commercialPromise;
 
   return {
     status: songs.length ? 'ok' : 'not_found',
@@ -606,7 +1241,7 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
 }
 
 // ============================================================================
-// מאגר הסינגלים האחרונים — מתרענן כל 30 דקות (מטא-דאטה בלבד, ללא הורדה)
+// מאגר הסינגלים והלהיטים האחרונים — מתרענן כל 30 דקות (שירים מלאים בלבד)
 // ============================================================================
 const musicStore = {
   lastRefreshedAt: 0,
@@ -629,12 +1264,33 @@ async function scrapeFreshMusicTracks() {
   };
   await Promise.allSettled([
     ...sources.map(async src => collect(parseFeedPosts(await fetchTextSafe(src.url, 9000)), src.name)),
-    // פיד החדשות הכללי מכיל מעט שירים, ולכן מחפשים גם "סינגל" בכל אתר
-    ...musicSites().map(async site => collect(await searchSite(site, 'סינגל'), site.name))
+    ...musicSites().map(async site => collect(await searchSite(site, 'סינגל'), site.name)),
+    ...DEFAULT_ISRAELI_SEED_QUERIES.map(async q => {
+      const vids = await searchYoutubeVideos(q, 1, 60);
+      if (!vids[0]) return;
+      const audioUrl = await resolveYoutubeAudioUrl(vids[0].youtubeUrl).catch(() => null);
+      if (audioUrl) {
+        found.push({
+          id: 'yt_' + vids[0].videoId,
+          type: 'song',
+          title: vids[0].title.slice(0, 150),
+          source: 'YouTube ישראל (שיר מלא)',
+          pageUrl: vids[0].youtubeUrl,
+          youtubeUrl: vids[0].youtubeUrl,
+          audioUrl,
+          publishedAt: Date.now(),
+          publishedHe: vids[0].durationText ? `אורך: ${vids[0].durationText}` : '',
+          mediaKind: 'audio',
+          downloadAllowed: true,
+          albumArticle: false,
+          possibleSample: false
+        });
+      }
+    })
   ]);
 
   if (found.length) {
-    musicStore.tracks = sortSongs(found).slice(0, 60);
+    musicStore.tracks = sortSongs(found).slice(0, 70);
     musicStore.lastRefreshedAt = Date.now();
   }
   return musicStore.tracks;
@@ -650,14 +1306,15 @@ async function getMusicCatalog(forceRefresh = false) {
 }
 
 // ============================================================================
-// חיפוש פודקאסטים בקטלוג המובנה + חיפוש חי ב-Apple Podcasts ישראל ושליפת פרקים
+// חיפוש פודקאסטים, רדיו ותכניות טלוויזיה + שליפת פרקים (RSS + YouTube)
 // ============================================================================
 function isPlayableAudioUrl(url, mime) {
   const u = String(url || '').toLowerCase();
   const m = String(mime || '').toLowerCase();
   if (/\.(jpg|jpeg|png|gif|webp|svg|pdf)(\?|$)/i.test(u) || m.startsWith('image/')) return false;
-  if (m.startsWith('audio/') || /\.(mp3|m4a|aac|wav|ogg|opus)(\?|$)/i.test(u)) return true;
+  if (m.startsWith('audio/') || /\.(mp3|m4a|aac|wav|ogg|opus|webm)(\?|$)/i.test(u)) return true;
   if (m.startsWith('video/mp4') || /\.mp4(\?|$)/i.test(u)) return true;
+  if (/googlevideo\.com\/videoplayback/i.test(u)) return true;
   return false;
 }
 
@@ -703,7 +1360,7 @@ async function searchPodcastsDirectory(query, extraRadioFeeds = []) {
 
   if (matches.length < 2 && q.length >= 2) {
     try {
-      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=podcast&country=IL&limit=6`;
+      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=podcast&country=IL&limit=8`;
       const ij = JSON.parse(await fetchTextSafe(itunesUrl, 8000));
       for (const item of (ij.results || [])) {
         const cName = decodeBasicEntities(item.collectionName || '');
@@ -725,18 +1382,84 @@ async function searchPodcastsDirectory(query, extraRadioFeeds = []) {
     } catch (e) {}
   }
 
+  // אם לא נמצא RSS מתאים, מאפשר שליפה ישירה מתוכניות/פודקאסטים ביוטיוב
+  if (!matches.length && q.length >= 2) {
+    const ytShowId = 'yt_show_' + itemIdFor(q).slice(3);
+    const ytShow = {
+      id: ytShowId,
+      category: 'תכניות ופודקאסטים מיוטיוב',
+      name: `${query} (מיוטיוב)`,
+      keywords: [q],
+      type: 'audio_rss',
+      url: `ytsearch:${query}`,
+      description: `פרקים וקטעים עבור "${query}" מתוך יוטיוב.`
+    };
+    dynamicPodcastsCache[ytShowId] = ytShow;
+    matches.push(ytShow);
+  }
+
   return matches;
 }
 
 async function fetchShowEpisodes(feedUrl, limit = 15) {
-  const xml = await fetchTextSafe(feedUrl, 11000, 15 * 1024 * 1024);
+  const rawUrl = String(feedUrl || '').trim();
+
+  // תמיכה בתוכניות טלוויזיה, רדיו ופודקאסטים המבוססים על YouTube (ytsearch: או קישור YouTube)
+  if (rawUrl.startsWith('ytsearch:') || /youtube\.com|youtu\.be/i.test(rawUrl)) {
+    const searchQuery = rawUrl.startsWith('ytsearch:') ? rawUrl.slice(9).trim() : rawUrl;
+    const singleVid = extractYoutubeVideoId(rawUrl);
+
+    if (singleVid) {
+      const resolved = await resolveYoutubeAudioUrl(rawUrl);
+      const ep = {
+        index: 1,
+        guid: singleVid,
+        title: 'פרק / סרטון מיוטיוב',
+        summary: '',
+        pubDate: '',
+        publishedAt: Date.now(),
+        audioUrl: resolved || rawUrl
+      };
+      return { showTitle: 'יוטיוב', episodes: resolved ? [ep] : [], headlines: [{ index: 1, title: ep.title, summary: '', pubDate: '' }] };
+    }
+
+    const videos = await searchYoutubeVideos(searchQuery, Math.min(limit, 10), 60);
+    const resolvedList = await Promise.allSettled(
+      videos.slice(0, Math.min(4, videos.length)).map(v => resolveYoutubeAudioUrl(v.youtubeUrl))
+    );
+
+    const episodes = [];
+    videos.forEach((v, idx) => {
+      const resolvedUrl = idx < resolvedList.length && resolvedList[idx].status === 'fulfilled' ? resolvedList[idx].value : null;
+      if (!resolvedUrl && idx < 4) return;
+      episodes.push({
+        index: episodes.length + 1,
+        guid: v.videoId,
+        title: v.title,
+        summary: `${v.author ? v.author + ' • ' : ''}${v.durationText || ''}`.trim(),
+        pubDate: v.durationText ? `אורך: ${v.durationText}` : '',
+        publishedAt: Date.now() - idx * 1000,
+        audioUrl: resolvedUrl || v.youtubeUrl
+      });
+    });
+
+    const headlines = episodes.slice(0, 10).map(e => ({
+      index: e.index,
+      title: e.title,
+      summary: e.summary,
+      pubDate: e.pubDate
+    }));
+
+    return { showTitle: searchQuery, episodes, headlines };
+  }
+
+  const xml = await fetchTextSafe(rawUrl, 11000, 15 * 1024 * 1024);
   const parsed = xmlParser.parse(xml);
   const ch = (parsed.rss && parsed.rss.channel) || parsed.feed || {};
   const showTitle = decodeBasicEntities(nodeText(ch.title) || '');
   const rawItems = ch.item || ch.entry || [];
   const list = (Array.isArray(rawItems) ? rawItems : [rawItems]).filter(Boolean)
     .map((it, pos) => ({ it, pos, ms: Date.parse(nodeText(it.pubDate || it.published) || '') || 0 }));
-  // החדש ביותר ראשון, גם בפידים שמסודרים מהישן לחדש
   if (list.every(x => x.ms)) list.sort((a, b) => b.ms - a.ms || a.pos - b.pos);
 
   const episodes = [];
@@ -745,11 +1468,12 @@ async function fetchShowEpisodes(feedUrl, limit = 15) {
   for (let i = 0; i < list.length; i++) {
     const { it, ms } = list[i];
     const title = decodeBasicEntities(nodeText(it.title) || `פרק ${i + 1}`);
+    if (BLOCKED_CONTENT_RE.test(title)) continue;
     const summary = decodeBasicEntities(nodeText(it.description || it['itunes:summary'] || it.summary) || '').slice(0, 220);
     const guid = decodeBasicEntities(nodeText(it.guid) || it.id || title);
     const pubDate = formatDateHe(ms);
 
-    if (headlines.length < 10) headlines.push({ index: i + 1, title, summary, pubDate });
+    if (headlines.length < 10) headlines.push({ index: headlines.length + 1, title, summary, pubDate });
 
     const encs = [].concat(it.enclosure || [], it['media:content'] || []);
     for (const enc of encs) {
@@ -775,7 +1499,6 @@ function pickEpisode(episodes, { guid = '', relative = '', number = 0, lastGuid 
     const at = episodes.findIndex(e => e.guid === lastGuid);
     if (at < 0) return null;
     if (relative === 'resume') return episodes[at];
-    // "הבא" = הפרק שיצא אחרי זה ששמעת; "הקודם" = זה שלפניו
     return episodes[relative === 'next' ? at - 1 : at + 1] || null;
   }
   return episodes[(number || 1) - 1] || null;
@@ -790,6 +1513,8 @@ module.exports = {
   searchPodcastsDirectory,
   fetchShowEpisodes,
   pickEpisode,
+  resolveYoutubeAudioUrl,
+  searchYoutubeVideos,
   isPlayableAudioUrl,
   safeFetch,
   readTextLimited,
