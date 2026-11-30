@@ -48,6 +48,16 @@ services:
         sync: false
       - key: GROQ_API_KEYS
         sync: false
+      - key: CF_WORKERS_ACCOUNTS
+        sync: false
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_API_TOKENS
+        sync: false
+      - key: CF_IMAGE_MODEL
+        value: "@cf/black-forest-labs/flux-1-schnell"
+      - key: YTDLP_COOKIES_B64
+        sync: false
       - key: GOOGLE_MAPS_API_KEY
         sync: false
       - key: GOOGLE_SEARCH_CX
