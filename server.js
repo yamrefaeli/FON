@@ -468,6 +468,36 @@ function normalizeCallerMemObj(p, raw) {
   };
 }
 
+function tryRepairCallerJson(raw) {
+  const s = String(raw || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim();
+  if (!s || s[0] !== '{') return null;
+  try { return JSON.parse(s); } catch (e) {}
+  // ניסיון חיתוך אחורה עד פסיק או סוגר והשלמת סוגרים פתוחים
+  for (let cut = s.length; cut > 20; cut--) {
+    const ch = s[cut - 1];
+    if (ch !== '}' && ch !== ']' && ch !== '"' && ch !== ',' && !/[0-9el]/.test(ch)) continue;
+    let slice = s.slice(0, cut).replace(/,\s*$/, '');
+    let inStr = false, esc = false;
+    const stack = [];
+    for (let i = 0; i < slice.length; i++) {
+      const c = slice[i];
+      if (esc) { esc = false; continue; }
+      if (c === '\\' && inStr) { esc = true; continue; }
+      if (c === '"') { inStr = !inStr; continue; }
+      if (!inStr) {
+        if (c === '{') stack.push('}');
+        else if (c === '[') stack.push(']');
+        else if ((c === '}' || c === ']') && stack[stack.length - 1] === c) stack.pop();
+      }
+    }
+    if (inStr) slice += '"';
+    slice = slice.replace(/,\s*$/, '') + stack.reverse().join('');
+    try { return JSON.parse(slice); } catch (e) {}
+    if (cut < s.length - 400) break;
+  }
+  return null;
+}
+
 async function loadCallerMemory(phone) {
   const p = digitsOnly(phone);
   if (!p) return null;
@@ -484,7 +514,13 @@ async function loadCallerMemory(phone) {
       let data = null;
       if (res.status === 'ok') {
         try { data = normalizeCallerMemObj(p, JSON.parse(res.contents)); }
-        catch (e) { console.error('memory parse error for caller file:', e.message); }
+        catch (e) {
+          console.error(`memory parse error for caller ***${p.slice(-4)}:`, e.message);
+          const repaired = tryRepairCallerJson(res.contents);
+          data = normalizeCallerMemObj(p, repaired || {});
+          // כותב חזרה קובץ תקין (משוחזר או מאופס) כדי למנוע שגיאה חוזרת בעלייה הבאה
+          writeYemotText(what, JSON.stringify(data), 10000).catch(() => {});
+        }
       } else if (res.status === 'missing') {
         data = normalizeCallerMemObj(p, {});
       }
@@ -493,7 +529,7 @@ async function loadCallerMemory(phone) {
         return data;
       }
       if (callerCache[p]) return callerCache[p].data;
-      // לא הצלחנו לקרוא: זיכרון זמני שלא ייכתב לעולם על הקובץ הקיים
+      // לא הצלחנו לקרוא מהרשת: זיכרון זמני שלא ייכתב לעולם על הקובץ הקיים
       return Object.assign(normalizeCallerMemObj(p, {}), { unsafe: true });
     })().finally(() => { delete memLoading[p]; });
   }
@@ -4825,9 +4861,31 @@ setInterval(() => {
   persistAudioRegistry().catch(() => {}); // כולל מונה תווי הקול החודשי
 }, 600000).unref();
 
+function isSleepHoursIsrael(now = Date.now()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Jerusalem',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(new Date(now));
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const day = map.weekday; // Sun, Mon, Tue, Wed, Thu, Fri, Sat
+    const hour = parseInt(map.hour, 10) % 24;
+    // שבת (מכניסת שבת שישי 16:00 ועד מוצאי שבת) או שעות הלילה (01:00 עד 06:00)
+    if (day === 'Sat') return true;
+    if (day === 'Fri' && hour >= 16) return true;
+    if (hour >= 1 && hour < 6) return true;
+    return false;
+  } catch (e) { return false; }
+}
+
 function needsKeepAlive(now = Date.now()) {
-  if (process.env.KEEP_ALIVE === 'always') return true;
   if (process.env.KEEP_ALIVE === '0') return false;
+  if (isSleepHoursIsrael(now)) return false;
+  if (process.env.KEEP_ALIVE === 'always') return true;
   return Object.values(calls).some(s => now - s.t < 3 * 3600000) ||
     Object.keys(bgTasksByPhone).length > 0 ||
     !!(followPhones && followPhones.size);
@@ -4838,9 +4896,9 @@ function needsKeepAlive(now = Date.now()) {
 // ============================================================================
 async function syncAudioRegistryAndCatalogOnBoot() {
   getMusicCatalog(true).catch(() => {});
-  setInterval(() => getMusicCatalog(true).catch(() => {}), 30 * 60000).unref();
-  setInterval(() => checkFollows().catch(e => console.error('follows:', e.message)), 30 * 60000).unref();
-  setTimeout(() => checkFollows().catch(e => console.error('follows:', e.message)), 120000).unref();
+  setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
+  setInterval(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 30 * 60000).unref();
+  setTimeout(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 120000).unref();
   if (PUBLIC_URL) {
     setInterval(() => {
       if (needsKeepAlive()) fetch(PUBLIC_URL + '/', { signal: AbortSignal.timeout(10000) }).catch(() => {});
