@@ -2075,6 +2075,7 @@ async function translatePromptForFlux(prompt, deadline) {
 async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
   if (!CF_ACCOUNTS.length) throw new Error('CF_WORKERS_ACCOUNTS missing');
   const finalPrompt = await translatePromptForFlux(prompt, deadline);
+  const isFlux = /flux/i.test(CF_IMAGE_MODEL);
   const dims = {
     '1:1': { width: 1024, height: 1024 },
     '16:9': { width: 1024, height: 576 },
@@ -2082,6 +2083,10 @@ async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
     '4:3': { width: 1024, height: 768 },
     '3:4': { width: 768, height: 1024 }
   }[aspectRatio] || { width: 1024, height: 1024 };
+
+  const reqBody = isFlux
+    ? { prompt: finalPrompt, steps: 4 }
+    : { prompt: finalPrompt, width: dims.width, height: dims.height, num_steps: 20 };
 
   let lastErr = 'Cloudflare AI failed';
   for (let i = 0; i < CF_ACCOUNTS.length; i++) {
@@ -2091,16 +2096,12 @@ async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
       const r = await http(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + acc.token, 'User-Agent': CRAWLER_UA },
-        body: JSON.stringify({
-          prompt: finalPrompt,
-          width: dims.width,
-          height: dims.height,
-          num_steps: 4
-        })
+        body: JSON.stringify(reqBody)
       }, 45000, deadline);
 
       if (!r.ok) {
-        lastErr = `Cloudflare HTTP ${r.status}`;
+        const errTxt = (await r.text().catch(() => '')).slice(0, 140);
+        lastErr = `Cloudflare HTTP ${r.status}${errTxt ? ': ' + errTxt : ''}`;
         if (r.status === 429 || r.status === 401 || r.status === 403 || r.status >= 500) {
           markKeyCooldown(acc.token, r.status);
           continue;
