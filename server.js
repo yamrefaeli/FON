@@ -1497,6 +1497,15 @@ function resolveSavedPlaceText(raw, mem) {
   return txt;
 }
 
+function parseGpsPlaceSpec(str) {
+  const m = /^@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:\|(.+))?$/.exec(String(str || '').trim());
+  if (!m) return null;
+  return {
+    spec: { location: { latLng: { latitude: Number(m[1]), longitude: Number(m[2]) } } },
+    label: (m[3] || `${m[1]},${m[2]}`).trim()
+  };
+}
+
 async function runGoogleMapsRoute(args, s, deadline) {
   if (!MAPS_KEY) return { error: 'GOOGLE_MAPS_API_KEY is not configured' };
   const mem = s && s.callerMem;
@@ -1520,24 +1529,29 @@ async function runGoogleMapsRoute(args, s, deadline) {
   originRaw = resolveSavedPlaceText(originRaw, mem);
   destRaw = resolveSavedPlaceText(destRaw, mem);
 
+  const originGps = parseGpsPlaceSpec(originRaw);
+  const destGps = parseGpsPlaceSpec(destRaw);
+  const originInitSpec = originGps ? originGps.spec : { address: originRaw };
+  const destInitSpec = destGps ? destGps.spec : { address: destRaw };
+
   const modeMap = { transit: 'TRANSIT', walking: 'WALK', driving: 'DRIVE', bicycling: 'BICYCLE' };
   const travelMode = modeMap[modeInput] || 'TRANSIT';
-  let originClean = cleanTransitHe(originRaw);
-  let destClean = cleanTransitHe(destRaw);
+  let originClean = cleanTransitHe(originGps ? originGps.label : originRaw);
+  let destClean = cleanTransitHe(destGps ? destGps.label : destRaw);
   const depIso = parseIsraelTimeInput(args.departure_time);
   const arrIso = parseIsraelTimeInput(args.arrival_time);
 
   let notePrefix = '';
-  let v2 = await computeRoutesV2Call({ address: originRaw }, { address: destRaw }, travelMode, depIso, arrIso, deadline);
+  let v2 = await computeRoutesV2Call(originInitSpec, destInitSpec, travelMode, depIso, arrIso, deadline);
 
-  if ((!v2.routes || !v2.routes.length) && MAPS_KEY) {
+  if ((!v2.routes || !v2.routes.length) && MAPS_KEY && (!originGps || !destGps)) {
     const [oPlaces, dPlaces] = await Promise.all([
-      queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
-      queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
+      originGps ? Promise.resolve([]) : queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
+      destGps ? Promise.resolve([]) : queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
     ]);
     if (oPlaces.length || dPlaces.length) {
-      const oSpec = oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw };
-      const dSpec = dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw };
+      const oSpec = originGps ? originGps.spec : (oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw });
+      const dSpec = destGps ? destGps.spec : (dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw });
       if (oPlaces[0] && oPlaces[0].name) originClean = oPlaces[0].name;
       if (dPlaces[0] && dPlaces[0].name) destClean = dPlaces[0].name;
       v2 = await computeRoutesV2Call(oSpec, dSpec, travelMode, depIso, arrIso, deadline);
@@ -1545,7 +1559,7 @@ async function runGoogleMapsRoute(args, s, deadline) {
   }
 
   if (v2.ok && (!v2.routes || !v2.routes.length) && travelMode === 'TRANSIT' && !depIso && !arrIso) {
-    const morningTry = await computeRoutesV2Call({ address: originRaw }, { address: destRaw }, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
+    const morningTry = await computeRoutesV2Call(originInitSpec, destInitSpec, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
     if (morningTry.routes && morningTry.routes.length) {
       v2 = morningTry;
       notePrefix = 'כעת אין אוטובוסים פעילים, בבוקר הקרוב:';
@@ -3982,8 +3996,8 @@ for (const c of CFG) {
 const EXT_FIRST = EXTS[Object.keys(EXTS)[0]] || { p: EXT, d: '/' + EXT, sys: '', g: DEFAULT_GREET };
 const AGAIN = 'לא שמעתי טוב, דבר שוב';
 const ERR = 'תקלה קטנה, ננסה עוד פעם';
-const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה הקש 2, להיסטוריה 9';
-const MENU = 'להקלטה הקש 1, להקלדה הקש 2';
+const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לרדיו חי 7, להיסטוריה 9';
+const MENU = 'להקלטה הקש 1, להקלדה 2, לחדשות 5';
 const KB_MORE = 'לבקשה נוספת, הקש 1 להקלטה או 2 להקלדה';
 const KB_START = 'הקלד את הבקשה ללא הגבלת אורך ובסיום הקש סולמית';
 const BACK_FROM_PLAYER = 'חזרת מההשמעה. להמשך ההאזנה הקש 3, להקלטה 1, להקלדה 2';
@@ -4068,7 +4082,8 @@ const ansFor = (s, pre) => { s.n++; s.mode = 'ans'; s.p = 'A' + s.e + s.n; retur
 const routeChoiceFor = (s, pre) => { s.n++; s.mode = 'route_choice'; s.p = 'R' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
 const emailConfirmFor = (s, pre) => { s.n++; s.mode = 'confirm_email'; s.p = 'E' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,12' + TAP_EMPTY; };
 const bgResumeChoiceFor = (s, pre) => { s.n++; s.mode = 'bg_resume_choice'; s.p = 'B' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
-const BUILDERS = { ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor, bg_resume: bgResumeChoiceFor };
+const newsHubFor = (s, pre) => { s.n++; s.mode = 'news_hub'; s.p = 'N' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
+const BUILDERS = { ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor, bg_resume: bgResumeChoiceFor, news_hub: newsHubFor };
 
 const KB_KEYS = { '3': 'אבג', '2': 'דהו', '6': 'זחט', '5': 'יכךל', '4': 'מםנן', '9': 'סעפף', '8': 'צץק', '7': 'רשת' };
 const KB_KEYS_EN = { '2': 'abc', '3': 'def', '4': 'ghi', '5': 'jkl', '6': 'mno', '7': 'pqrs', '8': 'tuv', '9': 'wxyz' };
@@ -4618,10 +4633,93 @@ async function handleBgResume(s, q) {
   return await speakAndReturn(s, `בנושא ${task.title}: ${task.resultSpeech} להמשך אותה שיחה הקש 1 להקלטה או 2 להקלדה.`, Date.now() + 55000, 'ans', '');
 }
 
+// ============================================================================
+// מוקד חדשות עצמאי לחלוטין (מקש 5 בתפריט — אפס טוקנים ואפס פרומפט!)
+// ============================================================================
+let newsFlashesCache = { at: 0, speech: '' };
+
+async function fetchLatestNewsFlashesSpeech() {
+  if (newsFlashesCache.speech && Date.now() - newsFlashesCache.at < 180000) return newsFlashesCache.speech;
+  const items = [];
+  const rssUrls = [
+    'https://www.ynet.co.il/Integration/StoryRss1854.xml',
+    'https://www.maariv.co.il/Rss/RssFeedsMivzakim'
+  ];
+  for (const u of rssUrls) {
+    try {
+      const r = await safeFetch(u, { timeoutMs: 7000 });
+      if (!r.ok) continue;
+      const xml = await readTextLimited(r, 1024 * 1024);
+      const matches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, 6);
+      for (const m of matches) {
+        const block = m[1];
+        const tMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
+        const pMatch = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block);
+        const title = stripHtml(tMatch ? tMatch[1] : '').replace(/\s+/g, ' ').trim();
+        const ms = pMatch ? Date.parse(stripHtml(pMatch[1])) : 0;
+        const hhmm = ms ? fmtTimeIL(ms) : '';
+        if (title && title.length > 6) items.push(`${hhmm ? 'בשעה ' + hhmm + ': ' : ''}${title}`);
+        if (items.length >= 5) break;
+      }
+      if (items.length >= 4) break;
+    } catch (e) {}
+  }
+
+  if (!items.length) {
+    try {
+      const feed = await fetchShowEpisodes('https://www.spreaker.com/show/6095076/episodes/feed', 3);
+      for (const h of (feed.headlines || []).slice(0, 4)) items.push(h.title);
+    } catch (e) {}
+  }
+
+  const header = items.length
+    ? `מבזקי החדשות האחרונים: ${items.slice(0, 5).map((x, i) => `מבזק ${i + 1}: ${x}.`).join(' ')}`
+    : 'לא הצלחתי לטעון כותרות כתובות כרגע, אך ניתן להאזין למהדורות המוקלטות.';
+  const tail = ' להאזנה למהדורת השעה המוקלטת של כאן רשת ב הקש 1, למהדורת גלי צהל הקש 2, לרענון המבזקים הקש 5, לרדיו בשידור חי הקש 7, לחזרה לשיחה הקש 0.';
+  const speech = header + tail;
+  if (items.length) newsFlashesCache = { at: Date.now(), speech };
+  return speech;
+}
+
+async function enterNewsHub(s, forceRefresh = false) {
+  if (forceRefresh) newsFlashesCache.at = 0;
+  startJob(s, async t => {
+    const dl = Date.now() + 35000;
+    const speech = await fetchLatestNewsFlashesSpeech();
+    return { pending: await synthesizeReply(t, speech, dl, 'news_hub', ''), text: speech };
+  }, 'מושכת את מבזקי החדשות העדכניים');
+  return await holdStep(s, null);
+}
+
+async function handleNewsHubKey(s, q) {
+  const d = digitsOf(q[s.p]);
+  if (d === '1' || d === '2') {
+    const showId = d === '1' ? 'kan_hourly' : 'glz_news';
+    const feedUrl = d === '1'
+      ? 'https://www.spreaker.com/show/6095076/episodes/feed'
+      : 'https://omny.fm/shows/glz/playlists/news.rss';
+    const label = d === '1' ? 'חדשות כאן - מהדורת השעה' : 'חדשות גלי צהל';
+    try {
+      const feed = await fetchShowEpisodes(feedUrl, 3);
+      const ep = feed.episodes && feed.episodes[0];
+      if (!ep) return await tapAny(s, 'לא נמצאה מהדורה מוקלטת כרגע');
+      const item = episodeItem({ id: showId }, label, ep);
+      return await startDirectPlay(s, item, null);
+    } catch (e) {
+      return await tapAny(s, 'לא ניתן היה לטעון את המהדורה כרגע');
+    }
+  }
+  if (d === '5') return await enterNewsHub(s, true);
+  if (d === '7' && LIVE_STREAM_EXT) return `go_to_folder=/${LIVE_STREAM_EXT}`;
+  s.mode = 'menu';
+  return await tapAny(s, KB_MORE);
+}
+
 async function handleMenuKey(s, q) {
   const d = digitsOf(q[s.p]);
   if (d === '1') return await askFor(s, 'דבר אחרי הצליל');
   if (d === '2') { s.buf = ''; return await kbAsk(s, KB_START); }
+  if (d === '5') return await enterNewsHub(s, false);
   if (d === '3' || d === '4' || d === '7') {
     if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
     const mem = s.callerMem;
@@ -4638,7 +4736,10 @@ async function handleMenuKey(s, q) {
       return await tapAny(s, `ממשיכים את השיחה בנושא ${conv.title}`);
     }
     const alert = mem && mem.alerts && mem.alerts[0];
-    if (!alert) return await tapAny(s, MENU, null);
+    if (!alert) {
+      if (LIVE_STREAM_EXT) return `go_to_folder=/${LIVE_STREAM_EXT}`;
+      return await tapAny(s, MENU, null);
+    }
     return await startDirectPlay(s, alert.item, null, () => updateCallerMemory(s.ph, m => { m.alerts = m.alerts.filter(a => a.item.id !== alert.item.id); }));
   }
   if (d === '9' && HISTORY_EXT) return `go_to_folder=/${HISTORY_EXT}`;
@@ -4653,10 +4754,11 @@ async function turnStep(s, q) {
   if (s.mode === 'confirm_email') return await handleEmailConfirmStep(s, q);
   if (s.mode === 'reenter_email_rec') return await handleReenterEmailAudio(s, q);
   if (s.mode === 'route_choice') return await handleRouteMenuKey(s, q);
+  if (s.mode === 'news_hub') return await handleNewsHubKey(s, q);
 
   if (s.mode === 'ans') {
     const d = digitsOf(q[s.p]);
-    if (!/^[1234679]$/.test(d)) return await tapAny(s, KB_MORE);
+    if (!/^[12345679]$/.test(d)) return await tapAny(s, KB_MORE);
     if (d === '1' || d === '2') s.interruptedLast = true;
     return await handleMenuKey(s, q);
   }
@@ -5024,6 +5126,11 @@ async function runSelftest() {
       must(res.status === 'ok' && res.songs.length > 0, 'לא נמצא שיר מלא לבדיקה (נועה קירל - יוניקורן)');
       return { title: res.songs[0].title, source: res.songs[0].source, size_bytes: res.songs[0].sizeBytes || 0 };
     }),
+    check('tv_youtube_show', true, async () => {
+      const feed = await fetchShowEpisodes('ytsearch:קופה ראשית פרק מלא כאן 11', 2);
+      must(feed.episodes && feed.episodes.length > 0, 'לא נחלץ קישור שמע לפרק של קופה ראשית מיוטיוב');
+      return { episodes: feed.episodes.length, first_title: feed.episodes[0].title };
+    }),
     check('ffmpeg', true, async () => {
       must(FFMPEG, 'ffmpeg לא זמין');
       await execFileP(FFMPEG, ['-version'], { timeout: 8000 });
@@ -5238,11 +5345,44 @@ function needsKeepAlive(now = Date.now()) {
     !!(reminderPhones && reminderPhones.size);
 }
 
+const LIVE_RADIO_STATIONS = [
+  { sub: '1', name: 'כאן רשת ב', url: 'https://kanliveicy.media.kan.org.il/icy/kanbet_mp3' },
+  { sub: '2', name: '103FM', url: 'http://103fm.live.streamgates.net/103fm_live/1multix/icecast.audio' },
+  { sub: '3', name: 'גלי צה"ל', url: 'http://glzwizzlv.bynetcdn.com/glz_mp3' },
+  { sub: '4', name: 'גלגלצ', url: 'http://glzwizzlv.bynetcdn.com/glglz_mp3' },
+  { sub: '5', name: 'כאן גימל', url: 'https://kanliveicy.media.kan.org.il/icy/kangimmel_mp3' },
+  { sub: '6', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' }
+];
+
+async function setupLiveRadioExtensionOnYemot() {
+  if (!TOKEN || !LIVE_STREAM_EXT) return;
+  const radioDir = '/' + LIVE_STREAM_EXT;
+  try {
+    await writeYemotText(`ivr2:${radioDir}/ext.ini`, 'type=menu\ntitle=רדיו בשידור חי', 10000);
+    for (const st of LIVE_RADIO_STATIONS) {
+      await writeYemotText(`ivr2:${radioDir}/${st.sub}/ext.ini`, `type=online_radio\nonline_radio_url=${st.url}\ntitle=${st.name}`, 8000);
+    }
+    for (const backKey of ['0', '8']) {
+      await writeYemotText(`ivr2:${radioDir}/${backKey}/ext.ini`, `type=go_to_folder\ngo_to_folder=/${CHAT_EXT}`, 8000);
+    }
+    const existingWavs = await listYemotWavSet(radioDir);
+    if (!existingWavs.has('M1000')) {
+      const menuSpeech = 'רדיו בשידור חי. לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלץ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6. ליציאה מהשידור חזרה לתפריט הקש כוכבית, ולחזרה לשיחה עם תהילה הקש 8 או 0.';
+      const wavBuf = await ttsMergedWav(menuSpeech, Date.now() + 25000, { voice: VOICE });
+      await upload('M1000', wavBuf, Date.now() + 25000, radioDir, 22000);
+    }
+    console.log(`live radio menu configured on ${radioDir} (${LIVE_RADIO_STATIONS.length} stations)`);
+  } catch (e) {
+    console.error('live radio setup note:', e.message);
+  }
+}
+
 // ============================================================================
 // סנכרון בעליית השרת: טעינת קבצי הקול הקיימים, ניקוי זמניים והפעלת משימות מחזוריות
 // ============================================================================
 async function syncAudioRegistryAndCatalogOnBoot() {
   getMusicCatalog(true).catch(() => {});
+  setupLiveRadioExtensionOnYemot().catch(() => {});
   setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 30 * 60000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) checkReminders().catch(e => console.error('reminders:', e.message)); }, 60000).unref();
