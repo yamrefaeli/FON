@@ -474,12 +474,16 @@ function normalizeCallerMemObj(p, raw) {
   };
 }
 
+function encodeCallerMemoryIni(mem) {
+  return 'b64=' + Buffer.from(JSON.stringify(mem), 'utf8').toString('base64url');
+}
+
 function tryRepairCallerJson(raw) {
   const s = String(raw || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim();
   if (!s || s[0] !== '{') return null;
   try { return JSON.parse(s); } catch (e) {}
-  // ניסיון חיתוך אחורה עד פסיק או סוגר והשלמת סוגרים פתוחים
-  for (let cut = s.length; cut > 20; cut--) {
+  // ניסיון חיתוך אחורה על כל אורך הקובץ עד פסיק או סוגר והשלמת סוגרים פתוחים
+  for (let cut = s.length; cut > 2; cut--) {
     const ch = s[cut - 1];
     if (ch !== '}' && ch !== ']' && ch !== '"' && ch !== ',' && !/[0-9el]/.test(ch)) continue;
     let slice = s.slice(0, cut).replace(/,\s*$/, '');
@@ -499,9 +503,17 @@ function tryRepairCallerJson(raw) {
     if (inStr) slice += '"';
     slice = slice.replace(/,\s*$/, '') + stack.reverse().join('');
     try { return JSON.parse(slice); } catch (e) {}
-    if (cut < s.length - 400) break;
   }
   return null;
+}
+
+function decodeCallerMemoryIni(raw) {
+  const s = String(raw || '').trim();
+  const m = /(?:^|\n)\s*b64=([A-Za-z0-9_-]+)/.exec(s);
+  if (m && m[1]) {
+    return JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8'));
+  }
+  return JSON.parse(s);
 }
 
 async function loadCallerMemory(phone) {
@@ -519,13 +531,17 @@ async function loadCallerMemory(phone) {
       const res = await readYemotText(what);
       let data = null;
       if (res.status === 'ok') {
-        try { data = normalizeCallerMemObj(p, JSON.parse(res.contents)); }
-        catch (e) {
-          console.error(`memory parse error for caller ***${p.slice(-4)}:`, e.message);
+        try {
+          data = normalizeCallerMemObj(p, decodeCallerMemoryIni(res.contents));
+          // אם הקובץ הישן עדיין היה ב-JSON גולמי, נשדרג אותו ברקע לפורמט b64 חסין
+          if (!/^\s*b64=/.test(res.contents)) {
+            writeYemotText(what, encodeCallerMemoryIni(data), 10000).catch(() => {});
+          }
+        } catch (e) {
+          console.warn(`migrating/repairing legacy INI memory for caller ***${p.slice(-4)}`);
           const repaired = tryRepairCallerJson(res.contents);
           data = normalizeCallerMemObj(p, repaired || {});
-          // כותב חזרה קובץ תקין (משוחזר או מאופס) כדי למנוע שגיאה חוזרת בעלייה הבאה
-          writeYemotText(what, JSON.stringify(data), 10000).catch(() => {});
+          writeYemotText(what, encodeCallerMemoryIni(data), 10000).catch(() => {});
         }
       } else if (res.status === 'missing') {
         data = normalizeCallerMemObj(p, {});
@@ -553,7 +569,7 @@ function updateCallerMemory(phone, mutator) {
     let saved = false;
     const what = memFilePath(p);
     if (!mem.unsafe && what) {
-      try { saved = await writeYemotText(what, JSON.stringify(mem), 10000); }
+      try { saved = await writeYemotText(what, encodeCallerMemoryIni(mem), 10000); }
       catch (e) { console.error('memory save error:', e.message); }
     }
     return { mem, saved, result };
