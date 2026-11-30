@@ -490,15 +490,139 @@ const cleanSearchTerm = s => String(s || '').split(/\s+/).filter(w => w && !SEAR
 const INVIDIOUS_INSTANCES = [
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
+  'https://invidious.tiekoetter.com',
   'https://yt.artemislena.eu',
-  'https://invidious.privacyredirect.com'
+  'https://invidious.jing.rocks'
 ];
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
-  'https://pipedapi.tokhmi.xyz',
-  'https://api.piped.private.coffee'
+  'https://pipedapi.reallyaweso.me',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.private.coffee',
+  'https://pipedapi.drgns.space'
 ];
+
+// ============================================================================
+// מנוע SoundCloud לחילוץ שירים ישראליים מלאים ב-MP3 ישיר (ללא חסימות ענן וללא 30 שניות!)
+// ============================================================================
+let scClientCache = { id: '', expiresAt: 0 };
+
+async function getSoundCloudClientId() {
+  if (scClientCache.id && scClientCache.expiresAt > Date.now()) return scClientCache.id;
+  const envCid = String(process.env.SOUNDCLOUD_CLIENT_ID || '').trim();
+  if (envCid) { scClientCache = { id: envCid, expiresAt: Date.now() + 12 * 3600000 }; return envCid; }
+  try {
+    const html = await fetchTextSafe('https://soundcloud.com', 8000, 2 * 1024 * 1024, { 'User-Agent': BROWSER_UA });
+    const scripts = (html.match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'\s>]+\.js/g) || []).slice(-5).reverse();
+    for (const jsUrl of scripts) {
+      try {
+        const js = await fetchTextSafe(jsUrl, 8000, 4 * 1024 * 1024, { 'User-Agent': BROWSER_UA });
+        const m = /client_id\s*:\s*["']([a-zA-Z0-9]{32})["']/.exec(js) || /client_id=([a-zA-Z0-9]{32})/.exec(js);
+        if (m && m[1]) {
+          scClientCache = { id: m[1], expiresAt: Date.now() + 6 * 3600000 };
+          return m[1];
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return '';
+}
+
+async function resolveSoundCloudStreamFromTrack(track, cid) {
+  if (!track || !track.media || !Array.isArray(track.media.transcodings)) return null;
+  // עדיפות ל-MP3 ישיר (progressive), שאינו דורש פענוח HLS
+  const prog = track.media.transcodings.find(t => t && t.url && t.format && t.format.protocol === 'progressive');
+  const chosen = prog || track.media.transcodings.find(t => t && t.url && String(t.preset || '').includes('mp3'));
+  if (!chosen || !chosen.url) return null;
+  try {
+    const sep = chosen.url.includes('?') ? '&' : '?';
+    const j = JSON.parse(await fetchTextSafe(`${chosen.url}${sep}client_id=${encodeURIComponent(cid)}`, 6500, 256 * 1024, { 'User-Agent': BROWSER_UA }));
+    return (j && j.url) || null;
+  } catch (e) { return null; }
+}
+
+async function resolveSoundCloudPermalink(permalinkUrl) {
+  const cid = await getSoundCloudClientId();
+  if (!cid) return null;
+  try {
+    const u = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(permalinkUrl)}&client_id=${encodeURIComponent(cid)}`;
+    const track = JSON.parse(await fetchTextSafe(u, 7000, 1024 * 1024, { 'User-Agent': BROWSER_UA }));
+    return await resolveSoundCloudStreamFromTrack(track, cid);
+  } catch (e) { return null; }
+}
+
+async function findSoundCloudFullSongs(searchQueries, names, songTitle, limit = 6) {
+  const cid = await getSoundCloudClientId();
+  if (!cid) return [];
+  const uniqQueries = [...new Set(searchQueries.map(q => String(q || '').trim()).filter(Boolean))].slice(0, 3);
+  if (!uniqQueries.length) return [];
+
+  const allTracks = [];
+  const seenIds = new Set();
+  await Promise.allSettled(uniqQueries.map(async q => {
+    const u = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=12&client_id=${encodeURIComponent(cid)}`;
+    const j = JSON.parse(await fetchTextSafe(u, 7500, 2 * 1024 * 1024, { 'User-Agent': BROWSER_UA }));
+    for (const t of (j.collection || [])) {
+      if (!t || !t.id || seenIds.has(t.id)) continue;
+      const durMs = Number(t.duration) || 0;
+      const fullMs = Number(t.full_duration) || durMs;
+      // חסימת דגימות של 30 שניות (Go+ SNIP) וקטעים קצרים מ-95 שניות
+      if (t.policy === 'SNIP' || durMs < 95000 || (fullMs > durMs + 5000 && durMs <= 45000)) continue;
+      const title = decodeBasicEntities(t.title || '');
+      const uploader = decodeBasicEntities((t.user && (t.user.username || t.user.full_name)) || '');
+      if (!title || BLOCKED_CONTENT_RE.test(title) || BLOCKED_CONTENT_RE.test(uploader)) continue;
+      seenIds.add(t.id);
+      allTracks.push({ track: t, title, uploader, durSec: Math.round(durMs / 1000) });
+    }
+  }));
+
+  if (!allTracks.length) return [];
+
+  // ניקוד התאמה לשם הזמר ו/או השיר (בעברית או באנגלית)
+  const allMatchNames = [...new Set([...names, ...uniqQueries.flatMap(q => q.split(/\s+-\s+/))])].filter(x => x && x.length >= 2);
+  const scored = allTracks.map(item => {
+    const hay = `${item.title} ${item.uploader}`;
+    let score = 0;
+    if (matchesRequest(hay, names, songTitle)) score = 4;
+    else if (allMatchNames.some(n => nameMatches(hay, n)) && (!songTitle || nameMatches(hay, songTitle) || uniqQueries.some(q => nameMatches(hay, q)))) score = 3;
+    else if (uniqQueries.some(q => nameMatches(hay, q))) score = 2;
+    else if (names.some(n => nameMatches(hay, n)) || (songTitle && nameMatches(hay, songTitle))) score = 1;
+    // העדפה לשירים מקוריים על פני רמיקסים ארוכים כשלא ביקשו רמיקס
+    if (!/רמיקס|remix/i.test(songTitle || '') && /remix|רמיקס/i.test(item.title)) score -= 0.5;
+    return { ...item, score };
+  }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+
+  const candidates = scored.slice(0, Math.min(limit + 2, 6));
+  const resolved = await Promise.allSettled(candidates.map(c => resolveSoundCloudStreamFromTrack(c.track, cid)));
+
+  const out = [];
+  candidates.forEach((c, idx) => {
+    const audioUrl = resolved[idx].status === 'fulfilled' ? resolved[idx].value : null;
+    if (!audioUrl) return;
+    const pubMs = Date.parse(c.track.created_at || c.track.display_date || '') || (Date.now() - idx * 1000);
+    const durText = formatDurationSeconds(c.durSec);
+    out.push({
+      id: 'sc_' + c.track.id,
+      type: 'song',
+      title: `${c.title}${c.uploader && !nameMatches(c.title, c.uploader) ? ' - ' + c.uploader : ''}`.slice(0, 150),
+      source: `SoundCloud${durText ? ' (' + durText + ')' : ''}`,
+      pageUrl: c.track.permalink_url || '',
+      audioUrl,
+      publishedAt: pubMs,
+      publishedHe: formatDateHe(pubMs),
+      mediaKind: 'audio',
+      downloadAllowed: true,
+      albumArticle: false,
+      possibleSample: false,
+      titleMatch: c.score >= 2,
+      durationText: durText,
+      durationSeconds: c.durSec
+    });
+  });
+
+  return out;
+}
 
 const resolvedAudioCache = new Map(); // videoId -> { url, expiresAt }
 
@@ -783,25 +907,26 @@ async function resolveViaPiped(videoId) {
 async function resolveViaCobalt(youtubeUrl) {
   const endpoints = [
     process.env.COBALT_API_URL,
-    'https://api.cobalt.tools/',
-    'https://cobalt-api.kwiatekmiki.com/'
+    'https://cobalt.meowing.de/',
+    'https://cobalt.canine.tools/',
+    'https://cbl.tnix.dev/',
+    'https://api.cobalt.tools/'
   ].filter(Boolean);
 
-  for (const ep of endpoints) {
-    try {
-      const r = await safeFetch(ep, {
-        method: 'POST',
-        timeoutMs: 6500,
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ url: youtubeUrl, downloadMode: 'audio', audioFormat: 'mp3' })
-      });
-      if (r.ok) {
-        const j = JSON.parse(await readTextLimited(r, 512 * 1024));
-        if (j && j.url) return j.url;
-      }
-    } catch (e) {}
-  }
-  return null;
+  const tasks = endpoints.map(async ep => {
+    const r = await safeFetch(ep, {
+      method: 'POST',
+      timeoutMs: 7000,
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': BROWSER_UA },
+      body: JSON.stringify({ url: youtubeUrl, downloadMode: 'audio', audioFormat: 'mp3' })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = JSON.parse(await readTextLimited(r, 512 * 1024));
+    if (j && j.url) return j.url;
+    throw new Error('no cobalt url');
+  });
+
+  try { return await Promise.any(tasks); } catch (e) { return null; }
 }
 
 let ytDlpInitPromise = null;
@@ -902,6 +1027,11 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
   const raw = String(youtubeUrl || '').trim();
   if (!raw) return null;
 
+  // תמיכה בריענון קישור SoundCloud קבוע
+  if (/soundcloud\.com\//i.test(raw)) {
+    return await resolveSoundCloudPermalink(raw);
+  }
+
   let vid = extractYoutubeVideoId(raw);
   if (!vid && !/^https?:\/\//i.test(raw)) {
     const found = await searchYoutubeVideos(raw, 1, 50);
@@ -914,24 +1044,21 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
 
   const canonicalUrl = `https://www.youtube.com/watch?v=${vid}`;
 
-  // שלב 1: Innertube (ANDROID_VR / IOS) ב-HTTP קל ומהיר (ללא עומס CPU)
-  let audioUrl = await resolveViaInnertube(vid);
+  // שלב 1: Cobalt קהילתי + Piped + Invidious במקביל (עוקפים חסימת IP של דאטה-סנטר!)
+  let audioUrl = null;
+  try {
+    audioUrl = await Promise.any([
+      resolveViaCobalt(canonicalUrl).then(u => { if (!u) throw new Error('null'); return u; }),
+      resolveViaPiped(vid).then(u => { if (!u) throw new Error('null'); return u; }),
+      resolveViaInvidious(vid).then(u => { if (!u) throw new Error('null'); return u; })
+    ]);
+  } catch (e) {}
 
-  // שלב 2: Invidious / Piped ב-HTTP במקביל
-  if (!audioUrl) {
-    try {
-      audioUrl = await Promise.any([
-        resolveViaInvidious(vid).then(u => { if (!u) throw new Error('null'); return u; }),
-        resolveViaPiped(vid).then(u => { if (!u) throw new Error('null'); return u; })
-      ]);
-    } catch (e) {}
-  }
+  // שלב 2: Innertube ישיר
+  if (!audioUrl) audioUrl = await resolveViaInnertube(vid);
 
-  // שלב 3: yt-dlp כגיבוי חזק עם הגבלת תהליכים מקביליים
+  // שלב 3: yt-dlp כגיבוי
   if (!audioUrl) audioUrl = await resolveViaYtDlp(canonicalUrl);
-
-  // שלב 4: Cobalt כגיבוי אחרון
-  if (!audioUrl) audioUrl = await resolveViaCobalt(canonicalUrl);
 
   if (audioUrl) {
     resolvedAudioCache.set(vid, { url: audioUrl, expiresAt: Date.now() + 20 * 60000 });
@@ -1253,12 +1380,26 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   const failed = new Set();
   const succeeded = new Set();
 
-  // חיפוש מקבילי באתרי המוזיקה + YouTube + Apple Music metadata
+  // חיפוש מקבילי באתרי המוזיקה + Apple Music metadata (שמספק גם כתיב רשמי באנגלית כמו Unicorn!) + SoundCloud + YouTube
+  const commercialPromise = findCommercialReleases(names.length ? names : [songTitle], names.length ? songTitle : '');
+
+  const scPromise = (async () => {
+    const baseQ = [...(names.length ? [names[0]] : []), songTitle].filter(Boolean).join(' ').trim();
+    const scQueries = [baseQ];
+    for (const al of names.slice(1, 3)) scQueries.push([al, songTitle].filter(Boolean).join(' ').trim());
+    // מעשירים בשם השיר והזמר הרשמיים שחזרו מ-Apple Music (למשל "יוניקורן" -> "Noa Kirel Unicorn")!
+    try {
+      const comm = await commercialPromise;
+      if (comm && comm[0]) scQueries.push(`${comm[0].artist} ${comm[0].track}`.trim());
+    } catch (e) {}
+    const list = await findSoundCloudFullSongs(scQueries, names, songTitle, limit);
+    if (list.length) succeeded.add('SoundCloud');
+    return list;
+  })().catch(() => { failed.add('SoundCloud'); return []; });
+
   const ytPromise = findYoutubeFullSongs(names, songTitle, limit)
     .then(list => { if (list.length) succeeded.add('YouTube'); return list; })
     .catch(() => { failed.add('YouTube'); return []; });
-
-  const commercialPromise = findCommercialReleases(names.length ? names : [songTitle], names.length ? songTitle : '');
 
   await Promise.all(sites.flatMap(site => terms.map(async term => {
     try {
@@ -1291,14 +1432,16 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   }
 
   const blocked = [];
-  const [siteSongs, ytSongs, commercial] = await Promise.all([
+  const [siteSongs, scSongs, ytSongs, commercial] = await Promise.all([
     postsToSongs(uniqueEntries, names, songTitle, blocked),
+    scPromise,
     ytPromise,
     commercialPromise
   ]);
 
   let songs = [
     ...siteSongs,
+    ...scSongs,
     ...ytSongs,
     ...musicStore.tracks.filter(t => matchesRequest(t.title + ' ' + mediaFileName(t.audioUrl), names, songTitle))
   ];
@@ -1341,9 +1484,12 @@ async function scrapeFreshMusicTracks() {
     ...sources.map(async src => collect(parseFeedPosts(await fetchTextSafe(src.url, 8000)), src.name)),
     ...musicSites().map(async site => collect(await searchSite(site, 'סינגל'), site.name)),
     ...DEFAULT_ISRAELI_SEED_QUERIES.slice(0, 4).map(async q => {
+      const cleanQ = q.replace(/\s*שיר מלא$/i, '').trim();
+      const scList = await findSoundCloudFullSongs([cleanQ], [cleanQ], '', 1).catch(() => []);
+      if (scList[0]) { found.push(scList[0]); return; }
       const vids = await searchYoutubeVideos(q, 1, 60);
       if (!vids[0]) return;
-      const audioUrl = await resolveViaInnertube(vids[0].videoId).catch(() => null);
+      const audioUrl = await resolveYoutubeAudioUrl(vids[0].youtubeUrl).catch(() => null);
       if (audioUrl) {
         found.push({
           id: 'yt_' + vids[0].videoId,
