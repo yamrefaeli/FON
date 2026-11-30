@@ -23,6 +23,7 @@ const {
   searchPodcastsDirectory,
   fetchShowEpisodes,
   pickEpisode,
+  resolveYoutubeAudioUrl,
   safeFetch,
   readTextLimited,
   itemIdFor,
@@ -464,6 +465,11 @@ function normalizeCallerMemObj(p, raw) {
     alerts: arr(parsed.alerts, 10),
     bookmarks: arr(parsed.bookmarks, 30), // סימניות מגרסה 4 נשמרות
     completedBgTasks: arr(parsed.completedBgTasks, 8),
+    savedPlaces: obj(parsed.savedPlaces),
+    savedRoutes: arr(parsed.savedRoutes, 15),
+    contacts: obj(parsed.contacts),
+    lists: obj(parsed.lists),
+    reminders: arr(parsed.reminders, 15),
     lastCall: parsed.lastCall || null
   };
 }
@@ -773,17 +779,41 @@ async function sendViaGasEmail({ to, subject, body, htmlBody, badgeText, files, 
   };
 }
 
-const defaultRecipient = s => String((s && s.callerMem && s.callerMem.email) || TARGET_EMAIL || '').trim().toLowerCase();
+// מחזיר אך ורק כתובת מייל אישית של המתקשר (לעולם לא את מייל המנהל TARGET_EMAIL כברירת מחדל למתקשר מזוהה!)
+const defaultRecipient = s => {
+  const saved = String((s && s.callerMem && s.callerMem.email) || '').trim().toLowerCase();
+  if (saved) return saved;
+  return (s && s.ph) ? '' : String(TARGET_EMAIL || '').trim().toLowerCase();
+};
+
+function resolveContactEmail(s, rawInput) {
+  const txt = String(rawInput || '').trim();
+  if (!txt || !s || !s.callerMem || !s.callerMem.contacts) return '';
+  const contacts = s.callerMem.contacts;
+  const cleanKey = txt.replace(/^(?:ה?מייל של|ל|אל)\s+/i, '').trim().toLowerCase();
+  for (const [label, mail] of Object.entries(contacts)) {
+    const l = label.toLowerCase();
+    if (l === cleanKey || cleanKey.includes(l) || l.includes(cleanKey)) return String(mail || '').trim().toLowerCase();
+  }
+  return '';
+}
 
 // שער אימות כתובת מייל מותאמת אישית
 async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPayload, deadline) {
   const requested = String(requestedRecipient || '').trim();
-  const cleanCustom = normalizeSpokenEmailInput(requested);
+  const fromContact = requested ? resolveContactEmail(s, requested) : '';
+  const cleanCustom = fromContact || normalizeSpokenEmailInput(requested);
   if (requested && !cleanCustom) {
-    return { error: 'לא זוהתה כתובת מייל תקינה, ולכן דבר לא נשלח. בקשי מהמתקשר לומר את הכתובת שוב.' };
+    return { error: 'לא זוהתה כתובת מייל תקינה, ולכן דבר לא נשלח. בקשי מהמתקשר לומר את כתובת המייל שוב.' };
   }
   const defaultClean = defaultRecipient(s);
-  if (!cleanCustom || cleanCustom === defaultClean || (s && s.confirmedEmails && s.confirmedEmails.has(cleanCustom))) {
+  if (!cleanCustom && !defaultClean) {
+    return {
+      status: 'caller_email_missing',
+      instruction_to_model: 'למתקשר עדיין אין כתובת מייל שמורה. שאלי אותו מה כתובת המייל שלו כדי לשמור ולשלוח אליו.'
+    };
+  }
+  if (!cleanCustom || cleanCustom === defaultClean || fromContact || (s && s.confirmedEmails && s.confirmedEmails.has(cleanCustom))) {
     const res = await sendViaGasEmail({ ...mailPayload, to: cleanCustom || defaultClean }, deadline);
     return { status: 'sent', ...res };
   }
@@ -801,24 +831,31 @@ async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPay
 }
 
 // ============================================================================
-// תמלול הקלטות באמצעות Groq Whisper-Large-V3-Turbo
+// תמלול הקלטות באמצעות Groq Whisper-Large-V3-Turbo (עם רוטציה על כל מפתחות הגיבוי)
 // ============================================================================
+const WHISPER_HE_PROMPT = 'שיחה בעברית עם תהילה: שירים, פודקאסטים, כאן רשת ב, 103FM, גלי צהל, ארץ נהדרת, קופה ראשית, ישי ריבו, אייל גולן, עומר אדם, שלמה ארצי, תחבורה ציבורית, מהבית לעבודה, שלח למייל, שטרודל ג׳ימייל נקודה קום.';
+
 async function transcribeHebrewWhisper(wavBuf, deadline) {
   if (!GROQ_KEYS.length || !wavBuf || wavBuf.length < 1500) return '';
-  for (let attempt = 0; attempt < Math.min(2, GROQ_KEYS.length + 1); attempt++) {
-    const key = GROQ_KEYS[rot.groq++ % GROQ_KEYS.length];
+  const maxTries = Math.max(2, GROQ_KEYS.length);
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    const key = pickKeyFromPool(GROQ_KEYS, 'groq');
     try {
       const f = new FormData();
       f.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'recording.wav');
       f.append('model', 'whisper-large-v3-turbo');
       f.append('language', 'he');
+      f.append('prompt', WHISPER_HE_PROMPT);
       f.append('response_format', 'json');
       const r = await http(GROQ_TRANSCRIBE_URL, {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + key, 'User-Agent': CRAWLER_UA },
         body: f
       }, 18000, deadline);
-      if (!r.ok) continue;
+      if (!r.ok) {
+        if (r.status === 429 || r.status === 401 || r.status === 403 || r.status >= 500) markKeyCooldown(key, r.status);
+        continue;
+      }
       const j = await r.json();
       return String(j.text || '').replace(/\s+/g, ' ').trim();
     } catch (e) {
@@ -887,6 +924,18 @@ function buildTurnContext(s, groups) {
   if (mem) {
     if (mem.unsafe) parts.push('זיכרון המתקשר לא נטען כרגע; אל תניחי דבר לגביו.');
     if (mem.notes && mem.notes.length) parts.push(`פרטים קבועים של המתקשר: ${mem.notes.join(' | ')}.`);
+    if (mem.email) parts.push(`מייל שמור של המתקשר: ${mem.email}.`);
+    const placesKeys = Object.keys(mem.savedPlaces || {});
+    if (placesKeys.length) parts.push('כתובות שמורות: ' + placesKeys.map(k => `${k}="${mem.savedPlaces[k]}"`).join('; ') + '.');
+    if (groups.has('transit') && mem.savedRoutes && mem.savedRoutes.length) {
+      parts.push('מסלולים שמורים: ' + mem.savedRoutes.map(r => `${r.name} (${r.origin} -> ${r.destination})`).join('; ') + '.');
+    }
+    const contactKeys = Object.keys(mem.contacts || {});
+    if (contactKeys.length && (groups.has('production') || groups.has('media'))) {
+      parts.push('אנשי קשר למייל: ' + contactKeys.map(k => `${k}=${mem.contacts[k]}`).join('; ') + '.');
+    }
+    const listKeys = Object.keys(mem.lists || {}).filter(k => Array.isArray(mem.lists[k]) && mem.lists[k].length);
+    if (listKeys.length) parts.push('רשימות שמורות: ' + listKeys.map(k => `${k}: [${mem.lists[k].join(', ')}]`).join(' | ') + '.');
     if (groups.has('media')) {
       const lib = (mem.library || []).slice().sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0)).slice(0, 5);
       if (lib.length) parts.push('ספרייה אישית (האחרון ראשון): ' + lib.map(x => `${x.id}="${clip(x.title, 60)}"`).join('; ') + '.');
@@ -1309,8 +1358,8 @@ function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix) {
     parts.push(routes[i].shortSummary);
   }
   const tail = routes.length > 1
-    ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, לשליחה למייל 4, להרחבה והליכה 5, לאוטובוס הבא 8, לשאלה חדשה 0.`
-    : `לשליחה למייל הקש 4, להרחבה והליכה 5, לאוטובוס הבא 8, לשאלה חדשה 0.`;
+    ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, למייל 4, להליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`
+    : `לשליחה למייל הקש 4, להרחבה והליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`;
   parts.push(tail);
   return parts.join(' ');
 }
@@ -1420,12 +1469,43 @@ async function computeRoutesV2Call(originSpec, destSpec, travelMode, depIso, arr
   return { ok: r.ok, status: r.status, routes: j.routes || [], errorMsg: (j.error && j.error.message) || '' };
 }
 
+function resolveSavedPlaceText(raw, mem) {
+  const txt = String(raw || '').trim();
+  if (!txt || !mem || !mem.savedPlaces) return txt;
+  const stripped = txt.replace(/^(?:מה|מ|ל|אל|ה)\s*/i, '').replace(/\s+שלי$/i, '').trim().toLowerCase();
+  for (const [label, addr] of Object.entries(mem.savedPlaces)) {
+    const l = label.trim().toLowerCase();
+    const lStrip = l.replace(/^ה/, '');
+    if (l === txt.toLowerCase() || l === stripped || lStrip === stripped) return addr;
+  }
+  return txt;
+}
+
 async function runGoogleMapsRoute(args, s, deadline) {
   if (!MAPS_KEY) return { error: 'GOOGLE_MAPS_API_KEY is not configured' };
+  const mem = s && s.callerMem;
+  let modeInput = String(args.mode || 'transit').toLowerCase();
+  let originRaw = String(args.origin || '').trim();
+  let destRaw = String(args.destination || '').trim();
+
+  // תמיכה בטעינת מסלול שמור לפי שם אם נשלח ב-origin או כבקשת מסלול שמור
+  if (mem && Array.isArray(mem.savedRoutes) && mem.savedRoutes.length) {
+    const matchRoute = mem.savedRoutes.find(r => {
+      const rn = String(r.name || '').trim().toLowerCase();
+      return rn && (originRaw.toLowerCase() === rn || destRaw.toLowerCase() === rn);
+    });
+    if (matchRoute && (!destRaw || originRaw.toLowerCase() === destRaw.toLowerCase())) {
+      originRaw = matchRoute.origin;
+      destRaw = matchRoute.destination;
+      modeInput = String(matchRoute.mode || modeInput).toLowerCase();
+    }
+  }
+
+  originRaw = resolveSavedPlaceText(originRaw, mem);
+  destRaw = resolveSavedPlaceText(destRaw, mem);
+
   const modeMap = { transit: 'TRANSIT', walking: 'WALK', driving: 'DRIVE', bicycling: 'BICYCLE' };
-  const travelMode = modeMap[String(args.mode || 'transit').toLowerCase()] || 'TRANSIT';
-  const originRaw = String(args.origin || '').trim();
-  const destRaw = String(args.destination || '').trim();
+  const travelMode = modeMap[modeInput] || 'TRANSIT';
   let originClean = cleanTransitHe(originRaw);
   let destClean = cleanTransitHe(destRaw);
   const depIso = parseIsraelTimeInput(args.departure_time);
@@ -1977,8 +2057,24 @@ const GEN_IMAGE_DECL = {
   }
 };
 
+async function translatePromptForFlux(prompt, deadline) {
+  const p = String(prompt || '').trim().slice(0, 1200);
+  if (!p || !/[א-ת]/.test(p)) return p;
+  if (KEYS.length) {
+    try {
+      const r = await textGen({
+        contents: [{ role: 'user', parts: [{ text: `Translate and enrich this Hebrew image description into a concise, vivid English Flux prompt (max 70 words, output English prompt only): ${p}` }] }]
+      }, deadline, 'minimal');
+      const en = responseText(r);
+      if (en && !/[א-ת]/.test(en)) return en.slice(0, 1000);
+    } catch (e) {}
+  }
+  return p;
+}
+
 async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
   if (!CF_ACCOUNTS.length) throw new Error('CF_WORKERS_ACCOUNTS missing');
+  const finalPrompt = await translatePromptForFlux(prompt, deadline);
   const dims = {
     '1:1': { width: 1024, height: 1024 },
     '16:9': { width: 1024, height: 576 },
@@ -1996,7 +2092,7 @@ async function generateOneCloudflareImage(prompt, aspectRatio, deadline) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + acc.token, 'User-Agent': CRAWLER_UA },
         body: JSON.stringify({
-          prompt: String(prompt).slice(0, 1200),
+          prompt: finalPrompt,
           width: dims.width,
           height: dims.height,
           num_steps: 4
@@ -2159,21 +2255,36 @@ async function wikimediaImageUrls(query, deadline) {
     .filter(Boolean);
 }
 
+async function openverseImageUrls(query, deadline) {
+  const u = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=12&mature=false`;
+  const r = await http(u, { headers: { 'User-Agent': CRAWLER_UA, 'Accept': 'application/json' } }, 10000, deadline);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return [];
+  return (j.results || []).map(it => it && it.url).filter(l => typeof l === 'string' && /^https?:\/\//i.test(l));
+}
+
 async function runSearchAndEmailImages(args, s, deadline) {
   const query = String(args.query || '').trim();
   if (!query) return { error: 'לא צוין מה לחפש' };
   const count = Math.min(10, Math.max(1, parseInt(args.count, 10) || 3));
+  const enQuery = String(args.query_english || query).trim();
 
-  let urls = [], source = '', googleError = '';
-  if (SEARCH_KEY && SEARCH_CX) {
+  let urls = [], source = '';
+  if (SEARCH_KEY && SEARCH_CX && !runSearchAndEmailImages._customSearchDisabled) {
     try { urls = await googleImageUrls(query, deadline); source = 'Google'; }
-    catch (e) { if (isBudget(e)) throw e; googleError = e.message; console.error(e.message); }
+    catch (e) {
+      if (isBudget(e)) throw e;
+      if (/does not have the access|403/i.test(e.message)) runSearchAndEmailImages._customSearchDisabled = true;
+    }
   }
   if (!urls.length) {
-    urls = await wikimediaImageUrls(String(args.query_english || query).trim(), deadline);
+    try { urls = await openverseImageUrls(enQuery, deadline); if (urls.length) source = 'Openverse'; } catch (e) {}
+  }
+  if (!urls.length) {
+    urls = await wikimediaImageUrls(enQuery, deadline);
     source = 'ויקישיתוף';
   }
-  if (!urls.length) return { error: 'לא נמצאו תמונות מתאימות' + (googleError ? ' (חיפוש גוגל נכשל)' : '') };
+  if (!urls.length) return { error: 'לא נמצאו תמונות מתאימות' };
 
   const downloaded = await Promise.all(urls.slice(0, count + 4).map((imgUrl, idx) => fetchImageUnder20MB(imgUrl, idx, deadline)));
   const validFiles = downloaded.filter(Boolean).slice(0, count)
@@ -2728,10 +2839,20 @@ function ensureInLibrary(s, item, deadline) {
   return libraryBusy[key];
 }
 
+async function refreshMediaUrlIfNeeded(item) {
+  const ytSource = item.youtubeUrl || item.pageUrl || (String(item.id || '').startsWith('yt_') ? item.id.slice(3) : '');
+  if (!ytSource) return null;
+  try {
+    const fresh = await resolveYoutubeAudioUrl(ytSource);
+    if (fresh) { item.audioUrl = fresh; return fresh; }
+  } catch (e) {}
+  return null;
+}
+
 async function prepareLibraryEntry(s, item, deadline) {
   if (!TOKEN) throw new UserError('החיבור לימות המשיח לא מוגדר');
   const mem = s.ph ? await loadCallerMemory(s.ph) : null;
-  const existing = mem && mem.library.find(e => e.audioUrl === item.audioUrl);
+  const existing = mem && mem.library.find(e => (item.id && e.id === item.id) || e.audioUrl === item.audioUrl);
   if (existing && (await listYemotWavSet(existing.dir)).has('000')) {
     s.callerMem = mem;
     return existing;
@@ -2747,7 +2868,13 @@ async function prepareLibraryEntry(s, item, deadline) {
   const cleanup = () => { for (const x of ['.in', '.wav']) fs.rm(tmp + x, { force: true }, () => {}); };
   let background = false;
   try {
-    await downloadToFile(item.audioUrl, tmp + '.in', deadline);
+    try {
+      await downloadToFile(item.audioUrl, tmp + '.in', deadline);
+    } catch (dlErr) {
+      const refreshed = await refreshMediaUrlIfNeeded(item);
+      if (!refreshed) throw dlErr;
+      await downloadToFile(refreshed, tmp + '.in', deadline);
+    }
     const duration = await ffmpegDuration(tmp + '.in');
     if (item.type === 'song' && duration && duration < MIN_SONG_SEC) {
       throw new UserError(`הקובץ שנמצא נמשך רק ${Math.round(duration)} שניות, כך שזה לא שיר מלא ולא השמעתי אותו`);
@@ -2758,7 +2885,7 @@ async function prepareLibraryEntry(s, item, deadline) {
     const uploadPart = async (i, partDeadline) => {
       let buf;
       if (FFMPEG) {
-        await execFileP(FFMPEG, ['-y', '-v', 'error', ...(i ? ['-ss', String(i * PART_SEC)] : []), '-t', String(PART_SEC), '-i', tmp + '.in', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmp + '.wav'], {
+        await execFileP(FFMPEG, ['-y', '-v', 'error', ...(i ? ['-ss', String(i * PART_SEC)] : []), '-t', String(PART_SEC), '-i', tmp + '.in', '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmp + '.wav'], {
           timeout: Math.max(15000, partDeadline - Date.now())
         });
         buf = fs.readFileSync(tmp + '.wav');
@@ -2811,11 +2938,14 @@ async function prepareLibraryEntry(s, item, deadline) {
     }
     for (const e of evicted) if (e.dir && e.dir !== dir) deleteYemotPath(e.dir);
 
-    // חלקים נוספים של קובץ ארוך עולים ברקע, כדי שההשמעה תתחיל מיד
+    // חלקים נוספים של קובץ ארוך עולים ברקע עם ניסיון חוזר, כדי שההשמעה תתחיל מיד
     if (parts > 1) {
       background = true;
       (async () => {
-        for (let i = 1; i < parts; i++) await uploadPart(i, Date.now() + 240000);
+        for (let i = 1; i < parts; i++) {
+          try { await uploadPart(i, Date.now() + 240000); }
+          catch (e) { await sleep(2000); await uploadPart(i, Date.now() + 240000); }
+        }
       })().catch(e => console.error('background media part failed:', e.message)).finally(cleanup);
     }
     return entry;
@@ -2900,16 +3030,30 @@ async function runEmailMedia(args, s, deadline) {
   }
   const tmp = path.join(os.tmpdir(), 'em_' + crypto.randomBytes(4).toString('hex'));
   try {
-    await downloadToFile(item.audioUrl, tmp, deadline, 100 * 1024 * 1024);
-    const ext = (/\.(mp3|m4a|aac|ogg|opus|wav|mp4)(?=\?|$)/i.exec(item.audioUrl) || [])[1] || 'mp3';
+    try {
+      await downloadToFile(item.audioUrl, tmp + '.in', deadline, 100 * 1024 * 1024);
+    } catch (dlErr) {
+      const refreshed = await refreshMediaUrlIfNeeded(item);
+      if (!refreshed) throw dlErr;
+      await downloadToFile(refreshed, tmp + '.in', deadline, 100 * 1024 * 1024);
+    }
+    let ext = (/\.(mp3|m4a|aac|ogg|opus|wav|mp4)(?=\?|$)/i.exec(item.audioUrl) || [])[1] || '';
+    let outPath = tmp + '.in';
+    if ((!ext || !/^(mp3|m4a)$/i.test(ext)) && FFMPEG) {
+      await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', tmp + '.in', '-vn', '-b:a', '128k', '-metadata', `title=${item.title || ''}`, tmp + '.mp3'], { timeout: 60000 });
+      outPath = tmp + '.mp3';
+      ext = 'mp3';
+    } else if (!ext) {
+      ext = 'm4a';
+    }
     const mime = ext.toLowerCase() === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
     return await dispatchOrRequireEmailConfirmation(s, args.recipient_email, {
       subject: `${item.title}`.slice(0, 160),
       body: `מצורף הקובץ **${item.title}**.\n- מקור: ${item.source || '-'}\n- פורסם: ${item.publishedHe || '-'}\n- עמוד המקור: ${link}`,
-      files: [{ filename: `${safeFileName(item.title)}.${ext.toLowerCase()}`, base64: fs.readFileSync(tmp).toString('base64'), mimeType: mime }]
+      files: [{ filename: `${safeFileName(item.title)}.${ext.toLowerCase()}`, base64: fs.readFileSync(outPath).toString('base64'), mimeType: mime }]
     }, deadline);
   } finally {
-    fs.rm(tmp, { force: true }, () => {});
+    for (const sfx of ['.in', '.mp3']) fs.rm(tmp + sfx, { force: true }, () => {});
   }
 }
 
@@ -2981,18 +3125,44 @@ async function checkFollows() {
 // ============================================================================
 const SAVE_MEMORY_DECL = {
   name: 'save_caller_memory',
-  description: 'Save permanent personal facts/preferences for this caller, or their own default email address (confirmed by voice).',
+  description: 'Save caller facts, default email, saved places (home/work), saved transit routes, email contacts, personal lists, or timed callback reminders.',
   parameters: {
     type: 'OBJECT',
     properties: {
       action_announcement: { type: 'STRING' },
-      fact: { type: 'STRING', description: 'Key:value fact in Hebrew' },
-      my_email: { type: 'STRING', description: 'The caller own email to use by default' },
+      fact: { type: 'STRING', description: 'Key:value fact in Hebrew (e.g. "שם: משה")' },
+      my_email: { type: 'STRING', description: 'Caller own email to use by default' },
+      place_label: { type: 'STRING', description: 'Saved place name, e.g. "בית", "עבודה"' },
+      place_address: { type: 'STRING', description: 'Full address in Israel (or "delete" to remove)' },
+      route_name: { type: 'STRING', description: 'Saved route label, e.g. "לעבודה" (saves last route if origin/destination omitted, or "delete" in route_destination)' },
+      route_origin: { type: 'STRING' },
+      route_destination: { type: 'STRING' },
+      contact_name: { type: 'STRING', description: 'Contact label for email, e.g. "אשתי", "משרד"' },
+      contact_email: { type: 'STRING' },
+      list_name: { type: 'STRING', description: 'List name, e.g. "קניות"' },
+      list_item: { type: 'STRING' },
+      list_action: { type: 'STRING', description: '"add" (default), "remove", or "clear"' },
+      reminder_text: { type: 'STRING', description: 'Reminder message to ring back with' },
+      reminder_time: { type: 'STRING', description: '"HH:MM", "+30m", or ISO-8601' },
       clear_all: { type: 'BOOLEAN', description: 'True ONLY if caller asked to clear all saved facts' }
     },
     required: ['action_announcement']
   }
 };
+
+const REMINDERS_INDEX = HISTORY_EXT ? `ivr2:/${HISTORY_EXT}/reminders_index.ini` : '';
+let reminderPhones = null;
+
+async function loadReminderIndex() {
+  if (reminderPhones) return reminderPhones;
+  if (!REMINDERS_INDEX || !TOKEN) return new Set();
+  const r = await readYemotText(REMINDERS_INDEX);
+  if (r.status === 'error') return new Set();
+  let list = [];
+  try { list = r.status === 'ok' ? JSON.parse(r.contents).phones || [] : []; } catch (e) {}
+  reminderPhones = new Set(list);
+  return reminderPhones;
+}
 
 async function runSaveCallerMemory(args, s) {
   if (!s.ph || !HISTORY_EXT) return { error: 'שמירה קבועה זמינה רק למספר טלפון מזוהה' };
@@ -3004,6 +3174,80 @@ async function runSaveCallerMemory(args, s) {
     s.awaitingEmailConfirm = true;
     return { status: 'awaiting_user_email_confirmation', detected_email: email, spelled_for_speech: spelled, instruction_to_model: `הקריאי: "${spelled}" ובקשי: "לאישור הקש 1, לתיקון 2, לביטול 0."` };
   }
+
+  if (args.place_label) {
+    const label = clip(args.place_label, 40).replace(/^ה/, '');
+    const addr = clip(args.place_address, 140);
+    const delPlace = !addr || /^delete|מחק$/i.test(addr);
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.savedPlaces = mem.savedPlaces || {};
+      if (delPlace) delete mem.savedPlaces[label];
+      else mem.savedPlaces[label] = addr;
+    });
+    s.callerMem = r.mem;
+    return r.saved ? { status: delPlace ? 'place_deleted' : 'place_saved', label, address: addr } : { error: 'השמירה נכשלה' };
+  }
+
+  if (args.route_name) {
+    const rName = clip(args.route_name, 50);
+    const delRoute = /^delete|מחק$/i.test(String(args.route_destination || ''));
+    const lastMeta = s.routeQueryMeta || (s.session && s.session.routeQueryMeta) || {};
+    const orig = clip(args.route_origin || lastMeta.origin, 120);
+    const dest = delRoute ? '' : clip(args.route_destination || lastMeta.destination, 120);
+    if (!delRoute && (!orig || !dest)) return { error: 'חסרים מוצא או יעד לשמירת המסלול' };
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.savedRoutes = (mem.savedRoutes || []).filter(x => x.name !== rName);
+      if (!delRoute) mem.savedRoutes.unshift({ name: rName, origin: orig, destination: dest, mode: lastMeta.mode || 'transit' });
+      mem.savedRoutes = mem.savedRoutes.slice(0, 15);
+    });
+    s.callerMem = r.mem;
+    return r.saved ? { status: delRoute ? 'route_deleted' : 'route_saved', route_name: rName, origin: orig, destination: dest } : { error: 'השמירה נכשלה' };
+  }
+
+  if (args.contact_name) {
+    const cName = clip(args.contact_name, 40);
+    const cMail = normalizeSpokenEmailInput(args.contact_email);
+    if (!cMail) return { error: 'לא זוהתה כתובת מייל תקינה לאיש הקשר' };
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.contacts = mem.contacts || {};
+      mem.contacts[cName] = cMail;
+    });
+    s.callerMem = r.mem;
+    return r.saved ? { status: 'contact_saved', contact_name: cName, email: cMail } : { error: 'השמירה נכשלה' };
+  }
+
+  if (args.list_name) {
+    const lName = clip(args.list_name, 40);
+    const item = clip(args.list_item, 120);
+    const act = String(args.list_action || 'add').toLowerCase();
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.lists = mem.lists || {};
+      const cur = Array.isArray(mem.lists[lName]) ? mem.lists[lName] : [];
+      if (act === 'clear') mem.lists[lName] = [];
+      else if (act === 'remove' && item) mem.lists[lName] = cur.filter(x => !x.includes(item));
+      else if (item && !cur.includes(item)) mem.lists[lName] = [...cur, item].slice(0, 40);
+    });
+    s.callerMem = r.mem;
+    return r.saved ? { status: 'list_updated', list_name: lName, items: r.mem.lists[lName] || [] } : { error: 'השמירה נכשלה' };
+  }
+
+  if (args.reminder_text && args.reminder_time) {
+    const iso = parseIsraelTimeInput(args.reminder_time);
+    if (!iso) return { error: 'זמן התזכורת לא זוהה או שהוא בעבר' };
+    const dueMs = new Date(iso).getTime();
+    const rem = { id: newId('rem'), text: clip(args.reminder_text, 200), dueMs, dueHe: fmtTimeIL(dueMs), fired: false };
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.reminders = [rem, ...(mem.reminders || []).filter(x => !x.fired)].slice(0, 15);
+      return mem.reminders.length;
+    });
+    s.callerMem = r.mem;
+    if (!r.saved) return { error: 'התזכורת לא נשמרה' };
+    const idx = await loadReminderIndex();
+    idx.add(s.ph);
+    if (REMINDERS_INDEX) await writeYemotText(REMINDERS_INDEX, JSON.stringify({ phones: [...idx] })).catch(() => {});
+    return { status: 'reminder_scheduled', text: rem.text, due_time: rem.dueHe };
+  }
+
   const fact = clip(args.fact, 180);
   if (!args.clear_all && !fact) return { error: 'אין מה לשמור' };
   const r = await updateCallerMemory(s.ph, mem => {
@@ -3292,11 +3536,23 @@ const ttsVoiceKey = voice => TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : vo
 
 const SPEAKING_RATE = { slow: 0.85, fast: 1.18 };
 
+function normalizeForTts(str) {
+  return String(str || '')
+    .replace(/\b103FM\b/gi, '103 אף אם')
+    .replace(/\bFM\b/gi, 'אף אם')
+    .replace(/בע["״]מ/g, 'בעמ')
+    .replace(/דו["״]ח/g, 'דוח')
+    .replace(/נתב["״]ג/g, 'נתבג')
+    .replace(/גל["״]צ/g, 'גלי צהל')
+    .replace(/גלגלצ/g, 'גלגלץ');
+}
+
 async function cloudTts(text, deadline, o) {
   const name = cloudVoiceName(o.voice || VOICE);
   const pcms = [];
+  const normText = normalizeForTts(text);
   // מגבלת השירות: 5,000 בתים לבקשה (אות עברית = 2 בתים)
-  for (const part of splitTextForChunks(text, 2200, 2200)) {
+  for (const part of splitTextForChunks(normText, 2200, 2200)) {
     const r = await http('https://texttospeech.googleapis.com/v1/text:synthesize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': CLOUD_TTS_KEY },
@@ -3798,6 +4054,7 @@ const bgResumeChoiceFor = (s, pre) => { s.n++; s.mode = 'bg_resume_choice'; s.p 
 const BUILDERS = { ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor, bg_resume: bgResumeChoiceFor };
 
 const KB_KEYS = { '3': 'אבג', '2': 'דהו', '6': 'זחט', '5': 'יכךל', '4': 'מםנן', '9': 'סעפף', '8': 'צץק', '7': 'רשת' };
+const KB_KEYS_EN = { '2': 'abc', '3': 'def', '4': 'ghi', '5': 'jkl', '6': 'mno', '7': 'pqrs', '8': 'tuv', '9': 'wxyz' };
 const KB_FINAL = { 'כ': 'ך', 'מ': 'ם', 'נ': 'ן', 'פ': 'ף', 'צ': 'ץ' };
 const kbFinal = t => t.replace(/(?<=[א-ת])[כמנפצ](?=\s|$)/g, c => KB_FINAL[c]);
 
@@ -3809,12 +4066,26 @@ const kbAsk = async (s, preText) => {
 
 function kbKey(s, raw) {
   const d = String(raw || '').replace(/#/g, '').trim();
-  for (const r of d.match(/(\d)\1*/g) || []) {
+  let enMode = false;
+  for (const r of d.match(/([0-9*])\1*/g) || []) {
     const k = r[0], n = r.length;
-    if (k === '1') { s.buf += '1'.repeat(Math.floor(n / 2)); continue; }
+    if (k === '*') { enMode = !enMode; continue; }
+    if (k === '0') {
+      if (n >= 3) { enMode = !enMode; continue; }
+      if (n === 1) s.buf += ' ';
+      else if (n === 2) s.buf = s.buf.slice(0, -1);
+      continue;
+    }
+    if (k === '1') {
+      if (n === 1) s.buf += '.';
+      else if (n === 2) s.buf += '1';
+      else if (n === 3) s.buf += '@';
+      else if (n === 4) s.buf += '-';
+      else s.buf += '_';
+      continue;
+    }
     if (n === 5) { s.buf += k; continue; }
-    if (k === '0') { if (n === 1) s.buf += ' '; else if (n === 2) s.buf = s.buf.slice(0, -1); continue; }
-    const L = KB_KEYS[k];
+    const L = enMode ? KB_KEYS_EN[k] : KB_KEYS[k];
     if (L && n <= L.length) s.buf += L[n - 1];
   }
 }
@@ -4179,7 +4450,7 @@ async function handleRouteMenuKey(s, q) {
   const d = digitsOf(q[s.p]);
   const routes = s.routeObjects || [];
   const alts = s.routeAlternatives || [];
-  const menuReminder = ' לחלופה אחרת הקש 1 עד 3, למייל 4, להרחבה והליכה 5, לאוטובוס הבא 8, לשאלה חדשה 0.';
+  const menuReminder = ' לחלופה אחרת הקש 1 עד 3, למייל 4, להליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.';
 
   const idx = parseInt(d, 10) - 1;
   if (idx >= 0 && idx < alts.length) {
@@ -4188,11 +4459,23 @@ async function handleRouteMenuKey(s, q) {
   }
 
   if (d === '4') {
+    const toMail = defaultRecipient(s);
+    if (!toMail) {
+      const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
+      const destClean = (routes[0] && routes[0].destClean) || 'יעד';
+      s.pendingEmail = {
+        to: '', spelled: '', saveAsDefault: false,
+        payload: { subject: `מסלולי תחבורה ציבורית: ${originClean} אל ${destClean}`, body: s.routeEmailBody || alts.join('\n\n'), files: [] }
+      };
+      s.n++; s.mode = 'reenter_email_rec'; s.p = 'EQ' + s.e + s.n; s.name = 'eq' + s.e + 'n' + s.n;
+      const ref = await sysClip(s, 'עדיין לא שמורה לך כתובת מייל. אמור כעת באנגלית את כתובת המייל שלך ובסיום הקש סולמית');
+      return 'read=' + ref + '=' + s.p + ',no,record,' + s.d + ',' + s.name + ',no,,,3,45';
+    }
     try {
       const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
       const destClean = (routes[0] && routes[0].destClean) || 'יעד';
       await sendViaGasEmail({
-        to: defaultRecipient(s),
+        to: toMail,
         subject: `מסלולי תחבורה ציבורית: ${originClean} אל ${destClean}`,
         body: s.routeEmailBody || alts.join('\n\n'),
         files: []
@@ -4202,6 +4485,19 @@ async function handleRouteMenuKey(s, q) {
       console.error('route email:', e.message);
       return await speakAndReturn(s, 'לא הצלחתי לשלוח את המייל כעת.' + menuReminder, Date.now() + 25000, 'route', '');
     }
+  }
+
+  if (d === '6' && s.ph && s.routeQueryMeta) {
+    const meta = s.routeQueryMeta;
+    const label = `${cleanTransitHe(meta.origin)} אל ${cleanTransitHe(meta.destination)}`.slice(0, 50);
+    const saved = await updateCallerMemory(s.ph, mem => {
+      mem.savedRoutes = [
+        { name: label, origin: meta.origin, destination: meta.destination, mode: meta.mode || 'transit' },
+        ...(mem.savedRoutes || []).filter(r => r.name !== label)
+      ].slice(0, 15);
+    });
+    s.callerMem = saved.mem || s.callerMem;
+    return await speakAndReturn(s, (saved.saved ? `המסלול ${label} נשמר במסלולים הקבועים שלך.` : 'לא הצלחתי לשמור את המסלול כעת.') + menuReminder, Date.now() + 30000, 'route', 'saved_rt');
   }
 
   if (d === '5' && routes.length) {
@@ -4251,6 +4547,14 @@ async function greet(s) {
   }
 
   const options = [];
+  const firedRem = mem && (mem.reminders || []).find(r => r.fired && !r.heard);
+  if (firedRem) {
+    options.push(`תזכורת שביקשת: ${firedRem.text}`);
+    updateCallerMemory(s.ph, m => {
+      const x = (m.reminders || []).find(y => y.id === firedRem.id);
+      if (x) x.heard = true;
+    }).catch(() => {});
+  }
   const playing = lastPlayedEntry(mem);
   if (playing) options.push(`להמשך ההאזנה ל${clip(playing.title, 60)} הקש 3`);
   const conv = mem && mem.conversations && mem.conversations[0];
@@ -4563,10 +4867,14 @@ async function handleHistory(req, res) {
         ' סוף ההקראה. להמשך השיחה הקש 2, לתמליל המלא למייל 4, לשיחה הבאה 5, ליציאה 0.';
       return say(speech, 'HP');
     } else if (d === '4') {
+      const toMail = defaultRecipient({ ph, callerMem: mem });
+      if (!toMail) {
+        return say('עדיין לא שמורה לך כתובת מייל. אמור לתהילה בשיחה מה כתובת המייל שלך כדי לשמור אותה. להשמעה הקש 1, להמשך השיחה 2, לבאה 5, ליציאה 0.', 'HM', 8);
+      }
       const body = cur.turns.map((t, i) => `### שאלה ${i + 1}: ${t.q}\n${t.a}`).join('\n\n---\n\n');
       let msg = 'תמליל השיחה נשלח למייל שלך.';
       try {
-        await sendViaGasEmail({ to: defaultRecipient({ callerMem: mem }), subject: `תמליל שיחה מקו AI: ${cur.title}`, body, files: [], attachHtmlCopy: true }, Date.now() + 25000);
+        await sendViaGasEmail({ to: toMail, subject: `תמליל שיחה מקו AI: ${cur.title}`, body, files: [], attachHtmlCopy: true }, Date.now() + 25000);
       } catch (e) {
         console.error('history email:', e.message);
         msg = 'לא ניתן היה לשלוח את המייל כעת.';
@@ -4662,21 +4970,17 @@ async function runSelftest() {
       const w = await googleWeather({ lat: 32.08, lon: 34.83 }, 1, deadline);
       return { temperature_c: w.current.temperature_c };
     }),
-    check('google_web_search', SEARCH_KEY && SEARCH_CX, async () => {
-      const u = new URL('https://www.googleapis.com/customsearch/v1');
-      u.search = new URLSearchParams({ key: SEARCH_KEY, cx: SEARCH_CX, q: 'ירושלים', num: '1' }).toString();
-      const j = await getJson(u.toString(), {}, 10000, deadline);
-      return { results: (j.items || []).length, note: 'Google מפסיקה את השירות ב-1.1.2027' };
-    }),
-    check('google_image_search', SEARCH_KEY && SEARCH_CX, async () => {
-      const urls = await googleImageUrls('ירושלים', deadline);
-      must(urls.length, 'לא חזרו תמונות');
-      return { results: urls.length };
+    check('cloudflare_flux', CF_ACCOUNTS.length, async () => {
+      const img = await generateOneCloudflareImage('A minimalist blue geometric icon on white background', '1:1', deadline);
+      must(img && img.base64 && img.base64.length > 500, 'לא התקבלה תמונה');
+      return { model: CF_IMAGE_MODEL, accounts: CF_ACCOUNTS.length };
     }),
     check('backup_image_search', true, async () => {
-      const urls = await wikimediaImageUrls('Jerusalem', deadline);
-      must(urls.length, 'לא חזרו תמונות');
-      return { results: urls.length };
+      const urls = await openverseImageUrls('Jerusalem', deadline);
+      if (urls.length) return { source: 'Openverse', results: urls.length };
+      const wiki = await wikimediaImageUrls('Jerusalem', deadline);
+      must(wiki.length, 'לא חזרו תמונות');
+      return { source: 'Wikimedia', results: wiki.length };
     }),
     check('youtube', YOUTUBE_KEY, async () => {
       const r = await youtubeLookup('ניגון', false, deadline, 1);
@@ -4874,12 +5178,32 @@ function isSleepHoursIsrael(now = Date.now()) {
     for (const p of parts) map[p.type] = p.value;
     const day = map.weekday; // Sun, Mon, Tue, Wed, Thu, Fri, Sat
     const hour = parseInt(map.hour, 10) % 24;
-    // שבת (מכניסת שבת שישי 16:00 ועד מוצאי שבת) או שעות הלילה (01:00 עד 06:00)
-    if (day === 'Sat') return true;
+    const minute = parseInt(map.minute, 10) || 0;
+    // שבת: מיום שישי 16:00 ועד מוצאי שבת 19:30
+    if (day === 'Sat' && (hour < 19 || (hour === 19 && minute < 30))) return true;
     if (day === 'Fri' && hour >= 16) return true;
+    // לילה: 01:00 עד 06:00 בבוקר
     if (hour >= 1 && hour < 6) return true;
     return false;
   } catch (e) { return false; }
+}
+
+async function checkReminders() {
+  const idx = await loadReminderIndex();
+  const now = Date.now();
+  for (const phone of idx) {
+    const mem = await loadCallerMemory(phone);
+    if (!mem || mem.unsafe || !(mem.reminders || []).length) continue;
+    const due = mem.reminders.filter(r => !r.fired && r.dueMs <= now);
+    if (!due.length) continue;
+    await updateCallerMemory(phone, m => {
+      for (const d of due) {
+        const x = (m.reminders || []).find(y => y.id === d.id);
+        if (x) x.fired = true;
+      }
+    });
+    await sendYemotTzintuk(phone);
+  }
 }
 
 function needsKeepAlive(now = Date.now()) {
@@ -4888,7 +5212,8 @@ function needsKeepAlive(now = Date.now()) {
   if (process.env.KEEP_ALIVE === 'always') return true;
   return Object.values(calls).some(s => now - s.t < 3 * 3600000) ||
     Object.keys(bgTasksByPhone).length > 0 ||
-    !!(followPhones && followPhones.size);
+    !!(followPhones && followPhones.size) ||
+    !!(reminderPhones && reminderPhones.size);
 }
 
 // ============================================================================
@@ -4898,7 +5223,8 @@ async function syncAudioRegistryAndCatalogOnBoot() {
   getMusicCatalog(true).catch(() => {});
   setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 30 * 60000).unref();
-  setTimeout(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 120000).unref();
+  setInterval(() => { if (!isSleepHoursIsrael()) checkReminders().catch(e => console.error('reminders:', e.message)); }, 60000).unref();
+  setTimeout(() => { if (!isSleepHoursIsrael()) { checkFollows().catch(() => {}); checkReminders().catch(() => {}); } }, 60000).unref();
   if (PUBLIC_URL) {
     setInterval(() => {
       if (needsKeepAlive()) fetch(PUBLIC_URL + '/', { signal: AbortSignal.timeout(10000) }).catch(() => {});
