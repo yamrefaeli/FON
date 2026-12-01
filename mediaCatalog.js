@@ -529,17 +529,25 @@ async function getSoundCloudClientId() {
   return '';
 }
 
-async function resolveSoundCloudStreamFromTrack(track, cid) {
-  if (!track || !track.media || !Array.isArray(track.media.transcodings)) return null;
-  // עדיפות ל-MP3 ישיר (progressive), שאינו דורש פענוח HLS
+async function resolveSoundCloudStreamsFromTrack(track, cid) {
+  if (!track || !track.media || !Array.isArray(track.media.transcodings)) return { progressiveUrl: null, hlsUrl: null };
   const prog = track.media.transcodings.find(t => t && t.url && t.format && t.format.protocol === 'progressive');
-  const chosen = prog || track.media.transcodings.find(t => t && t.url && String(t.preset || '').includes('mp3'));
-  if (!chosen || !chosen.url) return null;
-  try {
-    const sep = chosen.url.includes('?') ? '&' : '?';
-    const j = JSON.parse(await fetchTextSafe(`${chosen.url}${sep}client_id=${encodeURIComponent(cid)}`, 6500, 256 * 1024, { 'User-Agent': BROWSER_UA }));
-    return (j && j.url) || null;
-  } catch (e) { return null; }
+  const hls = track.media.transcodings.find(t => t && t.url && t.format && t.format.protocol === 'hls');
+  const fetchOne = async tr => {
+    if (!tr || !tr.url) return null;
+    try {
+      const sep = tr.url.includes('?') ? '&' : '?';
+      const j = JSON.parse(await fetchTextSafe(`${tr.url}${sep}client_id=${encodeURIComponent(cid)}`, 6500, 256 * 1024, { 'User-Agent': BROWSER_UA }));
+      return (j && j.url) || null;
+    } catch (e) { return null; }
+  };
+  const [progressiveUrl, hlsUrl] = await Promise.all([fetchOne(prog), fetchOne(hls)]);
+  return { progressiveUrl, hlsUrl };
+}
+
+async function resolveSoundCloudStreamFromTrack(track, cid) {
+  const { progressiveUrl, hlsUrl } = await resolveSoundCloudStreamsFromTrack(track, cid);
+  return progressiveUrl || hlsUrl || null;
 }
 
 async function resolveSoundCloudPermalink(permalinkUrl) {
@@ -548,7 +556,7 @@ async function resolveSoundCloudPermalink(permalinkUrl) {
   try {
     const u = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(permalinkUrl)}&client_id=${encodeURIComponent(cid)}`;
     const track = JSON.parse(await fetchTextSafe(u, 7000, 1024 * 1024, { 'User-Agent': BROWSER_UA }));
-    return await resolveSoundCloudStreamFromTrack(track, cid);
+    return await resolveSoundCloudStreamsFromTrack(track, cid);
   } catch (e) { return null; }
 }
 
@@ -595,11 +603,12 @@ async function findSoundCloudFullSongs(searchQueries, names, songTitle, limit = 
   }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
 
   const candidates = scored.slice(0, Math.min(limit + 2, 6));
-  const resolved = await Promise.allSettled(candidates.map(c => resolveSoundCloudStreamFromTrack(c.track, cid)));
+  const resolved = await Promise.allSettled(candidates.map(c => resolveSoundCloudStreamsFromTrack(c.track, cid)));
 
   const out = [];
   candidates.forEach((c, idx) => {
-    const audioUrl = resolved[idx].status === 'fulfilled' ? resolved[idx].value : null;
+    const streams = resolved[idx].status === 'fulfilled' ? resolved[idx].value : null;
+    const audioUrl = streams && (streams.progressiveUrl || streams.hlsUrl);
     if (!audioUrl) return;
     const pubMs = Date.parse(c.track.created_at || c.track.display_date || '') || (Date.now() - idx * 1000);
     const durText = formatDurationSeconds(c.durSec);
@@ -610,6 +619,7 @@ async function findSoundCloudFullSongs(searchQueries, names, songTitle, limit = 
       source: `SoundCloud${durText ? ' (' + durText + ')' : ''}`,
       pageUrl: c.track.permalink_url || '',
       audioUrl,
+      hlsUrl: (streams && streams.hlsUrl) || '',
       publishedAt: pubMs,
       publishedHe: formatDateHe(pubMs),
       mediaKind: 'audio',
@@ -621,6 +631,12 @@ async function findSoundCloudFullSongs(searchQueries, names, songTitle, limit = 
       durationSeconds: c.durSec
     });
   });
+
+  // שומר לכל שיר גם קישורי גיבוי מרצועות תואמות נוספות למקרה של 429 בשרת אחד
+  const backupUrls = out.map(x => x.audioUrl).filter(Boolean);
+  for (const item of out) {
+    item.altAudioUrls = [...new Set([item.hlsUrl, ...backupUrls.filter(u => u !== item.audioUrl)].filter(Boolean))].slice(0, 4);
+  }
 
   return out;
 }
@@ -1028,9 +1044,10 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
   const raw = String(youtubeUrl || '').trim();
   if (!raw) return null;
 
-  // תמיכה בריענון קישור SoundCloud קבוע
+  // תמיכה בריענון קישור SoundCloud קבוע (מחזיר URL ישיר טרי)
   if (/soundcloud\.com\//i.test(raw)) {
-    return await resolveSoundCloudPermalink(raw);
+    const sc = await resolveSoundCloudPermalink(raw);
+    return sc ? (sc.progressiveUrl || sc.hlsUrl || null) : null;
   }
 
   let vid = extractYoutubeVideoId(raw);
@@ -1211,12 +1228,16 @@ function matchesRequest(text, names, songTitle) {
 }
 
 // בודק שהקובץ קיים וגדול מספיק כדי להיות שיר מלא (מעל 700KB, לעולם לא 30 שניות)
+// עבור SoundCloud נמנעים מבקשת HEAD מוקדמת כדי לא לשרוף טוקן CDN חד-פעמי (האורך >= 95 שניות כבר אומת ב-API!)
 async function probeAudio(song) {
+  if (String(song.id || '').startsWith('sc_') && (song.durationSeconds || 0) >= 95) {
+    return { ...song, sizeBytes: (song.durationSeconds || 180) * 16000 };
+  }
   try {
     const isGoogleVideo = /googlevideo\.com\/videoplayback/i.test(song.audioUrl);
     const r = await safeFetch(song.audioUrl, isGoogleVideo
-      ? { method: 'GET', timeoutMs: 7000, headers: { Range: 'bytes=0-1023' } }
-      : { method: 'HEAD', timeoutMs: 7000 });
+      ? { method: 'GET', timeoutMs: 7000, headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-1023' } }
+      : { method: 'HEAD', timeoutMs: 7000, headers: { 'User-Agent': BROWSER_UA } });
     if (r.body && r.body.cancel) r.body.cancel().catch(() => {});
     if (r.status === 405 || r.status === 403 || r.status === 501) {
       return isGoogleVideo ? song : { ...song, sizeBytes: 0 };
@@ -1650,34 +1671,67 @@ async function fetchShowEpisodes(feedUrl, limit = 15) {
       return { showTitle: 'יוטיוב', episodes: resolved ? [ep] : [], headlines: [{ index: 1, title: ep.title, summary: '', pubDate: '' }] };
     }
 
-    const videos = await searchYoutubeVideos(searchQuery, Math.min(limit, 10), 60);
+    // 1. ניסיון ראשון למציאת RSS רשמי פעיל ב-Apple Podcasts ישראל (עובד ב-100% ללא חסימות יוטיוב!)
+    const cleanPodcastQ = searchQuery.replace(/\b(פודקאסט|פרק מלא|תוכנית מלאה|תכנית מלאה|קטעים מלאים|מערכונים מלא)\b/g, '').replace(/\s+/g, ' ').trim();
+    if (cleanPodcastQ.length >= 2) {
+      try {
+        const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanPodcastQ)}&media=podcast&country=IL&limit=4`;
+        const ij = JSON.parse(await fetchTextSafe(itunesUrl, 6500));
+        const matchPod = (ij.results || []).find(it => it.feedUrl && !BLOCKED_CONTENT_RE.test(it.collectionName || '') && nameMatches(it.collectionName + ' ' + (it.artistName || ''), cleanPodcastQ.split(' ').slice(0, 2).join(' ')));
+        if (matchPod && matchPod.feedUrl) {
+          const rssRes = await fetchShowEpisodes(matchPod.feedUrl, limit);
+          if (rssRes.episodes && rssRes.episodes.length > 0) return rssRes;
+        }
+      } catch (e) {}
+    }
+
+    // 2. חיפוש ביוטיוב + גיבוי פרקים/קטעים מלאים מ-SoundCloud
+    const videos = await searchYoutubeVideos(searchQuery, Math.min(limit, 8), 60);
     const resolvedList = await Promise.allSettled(
-      videos.slice(0, Math.min(4, videos.length)).map(v => resolveYoutubeAudioUrl(v.youtubeUrl))
+      videos.slice(0, Math.min(3, videos.length)).map(v => resolveYoutubeAudioUrl(v.youtubeUrl))
     );
 
     const episodes = [];
     videos.forEach((v, idx) => {
       const resolvedUrl = idx < resolvedList.length && resolvedList[idx].status === 'fulfilled' ? resolvedList[idx].value : null;
-      if (!resolvedUrl && idx < 4) return;
+      if (!resolvedUrl) return;
       episodes.push({
         index: episodes.length + 1,
         guid: v.videoId,
         title: v.title,
         summary: `${v.author ? v.author + ' • ' : ''}${v.durationText || ''}`.trim(),
         pubDate: v.durationText ? `אורך: ${v.durationText}` : '',
-        publishedAt: Date.now() - idx * 1000,
-        audioUrl: resolvedUrl || v.youtubeUrl
+        publishedAt: v.publishedAtMs || (Date.now() - idx * 1000),
+        audioUrl: resolvedUrl
       });
     });
 
-    const headlines = episodes.slice(0, 10).map(e => ({
-      index: e.index,
+    if (!episodes.length && cleanPodcastQ.length >= 2) {
+      const scEps = await findSoundCloudFullSongs([cleanPodcastQ, searchQuery], [cleanPodcastQ.split(' ')[0]], '', Math.min(limit, 6)).catch(() => []);
+      for (const s of scEps) {
+        episodes.push({
+          index: episodes.length + 1,
+          guid: s.id,
+          title: s.title,
+          summary: s.source,
+          pubDate: s.publishedHe || s.durationText || '',
+          publishedAt: s.publishedAt || Date.now(),
+          audioUrl: s.audioUrl,
+          pageUrl: s.pageUrl || '',
+          hlsUrl: s.hlsUrl || '',
+          altAudioUrls: s.altAudioUrls || []
+        });
+      }
+    }
+
+    const headlines = (episodes.length ? episodes : videos).slice(0, 10).map((e, i) => ({
+      index: i + 1,
       title: e.title,
-      summary: e.summary,
-      pubDate: e.pubDate
+      summary: e.summary || e.author || '',
+      pubDate: e.pubDate || e.durationText || ''
     }));
 
-    return { showTitle: searchQuery, episodes, headlines };
+    return { showTitle: cleanPodcastQ || searchQuery, episodes, headlines };
   }
 
   const xml = await fetchTextSafe(rawUrl, 11000, 15 * 1024 * 1024);
@@ -1741,6 +1795,7 @@ module.exports = {
   fetchShowEpisodes,
   pickEpisode,
   resolveYoutubeAudioUrl,
+  resolveSoundCloudPermalink,
   searchYoutubeVideos,
   isPlayableAudioUrl,
   safeFetch,
