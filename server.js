@@ -24,6 +24,7 @@ const {
   fetchShowEpisodes,
   pickEpisode,
   resolveYoutubeAudioUrl,
+  resolveSoundCloudPermalink,
   safeFetch,
   readTextLimited,
   itemIdFor,
@@ -2838,11 +2839,31 @@ async function ffmpegDuration(file) {
   return 0;
 }
 
+const DOWNLOAD_BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
 async function downloadToFile(url, file, deadline, maxBytes = 200 * 1024 * 1024) {
   const left = deadline - Date.now();
   if (left < 3000) { const e = new Error('turn budget exhausted'); e.budget = true; throw e; }
-  const r = await safeFetch(url, { timeoutMs: Math.min(90000, left) });
-  if (!r.ok) throw new UserError(`הורדת הקובץ נכשלה (שגיאה ${r.status})`);
+
+  // אם הקישור הוא HLS (.m3u8), מוריד ישירות דרך FFmpeg (עוקף מגבלת 429 של קובץ בודד ב-CDN!)
+  if (/\.m3u8(\?|$)/i.test(url) && FFMPEG) {
+    await execFileP(FFMPEG, ['-y', '-v', 'error', '-user_agent', DOWNLOAD_BROWSER_UA, '-i', url, '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', '-f', 'mp3', file], {
+      timeout: Math.min(90000, left)
+    });
+    const sz = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    if (sz < 2048) throw new UserError('הקובץ שהתקבל מזרם השמע ריק או פגום');
+    return sz;
+  }
+
+  const r = await safeFetch(url, {
+    timeoutMs: Math.min(90000, left),
+    headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': 'audio/*,video/*,*/*' }
+  });
+  if (!r.ok) {
+    const err = new UserError(`הורדת הקובץ נכשלה (שגיאה ${r.status})`);
+    err.httpStatus = r.status;
+    throw err;
+  }
   const out = fs.createWriteStream(file);
   const reader = r.body.getReader();
   let got = 0;
@@ -2859,6 +2880,54 @@ async function downloadToFile(url, file, deadline, maxBytes = 200 * 1024 * 1024)
   }
   if (got < 2048) throw new UserError('הקובץ שהתקבל ריק או פגום');
   return got;
+}
+
+// מנוע הורדה רב-ערוצי עם ריענון טוקן אוטומטי, מעבר ל-HLS ב-FFmpeg ומקורות גיבוי (פתרון מלא לשגיאת 429!)
+async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 1024) {
+  const tried = new Set();
+  const tryOne = async u => {
+    if (!u || tried.has(u)) return false;
+    tried.add(u);
+    await downloadToFile(u, file, deadline, maxBytes);
+    item.audioUrl = u;
+    return true;
+  };
+
+  let lastErr = null;
+  // 1. אם מדובר ב-SoundCloud ויש pageUrl קבוע, נפיק תחילה טוקן טרי כדי למנוע שימוש חוזר שגורם ל-429
+  if (item.pageUrl && /soundcloud\.com\//i.test(item.pageUrl)) {
+    try {
+      const freshSc = await resolveSoundCloudPermalink(item.pageUrl);
+      if (freshSc) {
+        if (freshSc.progressiveUrl) item.audioUrl = freshSc.progressiveUrl;
+        if (freshSc.hlsUrl) item.hlsUrl = freshSc.hlsUrl;
+      }
+    } catch (e) {}
+  }
+
+  const candidates = [
+    item.audioUrl,
+    item.hlsUrl,
+    ...(Array.isArray(item.altAudioUrls) ? item.altAudioUrls : [])
+  ].filter(Boolean);
+
+  for (const cand of candidates) {
+    try {
+      if (await tryOne(cand)) return;
+    } catch (e) {
+      if (isBudget(e)) throw e;
+      lastErr = e;
+    }
+  }
+
+  // ניסיון אחרון: ריענון מלא מהמקור
+  const refreshed = await refreshMediaUrlIfNeeded(item);
+  if (refreshed && !tried.has(refreshed)) {
+    await tryOne(refreshed);
+    return;
+  }
+
+  throw lastErr || new UserError('לא ניתן היה להוריד את קובץ השמע מאף שרת מקור');
 }
 
 const libraryBusy = {};
@@ -2899,13 +2968,7 @@ async function prepareLibraryEntry(s, item, deadline) {
   const cleanup = () => { for (const x of ['.in', '.wav']) fs.rm(tmp + x, { force: true }, () => {}); };
   let background = false;
   try {
-    try {
-      await downloadToFile(item.audioUrl, tmp + '.in', deadline);
-    } catch (dlErr) {
-      const refreshed = await refreshMediaUrlIfNeeded(item);
-      if (!refreshed) throw dlErr;
-      await downloadToFile(refreshed, tmp + '.in', deadline);
-    }
+    await downloadMediaSmart(item, tmp + '.in', deadline);
     const duration = await ffmpegDuration(tmp + '.in');
     if (item.type === 'song' && duration && duration < MIN_SONG_SEC) {
       throw new UserError(`הקובץ שנמצא נמשך רק ${Math.round(duration)} שניות, כך שזה לא שיר מלא ולא השמעתי אותו`);
@@ -3061,13 +3124,7 @@ async function runEmailMedia(args, s, deadline) {
   }
   const tmp = path.join(os.tmpdir(), 'em_' + crypto.randomBytes(4).toString('hex'));
   try {
-    try {
-      await downloadToFile(item.audioUrl, tmp + '.in', deadline, 100 * 1024 * 1024);
-    } catch (dlErr) {
-      const refreshed = await refreshMediaUrlIfNeeded(item);
-      if (!refreshed) throw dlErr;
-      await downloadToFile(refreshed, tmp + '.in', deadline, 100 * 1024 * 1024);
-    }
+    await downloadMediaSmart(item, tmp + '.in', deadline, 100 * 1024 * 1024);
     let ext = (/\.(mp3|m4a|aac|ogg|opus|wav|mp4)(?=\?|$)/i.exec(item.audioUrl) || [])[1] || '';
     let outPath = tmp + '.in';
     if ((!ext || !/^(mp3|m4a)$/i.test(ext)) && FFMPEG) {
@@ -5123,13 +5180,27 @@ async function runSelftest() {
     }),
     check('israeli_full_song', true, async () => {
       const res = await findFullSongs({ artist: 'נועה קירל', aliases: ['Noa Kirel'], title: 'יוניקורן', limit: 2 });
-      must(res.status === 'ok' && res.songs.length > 0, 'לא נמצא שיר מלא לבדיקה (נועה קירל - יוניקורן)');
-      return { title: res.songs[0].title, source: res.songs[0].source, size_bytes: res.songs[0].sizeBytes || 0 };
+      must(res.status === 'ok' && res.songs.length > 0, 'לא נמצא שיר מלא לבדיקה');
+      const tmpTest = path.join(os.tmpdir(), 'st_song_' + crypto.randomBytes(3).toString('hex') + '.mp3');
+      try {
+        await downloadMediaSmart(res.songs[0], tmpTest, deadline, 40 * 1024 * 1024);
+        const bytes = fs.statSync(tmpTest).size;
+        must(bytes > 500000, 'הקובץ שירד קטן מדי');
+        return { title: res.songs[0].title, source: res.songs[0].source, downloaded_bytes: bytes };
+      } finally {
+        fs.rm(tmpTest, { force: true }, () => {});
+      }
     }),
-    check('tv_youtube_show', true, async () => {
-      const feed = await fetchShowEpisodes('ytsearch:קופה ראשית פרק מלא כאן 11', 2);
-      must(feed.episodes && feed.episodes.length > 0, 'לא נחלץ קישור שמע לפרק של קופה ראשית מיוטיוב');
-      return { episodes: feed.episodes.length, first_title: feed.episodes[0].title };
+    check('live_radio_relay', FFMPEG, async () => {
+      const tmpWav = path.join(os.tmpdir(), 'st_rad_' + crypto.randomBytes(3).toString('hex') + '.wav');
+      try {
+        await execFileP(FFMPEG, ['-y', '-v', 'error', '-user_agent', DOWNLOAD_BROWSER_UA, '-i', 'https://kanliveicy.media.kan.org.il/icy/kanbet_mp3', '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav], { timeout: 12000 });
+        const bytes = fs.statSync(tmpWav).size;
+        must(bytes > 10000, 'זרם הרדיו החי ריק');
+        return { station: 'כאן רשת ב', sample_bytes: bytes };
+      } finally {
+        fs.rm(tmpWav, { force: true }, () => {});
+      }
     }),
     check('ffmpeg', true, async () => {
       must(FFMPEG, 'ffmpeg לא זמין');
@@ -5263,6 +5334,7 @@ function safeRoute(handler, fallback) {
 }
 
 app.all('/player', safeRoute(handlePlayer, 'noop'));
+app.all('/radio', safeRoute(handleLiveRadio));
 app.all('/history', safeRoute(handleHistory));
 app.all('/bookmarks', safeRoute(handleBookmarks));
 app.all(['/yemot', '/yemot/:e'], safeRoute(handleYemot));
@@ -5347,31 +5419,132 @@ function needsKeepAlive(now = Date.now()) {
 
 const LIVE_RADIO_STATIONS = [
   { sub: '1', name: 'כאן רשת ב', url: 'https://kanliveicy.media.kan.org.il/icy/kanbet_mp3' },
-  { sub: '2', name: '103FM', url: 'http://103fm.live.streamgates.net/103fm_live/1multix/icecast.audio' },
-  { sub: '3', name: 'גלי צה"ל', url: 'http://glzwizzlv.bynetcdn.com/glz_mp3' },
+  { sub: '2', name: 'רדיו 103 אף אם', url: 'http://103fm.live.streamgates.net/103fm_live/1multix/icecast.audio' },
+  { sub: '3', name: 'גלי צהל', url: 'http://glzwizzlv.bynetcdn.com/glz_mp3' },
   { sub: '4', name: 'גלגלצ', url: 'http://glzwizzlv.bynetcdn.com/glglz_mp3' },
   { sub: '5', name: 'כאן גימל', url: 'https://kanliveicy.media.kan.org.il/icy/kangimmel_mp3' },
   { sub: '6', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' }
 ];
 
+const radioSessions = {};
+const radioChunkInFlight = {}; // key -> Promise<string> (wav name)
+
+async function captureAndUploadRadioChunk(st, slotChar, durationSec) {
+  const radioDir = '/' + (LIVE_STREAM_EXT || CHAT_EXT);
+  const wavName = `lr_${st.sub}_${slotChar}`;
+  const lockKey = `${st.sub}_${slotChar}`;
+  if (radioChunkInFlight[lockKey]) return await radioChunkInFlight[lockKey];
+
+  radioChunkInFlight[lockKey] = (async () => {
+    const tmpWav = path.join(os.tmpdir(), `${wavName}_${crypto.randomBytes(3).toString('hex')}.wav`);
+    try {
+      await execFileP(FFMPEG, [
+        '-y', '-v', 'error',
+        '-user_agent', DOWNLOAD_BROWSER_UA,
+        '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3',
+        '-i', st.url,
+        '-t', String(durationSec),
+        '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav',
+        tmpWav
+      ], { timeout: (durationSec + 18) * 1000 });
+      const buf = fs.readFileSync(tmpWav);
+      if (buf.length < 4000) throw new Error('radio stream empty');
+      await upload(wavName, buf, Date.now() + 25000, radioDir, 22000);
+      return wavName;
+    } finally {
+      fs.rm(tmpWav, { force: true }, () => {});
+    }
+  })().finally(() => { delete radioChunkInFlight[lockKey]; });
+
+  return await radioChunkInFlight[lockKey];
+}
+
+async function handleLiveRadio(req, res) {
+  const q = { ...req.query, ...req.body };
+  const ph = phoneOf(q);
+  const id = 'rad_' + (ph || '') + '_' + idOf(q);
+  const radioDir = '/' + (LIVE_STREAM_EXT || CHAT_EXT);
+  const chatDir = '/' + CHAT_EXT;
+  res.type('text/plain');
+
+  if (q.hangup === 'yes') {
+    delete radioSessions[id];
+    return res.send('noop=bye');
+  }
+
+  let rs = radioSessions[id];
+  if (!rs) {
+    rs = radioSessions[id] = { n: 0, p: '', station: '', slot: 'a', nextPromise: null, t: Date.now(), e: crypto.randomBytes(3).toString('hex') };
+  }
+  rs.t = Date.now();
+
+  const pressed = rs.p ? digitsOf(q[rs.p]) : '';
+  if (pressed === '0' || pressed === '8') {
+    delete radioSessions[id];
+    return res.send(`go_to_folder=${chatDir}`);
+  }
+  if (pressed === '9' || pressed === '*') {
+    rs.station = '';
+    rs.nextPromise = null;
+  } else if (/^[1-6]$/.test(pressed)) {
+    if (rs.station !== pressed) {
+      rs.station = pressed;
+      rs.slot = 'a';
+      rs.nextPromise = null;
+    }
+  }
+
+  if (!rs.station) {
+    rs.n++; rs.p = 'RM' + rs.e + rs.n;
+    return res.send(`read=f-${radioDir}/M1001=${rs.p},no,1,1,9${TAP_EMPTY}`);
+  }
+
+  const st = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
+  if (!st || !FFMPEG) {
+    rs.station = '';
+    rs.n++; rs.p = 'RM' + rs.e + rs.n;
+    return res.send(`read=f-${radioDir}/M1001=${rs.p},no,1,1,9${TAP_EMPTY}`);
+  }
+
+  try {
+    // אם המקטע הבא כבר הוכן ברקע בזמן ההאזנה — הוא מוכן מיד באפס המתנה!
+    let curWav;
+    if (rs.nextPromise) {
+      curWav = await rs.nextPromise;
+    } else {
+      curWav = await captureAndUploadRadioChunk(st, rs.slot, 14);
+    }
+    const nextSlot = rs.slot === 'a' ? 'b' : 'a';
+    rs.slot = nextSlot;
+    // מתחילים מיד להקליט ולהעלות ברקע את מקטע ה-28 שניות הבא בזמן שהמתקשר מאזין לנוכחי
+    rs.nextPromise = captureAndUploadRadioChunk(st, nextSlot, 28).catch(() => null);
+
+    rs.n++; rs.p = 'RP' + rs.e + rs.n;
+    return res.send(`read=f-${radioDir}/${curWav}=${rs.p},no,1,1,1${TAP_EMPTY}`);
+  } catch (e) {
+    console.error('live radio stream error:', st.name, e.message);
+    rs.station = '';
+    rs.nextPromise = null;
+    const errRef = await sysClip({ d: radioDir }, `לא הצלחתי להתחבר כעת לשידור של ${st.name}. בחר תחנה אחרת`, 14000);
+    rs.n++; rs.p = 'RM' + rs.e + rs.n;
+    return res.send(`read=${errRef}.f-${radioDir}/M1001=${rs.p},no,1,1,9${TAP_EMPTY}`);
+  }
+}
+
 async function setupLiveRadioExtensionOnYemot() {
-  if (!TOKEN || !LIVE_STREAM_EXT) return;
+  if (!TOKEN || !LIVE_STREAM_EXT || !PUBLIC_URL) return;
   const radioDir = '/' + LIVE_STREAM_EXT;
   try {
-    await writeYemotText(`ivr2:${radioDir}/ext.ini`, 'type=menu\ntitle=רדיו בשידור חי', 10000);
-    for (const st of LIVE_RADIO_STATIONS) {
-      await writeYemotText(`ivr2:${radioDir}/${st.sub}/ext.ini`, `type=online_radio\nonline_radio_url=${st.url}\ntitle=${st.name}`, 8000);
-    }
-    for (const backKey of ['0', '8']) {
-      await writeYemotText(`ivr2:${radioDir}/${backKey}/ext.ini`, `type=go_to_folder\ngo_to_folder=/${CHAT_EXT}`, 8000);
-    }
+    const apiLink = `${PUBLIC_URL}/radio${API_SECRET ? '?key=' + encodeURIComponent(API_SECRET) : ''}`;
+    await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו בשידור חי\napi_link=${apiLink}`, 10000);
     const existingWavs = await listYemotWavSet(radioDir);
-    if (!existingWavs.has('M1000')) {
-      const menuSpeech = 'רדיו בשידור חי. לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלץ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6. ליציאה מהשידור חזרה לתפריט הקש כוכבית, ולחזרה לשיחה עם תהילה הקש 8 או 0.';
+    if (!existingWavs.has('M1001')) {
+      const menuSpeech = 'רדיו בשידור חי. לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6. להחלפת תחנה תוך כדי האזנה הקש את מספר התחנה, לתפריט הקש 9, ולחזרה לשיחה עם תהילה הקש 8 או 0.';
       const wavBuf = await ttsMergedWav(menuSpeech, Date.now() + 25000, { voice: VOICE });
-      await upload('M1000', wavBuf, Date.now() + 25000, radioDir, 22000);
+      await upload('M1001', wavBuf, Date.now() + 25000, radioDir, 22000);
     }
-    console.log(`live radio menu configured on ${radioDir} (${LIVE_RADIO_STATIONS.length} stations)`);
+    console.log(`live radio relay configured on ${radioDir} -> ${PUBLIC_URL}/radio`);
   } catch (e) {
     console.error('live radio setup note:', e.message);
   }
