@@ -22,7 +22,9 @@ const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_BIN || 'ffprobe';
 const MAX_CONCURRENT_JOBS = 2;
 const JOB_TTL_MS = 20 * 60 * 1000;
-const ytdlpEnv = { ...process.env, YT_DLP_POT_PROVIDER_URL: POT_BASE_URL };
+const JOB_STALL_TIMEOUT_MS = 6 * 60 * 1000;
+const JOB_MAX_LIFETIME_MS = 90 * 60 * 1000;
+const ytdlpEnv = { ...process.env, PYTHONUNBUFFERED: '1', YT_DLP_POT_PROVIDER_URL: POT_BASE_URL };
 
 const jobs = new Map();
 const safeFilename = name => (String(name || 'media').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90) || 'media');
@@ -176,7 +178,7 @@ async function probeMedia(file) {
       '-show_entries', 'format=duration,size,bit_rate',
       '-of', 'json',
       file
-    ], { timeout: 20000 });
+    ], { timeout: 25000 });
     const j = JSON.parse(stdout || '{}');
     const fmt = j.format || {};
     return {
@@ -193,6 +195,23 @@ function cleanupJobFiles(jobId) {
   if (job && job.timer) clearTimeout(job.timer);
   jobs.delete(jobId);
   fs.rm(path.join(JOBS_ROOT, jobId), { recursive: true, force: true }, () => {});
+}
+
+function scheduleJobCleanup(jobId, delayMs = JOB_TTL_MS) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  if (job.timer) clearTimeout(job.timer);
+  job.timer = setTimeout(() => {
+    const cur = jobs.get(jobId);
+    if (!cur) return;
+    const age = Date.now() - (cur.createdAt || Date.now());
+    if ((cur.status === 'running' || cur.status === 'queued') && age < JOB_MAX_LIFETIME_MS) {
+      scheduleJobCleanup(jobId, 15 * 60 * 1000);
+      return;
+    }
+    cleanupJobFiles(jobId);
+  }, delayMs);
+  if (job.timer.unref) job.timer.unref();
 }
 
 // Background yt-dlp self-updater (non-blocking)
@@ -298,19 +317,100 @@ app.post('/resolve', checkAuth, async (req, res) => {
   return res.status(502).json({ ok: false, error: summary || 'resolve failed', attempts: errs });
 });
 
+function parseEtaVal(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^(NA|None|Unknown|~)$/i.test(s)) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Math.max(0, Math.round(parseFloat(s)));
+  const parts = s.split(':').map(x => Number(x));
+  if (parts.some(n => !Number.isFinite(n))) return null;
+  if (parts.length === 2) return Math.max(0, Math.round(parts[0] * 60 + parts[1]));
+  if (parts.length === 3) return Math.max(0, Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]));
+  return null;
+}
+
+function parseNumVal(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^(NA|None|Unknown)$/i.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+function runFfmpegWithProgress(ffmpegArgs, durationSec, job, stallMs = JOB_STALL_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats', ...ffmpegArgs];
+    const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const startedAt = Date.now();
+    let lastActivity = Date.now();
+    let errBuf = '';
+    let rem = '';
+
+    const handleLine = line => {
+      const l = String(line || '').trim();
+      if (!l) return;
+      lastActivity = Date.now();
+      if (job) job.lastActivityAt = lastActivity;
+      const m = /^out_time_(?:us|ms)=(\d+)/.exec(l);
+      if (m && durationSec > 0 && job) {
+        const outSec = Number(m[1]) / 1e6;
+        const pct = Math.min(99, Math.max(0, Math.round((outSec / durationSec) * 100)));
+        if (pct > (job.convertPercent || 0)) {
+          job.convertPercent = pct;
+        }
+        if (pct >= 4) {
+          const convElapsedSec = Math.max(1, (Date.now() - (job.convertStartedAt || startedAt)) / 1000);
+          job.convertEtaSec = Math.max(1, Math.round(convElapsedSec * ((100 - pct) / pct)));
+        }
+      }
+    };
+
+    proc.stdout.on('data', chunk => {
+      rem += chunk.toString('utf8');
+      const lines = rem.split(/\r?\n/);
+      rem = lines.pop() || '';
+      for (const l of lines) handleLine(l);
+    });
+    proc.stderr.on('data', d => {
+      lastActivity = Date.now();
+      if (job) job.lastActivityAt = lastActivity;
+      errBuf = (errBuf + d.toString('utf8')).slice(-2000);
+    });
+
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (now - lastActivity > stallMs || now - startedAt > 60 * 60 * 1000) {
+        clearInterval(watchdog);
+        try { proc.kill('SIGKILL'); } catch (e) {}
+      }
+    }, 15000);
+    if (watchdog.unref) watchdog.unref();
+
+    proc.on('close', code => {
+      clearInterval(watchdog);
+      if (code === 0) return resolve();
+      reject(new Error(errBuf.trim() || `ffmpeg exit ${code}`));
+    });
+    proc.on('error', err => {
+      clearInterval(watchdog);
+      reject(err);
+    });
+  });
+}
+
 function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurationSec) {
   const attemptOne = (att) => new Promise((resolve, reject) => {
     const args = [
       ...baseYtDlpArgs(att.spec, att.useProxy),
       '--newline',
       '--progress',
+      '--progress-delta', '1',
+      '--progress-template', 'download:FONPROG|%(progress._percent_str)s|%(progress.eta)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s',
+      '--progress-template', 'postprocess:FONPP|%(progress.status)s|%(progress.postprocessor)s',
       '-f', formatSelector(mode, quality),
       ...sortArgsForMode(mode, quality),
       '-o', outTemplate
     ];
-    if (format === 'mp3') {
-      args.push('-x', '--audio-format', 'mp3', '--audio-quality', '128K');
-    } else if (mode === 'video') {
+    // For mp3, download best native audio first (100% progress visibility), then convert via runFfmpegWithProgress
+    if (mode === 'video') {
       args.push('--merge-output-format', 'mp4');
     }
     if (maxDurationSec > 0) {
@@ -319,16 +419,78 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
     args.push(url);
 
     const proc = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'], env: ytdlpEnv });
+    const startedAt = Date.now();
+    let lastActivity = Date.now();
     let errBuf = '';
+    let lastRawPct = 0;
+    let streamIdx = 0;
+
     const onLine = line => {
-      const m = /\[download\]\s+(\d+(?:\.\d+)?)%/.exec(line);
+      const s = String(line || '').trim();
+      if (!s) return;
+      lastActivity = Date.now();
+      job.lastActivityAt = lastActivity;
+
+      if (s.startsWith('FONPROG|')) {
+        const parts = s.split('|');
+        const rawPct = parseFloat(String(parts[1] || '').replace('%', '').trim());
+        if (Number.isFinite(rawPct)) {
+          if (rawPct < 15 && lastRawPct > 80) streamIdx++;
+          lastRawPct = rawPct;
+          const mappedPct = mode === 'video'
+            ? (streamIdx === 0 ? Math.round(rawPct * 0.85) : Math.round(85 + rawPct * 0.14))
+            : Math.round(rawPct * 0.99);
+          const capped = Math.min(99, Math.max(0, mappedPct));
+          if (capped > job.percent) job.percent = capped;
+        }
+        const dlB = parseNumVal(parts[4]);
+        const totB = parseNumVal(parts[5]) ?? parseNumVal(parts[6]);
+        const spd = parseNumVal(parts[3]);
+        if (dlB != null) job.downloadedBytes = dlB;
+        if (totB != null) job.totalBytesEst = totB;
+        if (spd != null) job.speedBps = spd;
+
+        let eta = parseEtaVal(parts[2]);
+        if (eta == null && job.percent >= 5) {
+          const dlElapsedSec = Math.max(1, (Date.now() - (job.downloadStartedAt || startedAt)) / 1000);
+          eta = Math.max(1, Math.round(dlElapsedSec * ((100 - job.percent) / job.percent)));
+        }
+        if (eta != null) job.etaSec = eta;
+        return;
+      }
+
+      if (s.startsWith('FONPP|')) {
+        const ppParts = s.split('|');
+        if (ppParts[1] !== 'finished') {
+          job.phase = 'converting';
+          job.percent = 100;
+          job.etaSec = 0;
+          if (!job.convertStartedAt) job.convertStartedAt = Date.now();
+          job.phaseDetail = ppParts[2] || 'merging';
+        }
+        return;
+      }
+
+      const m = /\[download\]\s+(\d+(?:\.\d+)?)%(?:.*?ETA\s+([\d:]+))?/i.exec(s);
       if (m) {
-        const pct = Math.min(99, Math.max(0, Math.round(parseFloat(m[1]))));
+        const rawPct = parseFloat(m[1]);
+        if (rawPct < 15 && lastRawPct > 80) streamIdx++;
+        lastRawPct = rawPct;
+        const mappedPct = mode === 'video'
+          ? (streamIdx === 0 ? Math.round(rawPct * 0.85) : Math.round(85 + rawPct * 0.14))
+          : Math.round(rawPct * 0.99);
+        const pct = Math.min(99, Math.max(0, mappedPct));
         if (pct > job.percent) job.percent = pct;
-      } else if (/\[ExtractAudio\]|\[Merger\]|\[VideoConvertor\]/i.test(line)) {
+        const eta = parseEtaVal(m[2]);
+        if (eta != null) job.etaSec = eta;
+      } else if (/\[ExtractAudio\]|\[Merger\]|\[VideoConvertor\]/i.test(s)) {
         job.phase = 'converting';
+        job.percent = 100;
+        job.etaSec = 0;
+        if (!job.convertStartedAt) job.convertStartedAt = Date.now();
       }
     };
+
     let rem = '';
     const feed = chunk => {
       rem += chunk.toString('utf8');
@@ -341,16 +503,24 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
       errBuf = (errBuf + d.toString('utf8')).slice(-2500);
       feed(d);
     });
-    const killTimer = setTimeout(() => {
-      try { proc.kill('SIGKILL'); } catch (e) {}
-    }, 240000);
+
+    // Stall-only watchdog: kill only if silent > 6 min or total runtime > 90 min
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (now - lastActivity > JOB_STALL_TIMEOUT_MS || now - startedAt > JOB_MAX_LIFETIME_MS) {
+        clearInterval(watchdog);
+        try { proc.kill('SIGKILL'); } catch (e) {}
+      }
+    }, 15000);
+    if (watchdog.unref) watchdog.unref();
+
     proc.on('close', code => {
-      clearTimeout(killTimer);
+      clearInterval(watchdog);
       if (code === 0) return resolve();
       reject(new Error(errBuf.trim() || `yt-dlp exit ${code}`));
     });
     proc.on('error', err => {
-      clearTimeout(killTimer);
+      clearInterval(watchdog);
       reject(err);
     });
   });
@@ -360,6 +530,10 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
     const errs = [];
     for (const att of attempts) {
       try {
+        job.percent = 0;
+        job.etaSec = null;
+        job.phase = 'downloading';
+        job.downloadStartedAt = Date.now();
         await attemptOne(att);
         return;
       } catch (e) {
@@ -374,17 +548,19 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
   })();
 }
 
-async function splitMediaFileClean(inputFile, outDir, ext, durationSec, maxPartBytes) {
+async function splitMediaFileClean(inputFile, outDir, ext, durationSec, maxPartBytes, job = null) {
   const stat = fs.statSync(inputFile);
   if (stat.size <= maxPartBytes) return [inputFile];
 
   const runSegment = async (srcFile, subDir, segSec) => {
+    if (job) job.lastActivityAt = Date.now();
     fs.mkdirSync(subDir, { recursive: true });
     const pattern = path.join(subDir, `part_%02d.${ext}`);
     const args = ext === 'mp4'
       ? ['-y', '-v', 'error', '-i', srcFile, '-c', 'copy', '-map', '0', '-f', 'segment', '-segment_time', String(segSec), '-reset_timestamps', '1', '-movflags', '+faststart', pattern]
       : ['-y', '-v', 'error', '-i', srcFile, '-c', 'copy', '-f', 'segment', '-segment_time', String(segSec), '-reset_timestamps', '1', pattern];
-    await execFileP(FFMPEG, args, { timeout: 120000 });
+    await execFileP(FFMPEG, args, { timeout: 15 * 60 * 1000 });
+    if (job) job.lastActivityAt = Date.now();
     return fs.readdirSync(subDir).filter(f => f.startsWith('part_')).sort().map(f => path.join(subDir, f));
   };
 
@@ -409,7 +585,8 @@ async function splitMediaFileClean(inputFile, outDir, ext, durationSec, maxPartB
     }
     if (ext === 'mp3') {
       const sqPath = p.replace(/\.mp3$/i, '_64k.mp3');
-      await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', p, '-vn', '-ac', '1', '-b:a', '64k', sqPath], { timeout: 90000 });
+      await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', p, '-vn', '-ac', '1', '-b:a', '64k', sqPath], { timeout: 15 * 60 * 1000 });
+      if (job) job.lastActivityAt = Date.now();
       if (fs.statSync(sqPath).size <= maxPartBytes) {
         finalParts.push(sqPath);
         continue;
@@ -430,6 +607,8 @@ async function processJob(job, params) {
   const maxPartBytes = Math.min(23, Math.max(1, Number(maxPartMb) || 18)) * 1024 * 1024;
   job.status = 'running';
   job.phase = 'downloading';
+  job.downloadStartedAt = Date.now();
+  job.lastActivityAt = Date.now();
 
   const outTemplate = path.join(job.dir, 'raw.%(ext)s');
   await runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurationSec);
@@ -440,46 +619,58 @@ async function processJob(job, params) {
 
   job.phase = 'converting';
   job.percent = 100;
+  job.etaSec = 0;
+  job.convertStartedAt = Date.now();
+  job.convertPercent = 0;
+  job.convertEtaSec = null;
+  job.lastActivityAt = Date.now();
 
   let info = await probeMedia(mainFile);
   if (maxDurationSec > 0 && info.durationSec > maxDurationSec + 6) {
     const trimmed = path.join(job.dir, `trimmed${path.extname(mainFile)}`);
-    await execFileP(FFMPEG, ['-y', '-v', 'error', '-t', String(maxDurationSec), '-i', mainFile, '-c', 'copy', trimmed], { timeout: 60000 });
+    job.phaseDetail = 'trimming';
+    await runFfmpegWithProgress(['-t', String(maxDurationSec), '-i', mainFile, '-c', 'copy', trimmed], Math.min(maxDurationSec, info.durationSec), job);
     fs.rmSync(mainFile, { force: true });
     mainFile = trimmed;
     info = await probeMedia(mainFile);
+    job.convertPercent = 0;
   }
 
   let finalExt = format === 'wav8k' ? 'wav' : (mode === 'video' ? 'mp4' : 'mp3');
   if (format === 'wav8k') {
     const wavOut = path.join(job.dir, 'output.wav');
-    await execFileP(FFMPEG, [
-      '-y', '-v', 'error',
+    job.phaseDetail = 'wav8k';
+    await runFfmpegWithProgress([
       ...(maxDurationSec > 0 ? ['-t', String(maxDurationSec)] : []),
       '-i', mainFile, '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', wavOut
-    ], { timeout: 120000 });
+    ], info.durationSec, job);
     fs.rmSync(mainFile, { force: true });
     mainFile = wavOut;
     info = await probeMedia(mainFile);
   } else if (finalExt === 'mp3' && !mainFile.toLowerCase().endsWith('.mp3')) {
     const mp3Out = path.join(job.dir, 'output.mp3');
-    await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', mainFile, '-vn', '-b:a', '128k', mp3Out], { timeout: 120000 });
+    job.phaseDetail = 'mp3';
+    await runFfmpegWithProgress(['-i', mainFile, '-vn', '-b:a', '128k', mp3Out], info.durationSec, job);
     fs.rmSync(mainFile, { force: true });
     mainFile = mp3Out;
     info = await probeMedia(mainFile);
   } else if (finalExt === 'mp4' && !mainFile.toLowerCase().endsWith('.mp4')) {
     const mp4Out = path.join(job.dir, 'output.mp4');
-    await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', mainFile, '-c', 'copy', '-movflags', '+faststart', mp4Out], { timeout: 120000 });
+    job.phaseDetail = 'mp4';
+    await runFfmpegWithProgress(['-i', mainFile, '-c', 'copy', '-movflags', '+faststart', mp4Out], info.durationSec, job);
     fs.rmSync(mainFile, { force: true });
     mainFile = mp4Out;
     info = await probeMedia(mainFile);
   }
+  job.convertPercent = 100;
+  job.convertEtaSec = 0;
 
   let partPaths = [mainFile];
   if (info.size > maxPartBytes && format !== 'wav8k') {
     job.phase = 'splitting';
+    job.phaseDetail = 'segmenting';
     job.partCountEst = Math.max(2, Math.ceil(info.size / (maxPartBytes * 0.85)));
-    partPaths = await splitMediaFileClean(mainFile, job.dir, finalExt, info.durationSec, maxPartBytes);
+    partPaths = await splitMediaFileClean(mainFile, job.dir, finalExt, info.durationSec, maxPartBytes, job);
   }
 
   const baseName = safeFilename(title || job.title || 'media');
@@ -498,6 +689,9 @@ async function processJob(job, params) {
   job.phase = 'ready';
   job.status = 'ready';
   job.percent = 100;
+  job.etaSec = 0;
+  job.lastActivityAt = Date.now();
+  scheduleJobCleanup(job.id, JOB_TTL_MS);
 }
 
 app.post('/jobs', checkAuth, (req, res) => {
@@ -529,7 +723,14 @@ app.post('/jobs', checkAuth, (req, res) => {
     dir,
     status: 'queued',
     phase: 'starting',
+    phaseDetail: '',
     percent: 0,
+    etaSec: null,
+    speedBps: null,
+    downloadedBytes: 0,
+    totalBytesEst: null,
+    convertPercent: 0,
+    convertEtaSec: null,
     title,
     mode,
     quality: mode === 'video' ? `${quality}p` : '128k',
@@ -540,16 +741,21 @@ app.post('/jobs', checkAuth, (req, res) => {
     parts: [],
     error: '',
     createdAt: Date.now(),
-    timer: setTimeout(() => cleanupJobFiles(jobId), JOB_TTL_MS)
+    downloadStartedAt: 0,
+    convertStartedAt: 0,
+    lastActivityAt: Date.now(),
+    timer: null
   };
-  job.timer.unref();
   jobs.set(jobId, job);
+  scheduleJobCleanup(jobId, JOB_TTL_MS);
 
   processJob(job, { url, mode, quality, format, maxPartMb, maxDurationSec, title })
     .catch(err => {
       job.status = 'error';
       job.phase = 'error';
       job.error = String(err.message || err).slice(0, 300);
+      job.lastActivityAt = Date.now();
+      scheduleJobCleanup(jobId, JOB_TTL_MS);
       console.error('[job error]', jobId, job.error);
     });
 
@@ -564,7 +770,15 @@ app.get('/jobs/:id', checkAuth, (req, res) => {
     id: job.id,
     status: job.status,
     phase: job.phase,
+    phaseDetail: job.phaseDetail || '',
     percent: job.percent,
+    etaSec: job.etaSec,
+    speedBps: job.speedBps,
+    downloadedBytes: job.downloadedBytes,
+    totalBytesEst: job.totalBytesEst,
+    convertPercent: job.convertPercent,
+    convertEtaSec: job.convertEtaSec,
+    lastActivityAt: job.lastActivityAt,
     title: job.title,
     mode: job.mode,
     quality: job.quality,
@@ -597,27 +811,162 @@ app.delete('/jobs/:id', checkAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-// Scoped Open-Meteo relay over Cloudflare WARP IP (prevents shared Render IP 429s)
-app.get('/open-meteo', checkAuth, async (req, res) => {
+// ============================================================================
+// Distributed Edge / Relay Cache Layer (/cache/* + /open-meteo)
+// ============================================================================
+const edgeCacheMap = new Map();
+const cacheStats = { hits: 0, misses: 0 };
+
+function pruneEdgeCache() {
+  const now = Date.now();
+  for (const [k, v] of edgeCacheMap.entries()) {
+    if (v.expiresAt <= now) edgeCacheMap.delete(k);
+  }
+  while (edgeCacheMap.size > 300) {
+    edgeCacheMap.delete(edgeCacheMap.keys().next().value);
+  }
+}
+
+async function serveCachedFetch(req, res, { cacheKey, ttlMs, fetcher, contentType = 'application/json' }) {
+  const now = Date.now();
+  const hit = edgeCacheMap.get(cacheKey);
+  if (hit && hit.expiresAt > now) {
+    cacheStats.hits++;
+    res.setHeader('X-Edge-Cache', 'HIT');
+    res.setHeader('X-Cache-Age', String(Math.floor((now - hit.storedAt) / 1000)));
+    res.setHeader('Cache-Control', `public, max-age=${Math.max(1, Math.floor((hit.expiresAt - now) / 1000))}`);
+    res.type(contentType).send(hit.body);
+    return;
+  }
+
+  try {
+    const body = await fetcher();
+    cacheStats.misses++;
+    edgeCacheMap.set(cacheKey, { body, storedAt: now, expiresAt: now + ttlMs });
+    if (edgeCacheMap.size > 300) pruneEdgeCache();
+    res.setHeader('X-Edge-Cache', 'MISS');
+    res.setHeader('X-Cache-Age', '0');
+    res.setHeader('Cache-Control', `public, max-age=${Math.max(1, Math.floor(ttlMs / 1000))}`);
+    res.type(contentType).send(body);
+  } catch (e) {
+    if (hit) {
+      res.setHeader('X-Edge-Cache', 'STALE');
+      res.type(contentType).send(hit.body);
+      return;
+    }
+    res.status(502).json({ ok: false, error: String(e.message || e).slice(0, 180) });
+  }
+}
+
+async function handleOpenMeteoCached(req, res) {
   const u = new URL('https://api.open-meteo.com/v1/forecast');
   for (const [k, v] of Object.entries(req.query || {})) {
     if (k !== 'secret' && v !== undefined) u.searchParams.set(k, String(v));
   }
-  const targetUrl = u.toString();
-  const attempts = healthState.warp_ok && WARP_PROXY
-    ? [['-sf', '--max-time', '12', '--proxy', WARP_PROXY, targetUrl], ['-sf', '--max-time', '12', targetUrl]]
-    : [['-sf', '--max-time', '12', targetUrl]];
-  let lastErr = '';
-  for (const args of attempts) {
-    try {
-      const { stdout } = await execFileP('curl', args, { timeout: 14000, maxBuffer: 4 * 1024 * 1024 });
-      const data = JSON.parse(stdout);
-      if (data && data.daily) return res.json(data);
-    } catch (e) {
-      lastErr = String(e.message || e).slice(0, 180);
+  const latNum = Number(req.query.latitude);
+  const lonNum = Number(req.query.longitude);
+  const days = String(req.query.forecast_days || '14');
+  const cacheKey = Number.isFinite(latNum) && Number.isFinite(lonNum)
+    ? `om:${latNum.toFixed(2)},${lonNum.toFixed(2)},${days}`
+    : `om:${u.search}`;
+
+  await serveCachedFetch(req, res, {
+    cacheKey,
+    ttlMs: 15 * 60 * 1000,
+    fetcher: async () => {
+      const targetUrl = u.toString();
+      const attempts = healthState.warp_ok && WARP_PROXY
+        ? [['-sf', '--max-time', '12', '--proxy', WARP_PROXY, targetUrl], ['-sf', '--max-time', '12', targetUrl]]
+        : [['-sf', '--max-time', '12', targetUrl]];
+      let lastErr = '';
+      for (const args of attempts) {
+        try {
+          const { stdout } = await execFileP('curl', args, { timeout: 14000, maxBuffer: 4 * 1024 * 1024 });
+          const data = JSON.parse(stdout);
+          if (data && data.daily) return JSON.stringify(data);
+        } catch (e) {
+          lastErr = String(e.message || e).slice(0, 180);
+        }
+      }
+      throw new Error(lastErr || 'open-meteo relay failed');
     }
-  }
-  return res.status(502).json({ ok: false, error: lastErr || 'open-meteo relay failed' });
+  });
+}
+
+app.get(['/open-meteo', '/cache/open-meteo'], checkAuth, handleOpenMeteoCached);
+
+app.get('/cache/ims', checkAuth, async (req, res) => {
+  await serveCachedFetch(req, res, {
+    cacheKey: 'ims:all',
+    ttlMs: 15 * 60 * 1000,
+    fetcher: async () => {
+      const [r1, r2] = await Promise.allSettled([
+        fetch('https://ims.gov.il/sites/default/files/ims_data/xml_files/isr_country.xml', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; FON/5.0)' },
+          signal: AbortSignal.timeout(9000)
+        }),
+        fetch('https://ims.gov.il/sites/default/files/ims_data/xml_files/isr_cities.xml', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; FON/5.0)' },
+          signal: AbortSignal.timeout(9000)
+        })
+      ]);
+      const countryXmlB64 = r1.status === 'fulfilled' && r1.value.ok
+        ? Buffer.from(await r1.value.arrayBuffer()).toString('base64')
+        : '';
+      const citiesXmlB64 = r2.status === 'fulfilled' && r2.value.ok
+        ? Buffer.from(await r2.value.arrayBuffer()).toString('base64')
+        : '';
+      if (!countryXmlB64 && !citiesXmlB64) throw new Error('IMS XML upstream unavailable');
+      return JSON.stringify({ ok: true, countryXmlB64, citiesXmlB64, cachedAt: Date.now() });
+    }
+  });
+});
+
+app.get('/cache/stop/:code', checkAuth, async (req, res) => {
+  const code = String(req.params.code || '').replace(/\D/g, '');
+  if (code.length < 4 || code.length > 5) return res.status(400).json({ ok: false, error: 'invalid stop code' });
+  await serveCachedFetch(req, res, {
+    cacheKey: `stop:${code}`,
+    ttlMs: 24 * 3600 * 1000,
+    fetcher: async () => {
+      const r = await fetch(`https://open-bus-stride-api.hasadna.org.il/gtfs_stops/list?code=${encodeURIComponent(code)}&limit=5`, {
+        headers: { 'User-Agent': 'KavAI-Cache/1.0', Accept: 'application/json' },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!r.ok) throw new Error(`Stride HTTP ${r.status}`);
+      const rows = await r.json();
+      return JSON.stringify(rows);
+    }
+  });
+});
+
+app.get('/cache/siri/:code', checkAuth, async (req, res) => {
+  const code = String(req.params.code || '').replace(/\D/g, '');
+  if (code.length < 4 || code.length > 5) return res.status(400).json({ ok: false, error: 'invalid stop code' });
+  await serveCachedFetch(req, res, {
+    cacheKey: `siri:${code}`,
+    ttlMs: 25 * 1000,
+    fetcher: async () => {
+      const r = await fetch(`https://curlbus.app/${encodeURIComponent(code)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'KavAI-Cache/1.0' },
+        signal: AbortSignal.timeout(5500)
+      });
+      if (!r.ok) throw new Error(`CurlBus HTTP ${r.status}`);
+      return await r.text();
+    }
+  });
+});
+
+app.get(['/cache/stats', '/cache/health'], checkAuth, (req, res) => {
+  pruneEdgeCache();
+  const total = cacheStats.hits + cacheStats.misses;
+  res.json({
+    ok: true,
+    entries: edgeCacheMap.size,
+    hits: cacheStats.hits,
+    misses: cacheStats.misses,
+    hit_rate_pct: total ? Math.round((cacheStats.hits / total) * 100) : 0
+  });
 });
 
 // Lightweight live radio sample endpoint (optional offload)

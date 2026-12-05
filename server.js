@@ -360,14 +360,29 @@ function pushStatus(t, text) {
   if (job.wake) { const fn = job.wake; job.wake = null; fn(); }
 }
 
-function pushJobProgress(job, sOrTurn, text, { force = false } = {}) {
+function pushJobProgress(job, sOrTurn, text, { force = false, kind = 'phase' } = {}) {
   if (!job || !text || job.cancelled || job.detached) return;
   const clean = String(text).replace(/[*#_\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 160);
   if (!clean) return;
-  job.latestProgress = clean;
+  job.lastActivityAt = Date.now();
+  job.progressQueue = job.progressQueue || [];
+  if (job.lastQueuedProgress === clean) return;
+  job.lastQueuedProgress = clean;
+  job.latestProgress = '';
+
+  const entry = { text: clean, kind, at: Date.now() };
+  if (kind === 'percent') {
+    const idx = job.progressQueue.findIndex(x => x && x.kind === 'percent');
+    if (idx >= 0) job.progressQueue[idx] = entry;
+    else job.progressQueue.push(entry);
+  } else {
+    job.progressQueue.push(entry);
+  }
+  while (job.progressQueue.length > 8) job.progressQueue.shift();
+
   const session = (sOrTurn && sOrTurn.session) || sOrTurn;
   if (session) sysClip(session, clean, 14000).catch(() => {});
-  if (job.wake && (force || Date.now() - (job.lastProgressSentAt || 0) >= 4500)) {
+  if (job.wake && (force || kind === 'percent' || Date.now() - (job.lastProgressSentAt || 0) >= 3500)) {
     const fn = job.wake;
     job.wake = null;
     fn();
@@ -497,6 +512,7 @@ function normalizeCallerMemObj(p, raw) {
     savedRoutes: arr(parsed.savedRoutes, 15),
     contacts: obj(parsed.contacts),
     lists: obj(parsed.lists),
+    shortcuts: obj(parsed.shortcuts),
     reminders: arr(parsed.reminders, 15),
     weatherCity: parsed.weatherCity || null,
     tzintukRegistered: !!parsed.tzintukRegistered,
@@ -865,8 +881,8 @@ function resolveContactEmail(s, rawInput) {
   return '';
 }
 
-// שער אימות כתובת מייל מותאמת אישית
-async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPayload, deadline) {
+// שער אימות כתובת מייל קשיח (חובה תמיד להקריא ולאשר בהקשה לפני כל שליחה)
+async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPayload, deadline, opts = {}) {
   const requested = String(requestedRecipient || '').trim();
   const fromContact = requested ? resolveContactEmail(s, requested) : '';
   const cleanCustom = fromContact || normalizeSpokenEmailInput(requested);
@@ -874,30 +890,31 @@ async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPay
     return { error: 'לא זוהתה כתובת מייל תקינה, ולכן דבר לא נשלח. בקשי מהמתקשר לומר את כתובת המייל שוב.' };
   }
   const defaultClean = defaultRecipient(s);
-  if (!cleanCustom && !defaultClean) {
+  const target = cleanCustom || defaultClean;
+  if (!target) {
     return {
       status: 'caller_email_missing',
       instruction_to_model: 'למתקשר עדיין אין כתובת מייל שמורה. שאלי אותו מה כתובת המייל שלו כדי לשמור ולשלוח אליו.'
     };
   }
-  if (!cleanCustom || cleanCustom === defaultClean || fromContact || (s && s.confirmedEmails && s.confirmedEmails.has(cleanCustom))) {
-    const res = await sendViaGasEmail({ ...mailPayload, to: cleanCustom || defaultClean }, deadline);
+  if (opts && opts._confirmedByKey === true) {
+    const res = await sendViaGasEmail({ ...mailPayload, to: target }, deadline);
     return { status: 'sent', ...res };
   }
-  const spelled = spellEmailForHebrewSpeech(cleanCustom);
+  const spelled = spellEmailForHebrewSpeech(target);
   if (s) {
-    s.pendingEmail = { to: cleanCustom, spelled, payload: mailPayload };
+    s.pendingEmail = { to: target, spelled, payload: mailPayload };
     s.awaitingEmailConfirm = true;
   }
   return {
     status: 'awaiting_user_email_confirmation',
-    detected_email: cleanCustom,
+    detected_email: target,
     spelled_for_speech: spelled,
-    instruction_to_model: `המייל עדיין לא נשלח. הקריאי בבירור את הכתובת: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, לתיקון הכתובת 2, לביטול 0."`
+    instruction_to_model: `המייל עדיין לא נשלח (חובה לקבל אישור בהקשה לפני כל שליחה). הקריאי בבירור את הכתובת המלאה: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
   };
 }
 
-async function resolveOrConfirmEmailRecipient(s, requestedRecipient, pendingMediaArgs) {
+async function resolveOrConfirmEmailRecipient(s, requestedRecipient, pendingMediaArgs, opts = {}) {
   const requested = String(requestedRecipient || '').trim();
   const fromContact = requested ? resolveContactEmail(s, requested) : '';
   const cleanCustom = fromContact || normalizeSpokenEmailInput(requested);
@@ -905,32 +922,39 @@ async function resolveOrConfirmEmailRecipient(s, requestedRecipient, pendingMedi
     return { error: 'לא זוהתה כתובת מייל תקינה, ולכן דבר לא נשלח. בקשי מהמתקשר לומר את כתובת המייל שוב.' };
   }
   const defaultClean = defaultRecipient(s);
-  if (!cleanCustom && !defaultClean) {
+  const target = cleanCustom || defaultClean;
+  if (!target) {
     return {
       status: 'caller_email_missing',
       instruction_to_model: 'למתקשר עדיין אין כתובת מייל שמורה. שאלי אותו מה כתובת המייל שלו כדי לשמור ולשלוח אליו.'
     };
   }
-  if (!cleanCustom || cleanCustom === defaultClean || fromContact || (s && s.confirmedEmails && s.confirmedEmails.has(cleanCustom))) {
-    return { status: 'ok', to: cleanCustom || defaultClean };
+  const confirmedByKey = Boolean((opts && opts._confirmedByKey === true) || (pendingMediaArgs && pendingMediaArgs._confirmedByKey === true));
+  if (confirmedByKey) {
+    return { status: 'ok', to: target };
   }
-  const spelled = spellEmailForHebrewSpeech(cleanCustom);
+  let cleanMediaArgs = null;
+  if (pendingMediaArgs && typeof pendingMediaArgs === 'object') {
+    cleanMediaArgs = { ...pendingMediaArgs };
+    delete cleanMediaArgs._confirmedByKey;
+  }
+  const spelled = spellEmailForHebrewSpeech(target);
   if (s) {
-    s.pendingEmail = { to: cleanCustom, spelled, mediaArgs: pendingMediaArgs || null };
+    s.pendingEmail = { to: target, spelled, mediaArgs: cleanMediaArgs };
     s.awaitingEmailConfirm = true;
   }
   return {
     status: 'awaiting_user_email_confirmation',
-    detected_email: cleanCustom,
+    detected_email: target,
     spelled_for_speech: spelled,
-    instruction_to_model: `טרם הורדתי את הקובץ. הקריאי בבירור את הכתובת: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, לתיקון הכתובת 2, לביטול 0."`
+    instruction_to_model: `טרם הורדתי את הקובץ (חובה לקבל אישור בהקשה לפני ההורדה והשליחה). הקריאי בבירור את הכתובת המלאה: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
   };
 }
 
 // ============================================================================
 // תמלול הקלטות באמצעות Groq Whisper-Large-V3-Turbo (עם רוטציה על כל מפתחות הגיבוי)
 // ============================================================================
-const WHISPER_HE_PROMPT = 'שיחה בעברית עם תהילה: שירים, פודקאסטים, כאן רשת ב, 103FM, גלי צהל, ארץ נהדרת, קופה ראשית, ישי ריבו, אייל גולן, עומר אדם, שלמה ארצי, תחבורה ציבורית, מהבית לעבודה, שלח למייל, שטרודל ג׳ימייל נקודה קום.';
+const WHISPER_HE_PROMPT = 'שיחה בעברית עם תהילה: שירים, פודקאסטים, כאן רשת ב, 103FM, גלי צהל, ערוץ 14, עכשיו 14, כאן 11, חדשות 12, חדשות 13, שידור חי, קיצור מקש, ישי ריבו, אייל גולן, עומר אדם, שלמה ארצי, תחבורה ציבורית, מהבית לעבודה, שלח למייל, שטרודל ג׳ימייל נקודה קום.';
 
 async function transcribeHebrewWhisper(wavBuf, deadline) {
   if (!GROQ_KEYS.length || !wavBuf || wavBuf.length < 1500) return '';
@@ -979,6 +1003,8 @@ const BASE_RULES = [
   '- למידע מהרשת ציני בקצרה את המקור ואת התאריך אם ידוע.',
   '- אל תאמרי שמשהו נשלח, נשמר, הורד, נמצא או מושמע אלא אם תוצאת הכלי אישרה זאת.',
   '- בשאלות הלכה מסרי רק מה שנמצא במקור מפורש, והפני לרב להכרעה.',
+  '- קיצורי מקשים (1 עד 9, מופעלים במקש 8): אם המתקשר מבקש להגדיר, לעדכן או למחוק קיצור מקש למשימה או ערוץ קבוע, שמרי זאת דרך save_caller_memory (shortcut_key, shortcut_prompt, shortcut_label).',
+  '- אימות מייל קשיח (חובה תמיד): בכל שליחת מייל (גם לכתובת ברירת המחדל או לאיש קשר), חובה להקריא למתקשר את הכתובת המאויתת המלאה ולקבל אישור בהקשה על 1. לעולם אל תדווחי שהמייל נשלח לפני שהמתקשר אישר בהקשה.',
   `דיבור: עברית טבעית וזורמת, בלי סימני עיצוב ובלי הקראת כתובות אינטרנט. ברירת מחדל 2 עד 5 משפטים; הרחבה רק כשביקשו או כשהתוכן מחייב, עד ${MAXW} מילים.`,
   'כלים: בכל הפעלה כתבי ב-action_announcement משפט קצר וספציפי על מה שאת עושה כעת. אפשר לשרשר עד 12 צעדים. אם חסר לך כלי למשימה, קראי ל-load_tools.'
 ].join('\n');
@@ -996,6 +1022,7 @@ const GROUP_RULES = {
     '- אם status הוא not_found: אמרי שלא נמצא שיר מלא להורדה ואילו מקורות נבדקו. אם יש commercial_releases, אמרי את שם היציאה ותאריכה. הציעי מעקב עם צנתוק (follow_artist).',
     '- "חדש" נקבע רק לפי תאריך הפרסום שחזר; אמרי את התאריך.',
     '- פודקאסט, שיעור או רדיו: browse_podcasts ואז play_media_item. "הפרק הבא" או "להמשיך": episode.',
+    '- שידור חי של ערוצי החדשות (ערוץ 14 / עכשיו 14, כאן 11, חדשות 12 / קשת 12, חדשות 13 / רשת 13) או רדיו חי: קראי מיד ל-play_media_item עם live_radio=true ו-live_station="tv14" / "tv11" / "tv12" / "tv13" / "tv" (או "1"-"8" לתחנת רדיו). בשלוחת השידור החי (7) כוכבית עוברת בין הרדיו לערוצי החדשות, ובשלוחת החדשות (5) מקש 4 פותח ישירות את ערוץ 14.',
     '- תחזית מזג אוויר: get_weather נותן תחזית רשמית מהשירות המטאורולוגי וכן תחזית מפורטת לשבוע או שבועיים (1 עד 14 יום, ברירת מחדל 7), וכן קיימת שלוחת מזג האוויר המלאה במקש 6.',
     '- צנתוקים בחינם: אם המתקשר מבקש להירשם לצנתוקים או לקבל התרעה חינמית, הפעילי register_tzintuk או הפני לשלוחה 5 ואז 8.'
   ].join('\n'),
@@ -1004,7 +1031,7 @@ const GROUP_RULES = {
     '- פרויקט, קוד, ניתוח עומק או מסמך מקיף: deep_reasoning_expert. כתבי את task_prompt באנגלית מלאה ומפורטת, כולל כל הדרישות של המתקשר.',
     '- התוצאה נשמרת כ-artifact_id. לשליחה השתמשי ב-content_ref או ב-project_artifact ואל תקלידי שוב את התוכן.',
     '- משימה כבדה שהמתקשר רוצה ברקע: start_background_task (אפשר גם להעביר להרשמה לצנתוק חינמי דרך register_tzintuk).',
-    '- שליחה לכתובת אחרת: recipient_email (המערכת תבקש אישור קולי).'
+    '- לכל שליחת מייל חובה להקריא כתובת מלאה ולקבל אישור בהקשה (ברירת מחדל, איש קשר או recipient_email): כשהכלי מחזיר awaiting_user_email_confirmation הקריאי בבירור את הכתובת המאויתת ובקשי הקשה על 1 לאישור, 2 להחלפה, 0 לביטול.'
   ].join('\n')
 };
 
@@ -1039,6 +1066,10 @@ function buildTurnContext(s, groups) {
     }
     const listKeys = Object.keys(mem.lists || {}).filter(k => Array.isArray(mem.lists[k]) && mem.lists[k].length);
     if (listKeys.length) parts.push('רשימות שמורות: ' + listKeys.map(k => `${k}: [${mem.lists[k].join(', ')}]`).join(' | ') + '.');
+    const shortcutKeys = Object.keys(mem.shortcuts || {}).filter(k => /^[1-9]$/.test(k) && mem.shortcuts[k] && mem.shortcuts[k].prompt).sort();
+    if (shortcutKeys.length) {
+      parts.push('קיצורי מקשים שמורים (מקש 8): ' + shortcutKeys.map(k => `${k}: ${mem.shortcuts[k].label || clip(mem.shortcuts[k].prompt, 40)}`).join(' | ') + '.');
+    }
     if (groups.has('media')) {
       const lib = (mem.library || []).slice().sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0)).slice(0, 5);
       if (lib.length) parts.push('ספרייה אישית (האחרון ראשון): ' + lib.map(x => `${x.id}="${clip(x.title, 60)}"`).join('; ') + '.');
@@ -1255,6 +1286,21 @@ function naturalDurationHe(sec) {
     return `שעתיים ו-${m} דקות`;
   }
   return m ? `${h} שעות ו-${m} דקות` : `${h} שעות`;
+}
+
+function formatEtaHe(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return '';
+  if (s < 15) return 'פחות מ-15 שניות';
+  if (s < 45) return 'כחצי דקה';
+  if (s < 90) return 'כדקה';
+  if (s < 150) return 'כשתי דקות';
+  if (s < 3600) return `כ-${Math.max(3, Math.round(s / 60))} דקות`;
+  const totalMins = Math.round(s / 60);
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  if (h === 1) return m ? `כשעה ו-${m} דקות` : 'כשעה';
+  return m ? `כ-${h} שעות ו-${m} דקות` : `כ-${h} שעות`;
 }
 
 function naturalDistanceHe(meters) {
@@ -1547,6 +1593,10 @@ const DEFAULT_HOME_PLACE = {
   spec: '@31.925272,35.053242|תחנת הבעל שם טוב 61518, חפציבה, מודיעין עילית'
 };
 
+function edgeCacheBase() {
+  return String(process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
+}
+
 const busStopCache = new Map();
 
 function extractIsraeliStopCode(rawText) {
@@ -1579,37 +1629,50 @@ async function resolveIsraeliBusStop(stopCodeOrText, deadline) {
   const cached = busStopCache.get(code);
   if (cached && Date.now() - cached.at < 24 * 3600000) return cached.data;
 
-  try {
-    const r = await http(`https://open-bus-stride-api.hasadna.org.il/gtfs_stops/list?code=${encodeURIComponent(code)}&limit=5`, {
-      headers: { 'User-Agent': CRAWLER_UA, 'Accept': 'application/json' }
-    }, 6500, deadline);
-    if (r.ok) {
-      const rows = await r.json().catch(() => []);
-      const hit = Array.isArray(rows)
-        ? (rows.find(x => String(x.code) === code && Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon)))
-           || rows.find(x => Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon))))
-        : null;
-      if (hit) {
-        const name = cleanTransitHe(hit.name || `תחנה ${code}`);
-        const city = cleanTransitHe(hit.city || '');
-        const lat = Number(hit.lat);
-        const lon = Number(hit.lon);
-        const stopObj = {
-          code,
-          name,
-          city,
-          lat,
-          lon,
-          label: `תחנה ${code} - ${name}${city ? ', ' + city : ''}`,
-          spec: { location: { latLng: { latitude: lat, longitude: lon } } }
-        };
-        busStopCache.set(code, { at: Date.now(), data: stopObj });
-        while (busStopCache.size > 200) busStopCache.delete(busStopCache.keys().next().value);
-        return stopObj;
+  const ecBase = edgeCacheBase();
+  const ecHeaders = { 'User-Agent': CRAWLER_UA, 'Accept': 'application/json' };
+  const ecSec = String(process.env.DOWNLOADER_SECRET || '').trim();
+  if (ecSec) ecHeaders['x-downloader-secret'] = ecSec;
+
+  const stopEndpoints = [];
+  if (ecBase) stopEndpoints.push({ url: `${ecBase}/cache/stop/${encodeURIComponent(code)}`, headers: ecHeaders, ms: 4500 });
+  stopEndpoints.push({
+    url: `https://open-bus-stride-api.hasadna.org.il/gtfs_stops/list?code=${encodeURIComponent(code)}&limit=5`,
+    headers: { 'User-Agent': CRAWLER_UA, 'Accept': 'application/json' },
+    ms: 6500
+  });
+
+  for (const ep of stopEndpoints) {
+    try {
+      const r = await http(ep.url, { headers: ep.headers }, ep.ms, deadline);
+      if (r.ok) {
+        const rows = await r.json().catch(() => []);
+        const hit = Array.isArray(rows)
+          ? (rows.find(x => String(x.code) === code && Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon)))
+             || rows.find(x => Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon))))
+          : null;
+        if (hit) {
+          const name = cleanTransitHe(hit.name || `תחנה ${code}`);
+          const city = cleanTransitHe(hit.city || '');
+          const lat = Number(hit.lat);
+          const lon = Number(hit.lon);
+          const stopObj = {
+            code,
+            name,
+            city,
+            lat,
+            lon,
+            label: `תחנה ${code} - ${name}${city ? ', ' + city : ''}`,
+            spec: { location: { latLng: { latitude: lat, longitude: lon } } }
+          };
+          busStopCache.set(code, { at: Date.now(), data: stopObj });
+          while (busStopCache.size > 200) busStopCache.delete(busStopCache.keys().next().value);
+          return stopObj;
+        }
       }
+    } catch (e) {
+      if (isBudget(e)) throw e;
     }
-  } catch (e) {
-    if (isBudget(e)) throw e;
   }
 
   if (MAPS_KEY) {
@@ -1640,12 +1703,23 @@ async function fetchLiveStopArrivals(stopCode, timeoutMs = 4500) {
   const code = String(stopCode || '').replace(/\D/g, '');
   if (!code) return null;
   try {
-    const r = await fetch(`https://curlbus.app/${encodeURIComponent(code)}`, {
-      headers: { 'Accept': 'application/json', 'User-Agent': CRAWLER_UA },
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (!r.ok) return null;
-    const j = await r.json().catch(() => null);
+    const ecBase = edgeCacheBase();
+    const ecHeaders = { 'Accept': 'application/json', 'User-Agent': CRAWLER_UA };
+    const ecSec = String(process.env.DOWNLOADER_SECRET || '').trim();
+    if (ecSec) ecHeaders['x-downloader-secret'] = ecSec;
+    const siriEndpoints = [];
+    if (ecBase) siriEndpoints.push({ url: `${ecBase}/cache/siri/${encodeURIComponent(code)}`, headers: ecHeaders, ms: Math.min(timeoutMs, 3800) });
+    siriEndpoints.push({ url: `https://curlbus.app/${encodeURIComponent(code)}`, headers: { 'Accept': 'application/json', 'User-Agent': CRAWLER_UA }, ms: timeoutMs });
+
+    let j = null;
+    for (const ep of siriEndpoints) {
+      try {
+        const r = await fetch(ep.url, { headers: ep.headers, signal: AbortSignal.timeout(ep.ms) });
+        if (!r.ok) continue;
+        const parsed = await r.json().catch(() => null);
+        if (parsed && parsed.visits) { j = parsed; break; }
+      } catch (e) {}
+    }
     if (!j || !j.visits) return null;
     const rawList = Array.isArray(j.visits[code])
       ? j.visits[code]
@@ -2949,7 +3023,7 @@ const BROWSE_PODCASTS_DECL = {
 
 const PLAY_MEDIA_ITEM_DECL = {
   name: 'play_media_item',
-  description: 'Play in the personal phone player. Use item_id from a tool result, or show_id with episode, or resume=true for the last played item.',
+  description: 'Play in the personal phone player or jump directly to live TV news channels (14, 11, 12, 13) / live radio. Use item_id from a tool result, show_id with episode, resume=true, or live_radio/live_station.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -2958,7 +3032,8 @@ const PLAY_MEDIA_ITEM_DECL = {
       show_id: { type: 'STRING' },
       episode: { type: 'STRING', description: '"latest", "next", "previous", "resume", or a number (1=newest)' },
       resume: { type: 'BOOLEAN' },
-      live_radio: { type: 'BOOLEAN', description: 'Transfer to the live music stream' }
+      live_radio: { type: 'BOOLEAN', description: 'Transfer to live radio or live Israeli news TV channels (11, 12, 13, 14)' },
+      live_station: { type: 'STRING', description: 'Optional live channel/station to jump directly into: "tv14" (Channel 14 / עכשיו 14), "tv11" (Kan 11 / כאן 11), "tv12" (Keshet 12 / חדשות 12), "tv13" (Reshet 13 / חדשות 13), "tv" (live TV news menu), or radio "1"-"8" / station name.' }
     },
     required: ['action_announcement']
   }
@@ -3177,10 +3252,21 @@ async function runBrowsePodcasts(args, s) {
 const lastPlayedEntry = mem => ((mem && mem.library) || []).filter(e => e.lastPlayedAt).sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)[0] || null;
 
 async function runPlayMediaItem(args, s, deadline) {
-  if (args.live_radio) {
+  if (args.live_radio || args.live_station) {
     if (!LIVE_STREAM_EXT) return { error: 'שלוחת השידור החי לא מוגדרת' };
+    const reqStation = String(args.live_station || '').trim();
+    const isTvMenuOnly = /^(?:tv|news_tv|ערוצי\s*חדשות|טלוויזיה)$/i.test(reqStation);
+    const st = (!isTvMenuOnly && reqStation) ? resolveLiveStation(reqStation) : null;
+    if (st) {
+      ensureStationStreamer(st);
+      if (s.ph) pendingRadioTarget.set(s.ph, { station: st.sub, view: st.category || 'radio', at: Date.now() });
+      s.transferNotice = `מעבירה אותך לשידור החי של ${st.name}`;
+    } else if (isTvMenuOnly) {
+      if (s.ph) pendingRadioTarget.set(s.ph, { station: '', view: 'tv', at: Date.now() });
+      s.transferNotice = 'מעבירה אותך לערוצי החדשות בשידור חי';
+    }
     s.transferToExt = '/' + LIVE_STREAM_EXT;
-    return { status: 'transferring_to_live_stream' };
+    return { status: 'transferring_to_live_stream', station: st ? st.name : (isTvMenuOnly ? 'tv_menu' : 'menu') };
   }
 
   let item = args.item_id ? findMediaItem(s, String(args.item_id).trim()) : null;
@@ -3190,8 +3276,14 @@ async function runPlayMediaItem(args, s, deadline) {
     const show = await findShow(String(args.show_id));
     if (!show) return { error: 'התוכנית לא נמצאה' };
     if (show.type === 'live_stream') {
+      const st = resolveLiveStation(show.id || show.name);
+      if (st) {
+        ensureStationStreamer(st);
+        if (s.ph) pendingRadioTarget.set(s.ph, { station: st.sub, view: st.category || 'radio', at: Date.now() });
+        s.transferNotice = `מעבירה אותך לשידור החי של ${st.name}`;
+      }
       s.transferToExt = '/' + LIVE_STREAM_EXT;
-      return { status: 'transferring_to_live_stream' };
+      return { status: 'transferring_to_live_stream', station: st ? st.name : 'menu' };
     }
     const feed = await fetchShowEpisodes(show.url, 30);
     const showName = feed.showTitle || show.name;
@@ -3312,13 +3404,114 @@ async function downloadToFile(url, file, deadline, maxBytes = 200 * 1024 * 1024)
   return got;
 }
 
+async function trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel = 'הקובץ', formatLabel = 'MP3' } = {}) {
+  if (job) {
+    job.noTimeLimit = true;
+    job.lastActivityAt = Date.now();
+  }
+  const loopStart = Date.now();
+  let localLastActive = Date.now();
+  let lastSnapshotKey = '';
+  let lastPctMilestone = 0;
+  let announcedInitialEta = false;
+  let announcedConvert = false;
+  let lastConvertMilestone = 0;
+  let announcedSplit = false;
+  let lastProgressTextAt = 0;
+  let st = null;
+
+  while (true) {
+    if (job && job.cancelled) throw new Error('cancelled');
+    await sleep(1500);
+    if (job && job.cancelled) throw new Error('cancelled');
+
+    try {
+      st = await pollFonDownloaderJob(dlJobId, 15000);
+    } catch (e) {
+      if (Date.now() - localLastActive > 6 * 60 * 1000) throw e;
+      continue;
+    }
+
+    const snapKey = `${st.phase}|${st.percent}|${st.convertPercent}|${st.downloadedBytes}|${st.lastActivityAt}`;
+    if (snapKey !== lastSnapshotKey) {
+      lastSnapshotKey = snapKey;
+      localLastActive = Date.now();
+      if (job) job.lastActivityAt = localLastActive;
+    }
+
+    if (st.status === 'ready') return st;
+    if (st.status === 'error') throw new Error(st.error || 'הורדת המדיה נכשלה');
+
+    if (st.phase === 'downloading') {
+      const pct = Number(st.percent) || 0;
+      const etaTxt = formatEtaHe(st.etaSec);
+      const milestone = Math.floor(pct / 20) * 20;
+
+      if (!announcedInitialEta && (Date.now() - loopStart) >= 3500 && Number.isFinite(st.etaSec) && st.etaSec >= 12 && pct < 20) {
+        announcedInitialEta = true;
+        lastProgressTextAt = Date.now();
+        pushJobProgress(job, sOrTurn, `מורידה את ${typeLabel}, צפי הורדה ${etaTxt}`, { force: true, kind: 'percent' });
+      } else if (milestone >= 20 && milestone <= 80 && milestone > lastPctMilestone) {
+        lastPctMilestone = milestone;
+        announcedInitialEta = true;
+        lastProgressTextAt = Date.now();
+        pushJobProgress(job, sOrTurn, `מורידה את ${typeLabel}, ${milestone} אחוז הושלמו${etaTxt ? ', ' + etaTxt : ''}`, { force: true, kind: 'percent' });
+      } else if (Date.now() - lastProgressTextAt >= 18000) {
+        lastProgressTextAt = Date.now();
+        const pctPart = pct > 0 ? `, ${pct} אחוז הושלמו` : '';
+        pushJobProgress(job, sOrTurn, `עדיין מורידה את ${typeLabel}${pctPart}${etaTxt ? ', ' + etaTxt : ''}`, { kind: 'percent' });
+      }
+    } else if (st.phase === 'converting') {
+      const convPct = Number(st.convertPercent) || 0;
+      const convEta = formatEtaHe(st.convertEtaSec);
+      if (!announcedConvert) {
+        announcedConvert = true;
+        lastProgressTextAt = Date.now();
+        pushJobProgress(job, sOrTurn, `ההורדה הסתיימה במאה אחוז, כעת ממירה את הקובץ ל-${formatLabel}${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'phase' });
+      } else {
+        const convMilestone = Math.floor(convPct / 25) * 25;
+        if (convMilestone >= 25 && convMilestone <= 75 && convMilestone > lastConvertMilestone) {
+          lastConvertMilestone = convMilestone;
+          lastProgressTextAt = Date.now();
+          pushJobProgress(job, sOrTurn, `ממירה את הקובץ ל-${formatLabel}, ${convMilestone} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'percent' });
+        } else if (Date.now() - lastProgressTextAt >= 16000) {
+          lastProgressTextAt = Date.now();
+          const msg = convPct >= 5
+            ? `עדיין ממירה ל-${formatLabel}, ${convPct} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`
+            : `עדיין ממירה ומעבדת את הקובץ ל-${formatLabel}`;
+          pushJobProgress(job, sOrTurn, msg, { kind: 'percent' });
+        }
+      }
+    } else if (st.phase === 'splitting' && !announcedSplit) {
+      announcedSplit = true;
+      lastProgressTextAt = Date.now();
+      const est = st.partCountEst > 1 ? `ל-${st.partCountEst} חלקים נקיים` : 'לחלקים נקיים';
+      pushJobProgress(job, sOrTurn, `הקובץ גדול ממגבלת המייל, מפצלת ${est} ללא פגיעה באיכות`, { force: true, kind: 'phase' });
+    }
+
+    if (Date.now() - localLastActive > 6 * 60 * 1000) {
+      throw new Error('ההורדה נתקעה ללא פעילות במשך 6 דקות');
+    }
+    if (Date.now() - loopStart > 90 * 60 * 1000) {
+      throw new Error('ההורדה חרגה ממגבלת הבטיחות המרבית');
+    }
+  }
+}
+
 // מנוע הורדה רב-ערוצי עם תמיכה בשירות fon-downloader (WARP + PO-Token) ליוטיוב + רענון טוקנים
-async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 1024) {
+async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 1024, sOrTurn = null) {
+  const job = (sOrTurn && (sOrTurn.job || (sOrTurn.session && sOrTurn.session.job))) || null;
+  if (job) {
+    job.noTimeLimit = true;
+    job.budgetMs = Math.max(job.budgetMs || BUDGET, 60 * 60 * 1000);
+  }
+  const longDeadline = Math.max(deadline || 0, Date.now() + 60 * 60 * 1000);
+
   const tried = new Set();
   const tryOne = async u => {
     if (!u || tried.has(u)) return false;
     tried.add(u);
-    await downloadToFile(u, file, deadline, maxBytes);
+    await downloadToFile(u, file, longDeadline, maxBytes);
     item.audioUrl = u;
     return true;
   };
@@ -3336,22 +3529,13 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
         format: 'mp3',
         maxDurationSec: item.maxDurationSec || 0,
         title: item.title || 'audio'
-      }, Math.min(25000, Math.max(8000, deadline - Date.now())));
+      }, 30000);
       dlJobId = typeof started === 'string' ? started : (started && started.jobId);
       if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
-      let st = null;
-      while (Date.now() < deadline - 6000) {
-        await sleep(2000);
-        st = await pollFonDownloaderJob(dlJobId, 12000);
-        if (st.status === 'ready') break;
-        if (st.status === 'error') throw new Error(st.error || 'הורדת השמע מיוטיוב נכשלה');
-      }
-      if (!st || st.status !== 'ready' || !(st.parts || []).length) {
-        throw new Error('חרג מזמן ההמתנה בהורדת השמע מיוטיוב');
-      }
+      const st = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel: 'השמע', formatLabel: 'MP3' });
       const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, st.parts[0].index), {
         headers: downloaderHeaders(false),
-        timeoutMs: Math.max(12000, deadline - Date.now())
+        timeoutMs: 300000
       });
       if (!rPart.ok) throw new Error(`שגיאה במשיכת השמע (${rPart.status})`);
       const buf = Buffer.from(await rPart.arrayBuffer());
@@ -3360,7 +3544,7 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
       fs.writeFileSync(file, buf);
       return;
     } catch (e) {
-      if (isBudget(e) || e instanceof UserError) throw e;
+      if (e.message === 'cancelled' || isBudget(e) || e instanceof UserError) throw e;
       lastErr = e;
     } finally {
       if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
@@ -3425,6 +3609,11 @@ async function refreshMediaUrlIfNeeded(item) {
 async function prepareLibraryEntry(s, item, deadline) {
   if (!TOKEN) throw new UserError('החיבור לימות המשיח לא מוגדר');
   const job = (s && (s.job || (s.session && s.session.job))) || null;
+  if (job) {
+    job.noTimeLimit = true;
+    job.budgetMs = Math.max(job.budgetMs || BUDGET, 60 * 60 * 1000);
+  }
+  const longDeadline = Math.max(deadline || 0, Date.now() + 60 * 60 * 1000);
   const mem = s.ph ? await loadCallerMemory(s.ph) : null;
   const existing = mem && mem.library.find(e => (item.id && e.id === item.id) || (item.audioUrl && e.audioUrl === item.audioUrl));
   if (existing && (await listYemotWavSet(existing.dir)).has('000')) {
@@ -3443,7 +3632,7 @@ async function prepareLibraryEntry(s, item, deadline) {
   let background = false;
   const maxSec = item.maxDurationSec ? Math.min(item.maxDurationSec, MEDIA_MAX_SEC) : MEDIA_MAX_SEC;
   try {
-    pushJobProgress(job, s, 'מורידה את קובץ השמע להשמעה');
+    pushJobProgress(job, s, 'מורידה את קובץ השמע להשמעה', { force: true, kind: 'phase' });
     let directWavReady = false;
     if (item.maxDurationSec && item.maxDurationSec <= 360 && FFMPEG && item.audioUrl && !item.youtubeUrl) {
       try {
@@ -3451,13 +3640,13 @@ async function prepareLibraryEntry(s, item, deadline) {
           '-y', '-t', String(maxSec),
           '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav',
           tmp + '.wav'
-        ], { timeoutMs: Math.min(45000, Math.max(12000, deadline - Date.now())) });
+        ], { timeoutMs: Math.min(45000, Math.max(12000, longDeadline - Date.now())) });
         if (fs.existsSync(tmp + '.wav') && fs.statSync(tmp + '.wav').size > 8000) directWavReady = true;
       } catch (e) {}
     }
 
     if (!directWavReady) {
-      await downloadMediaSmart(item, tmp + '.in', deadline, maxSec <= 360 ? 14 * 1024 * 1024 : 200 * 1024 * 1024);
+      await downloadMediaSmart(item, tmp + '.in', longDeadline, maxSec <= 360 ? 14 * 1024 * 1024 : 200 * 1024 * 1024, s);
     }
 
     const duration = directWavReady
@@ -3476,7 +3665,7 @@ async function prepareLibraryEntry(s, item, deadline) {
       } else if (FFMPEG) {
         const segDur = Math.min(PART_SEC, Math.max(30, maxSec - i * PART_SEC));
         await execFileP(FFMPEG, ['-y', '-v', 'error', ...(i ? ['-ss', String(i * PART_SEC)] : []), '-t', String(segDur), '-i', tmp + '.in', '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmp + '.wav'], {
-          timeout: Math.max(15000, partDeadline - Date.now())
+          timeout: Math.max(120000, partDeadline - Date.now())
         });
         buf = fs.readFileSync(tmp + '.wav');
       } else {
@@ -3486,14 +3675,14 @@ async function prepareLibraryEntry(s, item, deadline) {
       await upload(String(i).padStart(3, '0'), buf, partDeadline, dir, 70000);
     };
 
-    pushJobProgress(job, s, 'מעבירה לנגן האישי שלך');
+    pushJobProgress(job, s, 'מעבירה לנגן האישי שלך', { force: true, kind: 'phase' });
     if (!(await writeYemotText(`ivr2:${root}/ext.ini`, `type=playfile\nplayfile_end_goto=/${CHAT_EXT}\nplayfile_error_goto=/${CHAT_EXT}`))) {
       throw new UserError('לא ניתן היה להגדיר את הנגן בימות המשיח');
     }
     if (!(await writeYemotText(`ivr2:${dir}/ext.ini`, playerIni(item.title)))) {
       throw new UserError('לא ניתן היה להגדיר את הנגן בימות המשיח');
     }
-    await uploadPart(0, deadline);
+    await uploadPart(0, Date.now() + 240000);
 
     const entry = {
       id: item.id, dir, slot,
@@ -3671,33 +3860,37 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   const link = ytUrl || item.pageUrl || item.audioUrl || '';
 
   if (item.downloadAllowed === false && !ytUrl) {
-    const res = await dispatchOrRequireEmailConfirmation(session, args.recipient_email, {
+    const res = await dispatchOrRequireEmailConfirmation(sOrTurn, args.recipient_email, {
       subject: `קישור: ${item.title}`,
       body: `**${item.title}**\nהמפרסם לא מציע קובץ להורדה, ולכן מצורף קישור לעמוד:\n${link}`,
       files: []
-    }, deadline);
+    }, deadline, { _confirmedByKey: !!args._confirmedByKey });
     return { ...res, sent_link_only: true };
   }
 
   // אימות כתובת מייל לפני תחילת הורדה כבדה
-  const recip = await resolveOrConfirmEmailRecipient(session, args.recipient_email, {
+  const recip = await resolveOrConfirmEmailRecipient(sOrTurn, args.recipient_email, {
     item_id: item.id,
     youtube_url: ytUrl || undefined,
     query: query || undefined,
     title: item.title,
     media_type: mediaType,
-    quality
+    quality,
+    _confirmedByKey: !!args._confirmedByKey
   });
   if (recip.status !== 'ok') return recip;
 
-  if (job) job.budgetMs = Math.max(job.budgetMs || BUDGET, 240000);
-  const dlDeadline = Math.max(deadline || 0, Date.now() + 230000);
+  if (job) {
+    job.noTimeLimit = true;
+    job.budgetMs = Math.max(job.budgetMs || BUDGET, 90 * 60 * 1000);
+  }
 
   // מסלול ייעודי ליוטיוב / וידאו דרך שירות fon-downloader
   const sourceUrl = ytUrl || (mediaType === 'video' ? (item.audioUrl || link) : '');
   if (sourceUrl && process.env.FON_DOWNLOADER_URL) {
     const typeLabel = mediaType === 'video' ? `הווידאו באיכות ${quality}` : 'האודיו באיכות MP3';
-    pushJobProgress(job, sOrTurn, `מתחילה בהורדת ${typeLabel}`, { force: true });
+    const formatLabel = mediaType === 'video' ? 'MP4' : 'MP3';
+    pushJobProgress(job, sOrTurn, `מתחילה בהורדת ${typeLabel}`, { force: true, kind: 'phase' });
     const maxPartMb = Math.min(18, Math.max(5, Math.floor(MAIL_MAX_BYTES / (1024 * 1024))));
     let dlJobId = '';
     try {
@@ -3708,38 +3901,11 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         format: mediaType === 'video' ? 'mp4' : 'mp3',
         maxPartMb,
         title: item.title || 'media'
-      }, 25000);
+      }, 30000);
       dlJobId = typeof started === 'string' ? started : (started && started.jobId);
       if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
 
-      let status = null;
-      let lastPctMilestone = 0;
-      let announcedConvert = false;
-      let announcedSplit = false;
-      while (Date.now() < dlDeadline - 15000) {
-        if (job && job.cancelled) throw new Error('cancelled');
-        await sleep(2500);
-        status = await pollFonDownloaderJob(dlJobId, 12000);
-        if (status.status === 'ready') break;
-        if (status.status === 'error') throw new Error(status.error || 'הורדת המדיה נכשלה');
-        if (status.phase === 'downloading') {
-          const pct = Number(status.percent) || 0;
-          const milestone = Math.floor(pct / 20) * 20;
-          if (milestone >= 20 && milestone > lastPctMilestone) {
-            lastPctMilestone = milestone;
-            pushJobProgress(job, sOrTurn, `מורידה את ${typeLabel}, ${milestone} אחוז הושלמו`);
-          }
-        } else if (status.phase === 'converting' && !announcedConvert) {
-          announcedConvert = true;
-          pushJobProgress(job, sOrTurn, 'מסיים להוריד וממירה את הקובץ לפורמט המבוקש');
-        } else if (status.phase === 'splitting' && !announcedSplit) {
-          announcedSplit = true;
-          const est = status.partCountEst > 1 ? `ל-${status.partCountEst} חלקים נקיים` : 'לחלקים נקיים';
-          pushJobProgress(job, sOrTurn, `הקובץ גדול ממגבלת המייל, מפצלת ${est} ללא פגיעה באיכות`, { force: true });
-        }
-      }
-      if (!status || status.status !== 'ready') throw new Error('חרג מזמן ההמתנה בהורדת המדיה');
-
+      const status = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel, formatLabel });
       const parts = Array.isArray(status.parts) ? status.parts : [];
       if (!parts.length) throw new Error('לא התקבלו קבצים מהורדת המדיה');
       const finalTitle = clip(status.title || item.title || 'קובץ מדיה', 90);
@@ -3753,11 +3919,11 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           job,
           sOrTurn,
           totalParts > 1 ? `שולחת למייל חלק ${i + 1} מתוך ${totalParts}` : 'שולחת את הקובץ למייל שלך',
-          { force: i === 0 }
+          { force: i === 0, kind: 'phase' }
         );
         const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, p.index), {
           headers: downloaderHeaders(false),
-          timeoutMs: 65000
+          timeoutMs: 300000
         });
         if (!rPart.ok) throw new Error(`שגיאה בקריאת חלק ${i + 1} משירות ההורדות (${rPart.status})`);
         const partBuf = Buffer.from(await rPart.arrayBuffer());
@@ -3775,7 +3941,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           body: bodyLines,
           badgeText: totalParts > 1 ? `מדיה מיוטיוב • חלק ${i + 1} מתוך ${totalParts}` : 'מדיה מיוטיוב',
           files: [{ filename: p.filename, base64: partBuf.toString('base64'), mimeType: p.mimeType }]
-        }, dlDeadline);
+        }, Date.now() + 180000);
         sentCount++;
       }
 
@@ -3800,13 +3966,15 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   // מסלול אודיו ישיר (פודקאסטים, שירים ומקורות שמע ישירים) עם פיצול אוטומטי מעל 24 מ"ב
   const tmp = path.join(os.tmpdir(), 'em_' + crypto.randomBytes(4).toString('hex'));
   const splitDir = path.join(os.tmpdir(), 'ems_' + crypto.randomBytes(4).toString('hex'));
+  const longDeadline = Date.now() + 60 * 60 * 1000;
   try {
-    pushJobProgress(job, sOrTurn, 'מורידה את קובץ השמע לשליחה למייל');
-    await downloadMediaSmart(item, tmp + '.in', dlDeadline, 150 * 1024 * 1024);
+    pushJobProgress(job, sOrTurn, 'מורידה את קובץ השמע לשליחה למייל', { force: true, kind: 'phase' });
+    await downloadMediaSmart(item, tmp + '.in', longDeadline, 150 * 1024 * 1024, sOrTurn);
     let ext = (/\.(mp3|m4a|aac|ogg|opus|wav|mp4)(?=\?|$)/i.exec(item.audioUrl) || [])[1] || '';
     let outPath = tmp + '.in';
     if ((!ext || !/^(mp3|m4a)$/i.test(ext)) && FFMPEG) {
-      await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', tmp + '.in', '-vn', '-b:a', '128k', '-metadata', `title=${item.title || ''}`, tmp + '.mp3'], { timeout: 90000 });
+      pushJobProgress(job, sOrTurn, 'ממירה את קובץ השמע ל-MP3', { force: true, kind: 'phase' });
+      await execFileP(FFMPEG, ['-y', '-v', 'error', '-i', tmp + '.in', '-vn', '-b:a', '128k', '-metadata', `title=${item.title || ''}`, tmp + '.mp3'], { timeout: 10 * 60 * 1000 });
       outPath = tmp + '.mp3';
       ext = 'mp3';
     } else if (!ext) {
@@ -3819,7 +3987,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
 
     let partFiles = [outPath];
     if (sz > rawLimit && FFMPEG) {
-      pushJobProgress(job, sOrTurn, 'הקובץ גדול ממגבלת המייל, מפצלת לחלקים נקיים ללא פגיעה באיכות', { force: true });
+      pushJobProgress(job, sOrTurn, 'הקובץ גדול ממגבלת המייל, מפצלת לחלקים נקיים ללא פגיעה באיכות', { force: true, kind: 'phase' });
       fs.mkdirSync(splitDir, { recursive: true });
       const dur = await ffmpegDuration(outPath) || 300;
       const segSec = Math.max(30, Math.floor(dur * ((rawLimit * 0.85) / sz)));
@@ -3827,7 +3995,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         '-y', '-v', 'error', '-i', outPath, '-c', 'copy',
         '-f', 'segment', '-segment_time', String(segSec), '-reset_timestamps', '1',
         path.join(splitDir, `part_%02d.${ext}`)
-      ], { timeout: 90000 });
+      ], { timeout: 10 * 60 * 1000 });
       const created = fs.readdirSync(splitDir).filter(f => f.startsWith('part_')).sort().map(f => path.join(splitDir, f));
       if (created.length) partFiles = created;
     }
@@ -3837,7 +4005,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     let sentCount = 0;
     for (let i = 0; i < totalParts; i++) {
       if (job && job.cancelled) throw new Error('cancelled');
-      pushJobProgress(job, sOrTurn, totalParts > 1 ? `שולחת למייל חלק ${i + 1} מתוך ${totalParts}` : 'שולחת את הקובץ למייל שלך');
+      pushJobProgress(job, sOrTurn, totalParts > 1 ? `שולחת למייל חלק ${i + 1} מתוך ${totalParts}` : 'שולחת את הקובץ למייל שלך', { force: i === 0, kind: 'phase' });
       const pBuf = fs.readFileSync(partFiles[i]);
       const fn = totalParts > 1 ? `${baseName}_part_${i + 1}_of_${totalParts}.${ext}` : `${baseName}.${ext}`;
       const subj = totalParts > 1 ? `${item.title} (חלק ${i + 1} מתוך ${totalParts})` : item.title;
@@ -3846,7 +4014,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         subject: subj.slice(0, 160),
         body: `מצורף הקובץ **${item.title}**${totalParts > 1 ? ` (חלק ${i + 1} מתוך ${totalParts})` : ''}.\n- מקור: ${item.source || '-'}\n- פורסם: ${item.publishedHe || '-'}\n- עמוד המקור: ${link}`,
         files: [{ filename: fn, base64: pBuf.toString('base64'), mimeType: mime }]
-      }, dlDeadline);
+      }, Date.now() + 180000);
       sentCount++;
     }
     return { status: 'sent', sent_to: recip.to, title: item.title, media_type: 'audio', parts_count: sentCount };
@@ -3924,7 +4092,7 @@ async function checkFollows() {
 // ============================================================================
 const SAVE_MEMORY_DECL = {
   name: 'save_caller_memory',
-  description: 'Save caller facts, default email, saved places (home/work), saved transit routes, email contacts, personal lists, or timed callback reminders.',
+  description: 'Save caller facts, default email, saved places (home/work), saved transit routes, voice-configured speed-dial shortcuts (1-9), email contacts, personal lists, or timed callback reminders.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -3936,6 +4104,9 @@ const SAVE_MEMORY_DECL = {
       route_name: { type: 'STRING', description: 'Saved route label, e.g. "לעבודה" (saves last route if origin/destination omitted, or "delete" in route_destination)' },
       route_origin: { type: 'STRING' },
       route_destination: { type: 'STRING' },
+      shortcut_key: { type: 'STRING', description: 'Speed-dial key "1" to "9" for caller voice shortcuts (קיצורי מקשים)' },
+      shortcut_prompt: { type: 'STRING', description: 'Hebrew command or question to run when caller presses this shortcut key (or "delete" to remove)' },
+      shortcut_label: { type: 'STRING', description: 'Short Hebrew spoken label for the shortcut menu, e.g. "נסיעה מהבית לירושלים"' },
       contact_name: { type: 'STRING', description: 'Contact label for email, e.g. "אשתי", "משרד"' },
       contact_email: { type: 'STRING' },
       list_name: { type: 'STRING', description: 'List name, e.g. "קניות"' },
@@ -3971,7 +4142,31 @@ async function runSaveCallerMemory(args, s) {
     const spelled = spellEmailForHebrewSpeech(email);
     s.pendingEmail = { to: email, spelled, saveAsDefault: true };
     s.awaitingEmailConfirm = true;
-    return { status: 'awaiting_user_email_confirmation', detected_email: email, spelled_for_speech: spelled, instruction_to_model: `הקריאי: "${spelled}" ובקשי: "לאישור הקש 1, לתיקון 2, לביטול 0."` };
+    return { status: 'awaiting_user_email_confirmation', detected_email: email, spelled_for_speech: spelled, instruction_to_model: `הקריאי בבירור: "${spelled}" ובקשי: "לאישור ושמירה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."` };
+  }
+
+  if (args.shortcut_key !== undefined && args.shortcut_key !== null && String(args.shortcut_key).trim() !== '') {
+    const k = String(args.shortcut_key).replace(/\D/g, '');
+    if (!/^[1-9]$/.test(k)) return { error: 'ניתן להגדיר קיצורים למקשים 1 עד 9 בלבד' };
+    const rawPrompt = clip(args.shortcut_prompt, 240);
+    const delSc = !rawPrompt || /^(delete|מחק|הסר|בטל)$/i.test(rawPrompt);
+    const label = clip(args.shortcut_label || rawPrompt, 55);
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.shortcuts = mem.shortcuts || {};
+      if (delSc) delete mem.shortcuts[k];
+      else mem.shortcuts[k] = { label, prompt: rawPrompt, updatedAt: nowIsraelInfo().shortStamp };
+    });
+    s.callerMem = r.mem;
+    if (!r.saved) return { error: 'שמירת הקיצור נכשלה' };
+    return delSc
+      ? { status: 'shortcut_deleted', key: k }
+      : {
+          status: 'shortcut_saved',
+          key: k,
+          label,
+          prompt: rawPrompt,
+          instruction_to_model: `אשרי בקצרה שהקיצור "${label}" נשמר במקש ${k}, וניתן להפעיל אותו בכל עת דרך מקש 8 בתפריט.`
+        };
   }
 
   if (args.place_label) {
@@ -4155,7 +4350,7 @@ const REGISTER_TZINTUK_DECL = {
 
 const GROUP_PATTERNS = {
   transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/,
-  media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|מועדפים|סימני|מעקב|תעקוב|יוטיוב|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול/,
+  media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|מועדפים|סימני|מעקב|תעקוב|יוטיוב|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי/,
   production: /מייל|דוא"?ל|תשלח|שלח|וורד|מסמך|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר אינטרנט|תמונ|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|חשב|תכתוב|כתוב לי|לכתוב|סכם|ברקע|צנתוק|תבנה|לבנות|יוטיוב/i
 };
 
@@ -4268,6 +4463,7 @@ async function executeTool(fname, args, t, deadline) {
 async function askModel(t, contents, deadline, opts = {}) {
   let preferred = '';
   const job = t.job;
+  const effDeadline = () => (job && job.noTimeLimit) ? Math.max(deadline, Date.now() + 120000) : deadline;
   for (let step = 0; step < MAX_AGENT_STEPS; step++) {
     if (job && job.cancelled) throw new Error('cancelled');
     const body = {
@@ -4275,7 +4471,7 @@ async function askModel(t, contents, deadline, opts = {}) {
       tools: [{ functionDeclarations: declsForGroups(t.groups, opts) }],
       contents
     };
-    const a = await textGen(body, deadline, detectDesiredThinkingLevel(t.userText, step), preferred);
+    const a = await textGen(body, effDeadline(), detectDesiredThinkingLevel(t.userText, step), preferred);
     preferred = a._model || preferred;
     const cand = (a.candidates || [])[0] || {};
     const fcalls = ((cand.content || {}).parts || []).filter(p => p.functionCall);
@@ -4292,7 +4488,7 @@ async function askModel(t, contents, deadline, opts = {}) {
       if (job && job.cancelled) out = { error: 'cancelled by caller' };
       else {
         try {
-          out = await executeTool(fname, c.functionCall.args || {}, t, deadline);
+          out = await executeTool(fname, c.functionCall.args || {}, t, effDeadline());
         } catch (err) {
           if (isBudget(err)) throw err;
           console.error('Tool error', fname, err.message);
@@ -4314,7 +4510,7 @@ async function askModel(t, contents, deadline, opts = {}) {
     if (t.transferToExt || t.transferToPlayer) return a;
     contents = [...contents, cand.content, { role: 'user', parts: resp }];
   }
-  return textGen({ systemInstruction: { parts: [{ text: buildSystemPrompt(t, t.groups) }] }, contents }, deadline, 'low', preferred);
+  return textGen({ systemInstruction: { parts: [{ text: buildSystemPrompt(t, t.groups) }] }, contents }, effDeadline(), 'low', preferred);
 }
 
 // ============================================================================
@@ -4804,8 +5000,8 @@ function nextWaitPhrase(job) {
   job.waitIdx = ((job.waitIdx || 0) + 1) % WAIT_PHRASES.length;
   return WAIT_PHRASES[job.waitIdx];
 }
-const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לתחזית מזג האוויר 6, לרדיו חי 7, להיסטוריה 9';
-const MENU = 'להקלטה הקש 1, להקלדה 2, לחדשות 5, לתחזית 6';
+const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לתחזית מזג האוויר 6, לרדיו וערוצי חדשות חי 7, לקיצורי מקשים 8, להיסטוריה 9';
+const MENU = 'להקלטה הקש 1, להקלדה 2, לחדשות 5, לתחזית 6, לקיצורים 8';
 const KB_MORE = 'לבקשה נוספת, הקש 1 להקלטה או 2 להקלדה';
 const KB_START = 'הקלד את הבקשה ללא הגבלת אורך ובסיום הקש סולמית';
 const BACK_FROM_PLAYER = 'חזרת מההשמעה. להמשך ההאזנה הקש 3, להקלטה 1, להקלדה 2';
@@ -4892,7 +5088,8 @@ const routeChoiceFor = (s, pre) => { s.n++; s.mode = 'route_choice'; s.p = 'R' +
 const emailConfirmFor = (s, pre) => { s.n++; s.mode = 'confirm_email'; s.p = 'E' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,12' + TAP_EMPTY; };
 const bgResumeChoiceFor = (s, pre) => { s.n++; s.mode = 'bg_resume_choice'; s.p = 'B' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
 const newsHubFor = (s, pre) => { s.n++; s.mode = 'news_hub'; s.p = 'N' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
-const BUILDERS = { ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor, bg_resume: bgResumeChoiceFor, news_hub: newsHubFor };
+const shortcutsFor = (s, pre) => { s.n++; s.mode = 'shortcuts'; s.p = 'SC' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
+const BUILDERS = { ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor, bg_resume: bgResumeChoiceFor, news_hub: newsHubFor, shortcuts: shortcutsFor };
 
 const KB_KEYS = { '3': 'אבג', '2': 'דהו', '6': 'זחט', '5': 'יכךל', '4': 'מםנן', '9': 'סעפף', '8': 'צץק', '7': 'רשת' };
 const KB_KEYS_EN = { '2': 'abc', '3': 'def', '4': 'ghi', '5': 'jkl', '6': 'mno', '7': 'pqrs', '8': 'tuv', '9': 'wxyz' };
@@ -4978,8 +5175,11 @@ async function speakAndReturn(s, text, deadline, mode, cacheSlot) {
 function startJob(s, work, firstStatus) {
   const job = {
     queue: firstStatus ? [firstStatus] : [],
+    progressQueue: [],
     latestProgress: '',
     lastProgressSentAt: 0,
+    lastActivityAt: Date.now(),
+    noTimeLimit: false,
     waitIdx: Math.floor(Math.random() * WAIT_PHRASES.length),
     budgetMs: BUDGET,
     wake: null,
@@ -5079,13 +5279,18 @@ async function holdStep(s, q) {
   }
 
   const nextProgressRef = async () => {
+    if (job.progressQueue && job.progressQueue.length) {
+      const nextItem = job.progressQueue.shift();
+      job.lastProgressSentAt = Date.now();
+      return await quickClip(s, nextItem.text, 6500);
+    }
+    if (job.queue.length) return await quickClip(s, job.queue.shift(), 4500);
     if (job.latestProgress && Date.now() - (job.lastProgressSentAt || 0) >= 3500) {
       const msg = job.latestProgress;
       job.latestProgress = '';
       job.lastProgressSentAt = Date.now();
-      return await quickClip(s, msg, 3400);
+      return await quickClip(s, msg, 6000);
     }
-    if (job.queue.length) return await quickClip(s, job.queue.shift(), 2800);
     return null;
   };
 
@@ -5094,7 +5299,7 @@ async function holdStep(s, q) {
   if (preRef) return await holdRead(s, preRef, 1);
 
   const wake = new Promise(res => { job.wake = res; });
-  await Promise.race([job.promise, wake, sleep(5500)]);
+  await Promise.race([job.promise, wake, sleep(4500)]);
   job.wake = null;
 
   if (job.done) return await deliverJob(s, job);
@@ -5102,7 +5307,7 @@ async function holdStep(s, q) {
   if (postRef) return await holdRead(s, postRef, 1);
 
   const elapsed = Date.now() - job.startedAt;
-  const maxWait = (job.budgetMs || BUDGET) + 15000;
+  const maxWait = job.noTimeLimit ? (90 * 60 * 1000) : ((job.budgetMs || BUDGET) + 15000);
   if (elapsed > maxWait) {
     job.cancelled = true;
     s.job = null;
@@ -5208,7 +5413,7 @@ async function doTurn(t, job, typed, recVal, recName) {
   const notes = failedActionNotes(t.toolLog);
   if (notes) text += ' ' + notes;
   if (t.awaitingEmailConfirm && t.pendingEmail && !text.includes(t.pendingEmail.spelled)) {
-    text += ` כתובת המייל שזוהתה: ${t.pendingEmail.spelled}. לאישור הקש 1, לתיקון 2, לביטול 0.`;
+    text += ` כתובת המייל שזוהתה: ${t.pendingEmail.spelled}. לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0.`;
   }
 
   if (ctl.ctl.voice === 'male' || ctl.ctl.voice === 'female') s.vc = ctl.ctl.voice;
@@ -5226,14 +5431,16 @@ async function doTurn(t, job, typed, recVal, recName) {
   s.pendingBgNotice = '';
   const isRoute = !!(t.awaitingRouteChoice && t.routeAlternatives && t.routeAlternatives.length);
   const mode = t.awaitingEmailConfirm ? 'email_confirm' : (isRoute ? 'route' : 'ans');
-  const pending = await synthesizeReply(t, spoken, deadline, mode, mode === 'route' ? 'overview' : '');
+  const postDeadline = job.noTimeLimit ? Math.max(deadline, Date.now() + 90000) : deadline;
+  const pending = await synthesizeReply(t, spoken, postDeadline, mode, mode === 'route' ? 'overview' : '');
   return { pending, text };
 }
 
 // השמעה ישירה (המשך האזנה, סימניה, התראה על שיר חדש) בלי לעבור דרך המודל
 async function startDirectPlay(s, item, position, after) {
   startJob(s, async (t, job) => {
-    const entry = await ensureInLibrary(t, item, job.startedAt + BUDGET);
+    job.noTimeLimit = true;
+    const entry = await ensureInLibrary(t, item, Math.max(job.startedAt + BUDGET, Date.now() + 30 * 60 * 1000));
     const transfer = await buildPlayerTransfer(t, entry, position);
     if (after) await after();
     pushHistory(s, `[השמעה] ${entry.title}`, `הפעלתי להשמעה: ${entry.title}`);
@@ -5257,10 +5464,9 @@ async function handleEmailConfirmStep(s, q) {
     s.pendingEmail = null;
     s.awaitingEmailConfirm = false;
     if (pending.mediaArgs) {
-      s.confirmedEmails.add(pending.to);
       startJob(s, async t => {
-        if (t && t.job) t.job.budgetMs = 240000;
-        const res = await runEmailMedia({ ...pending.mediaArgs, recipient_email: pending.to }, t, Date.now() + 225000);
+        if (t && t.job) { t.job.noTimeLimit = true; t.job.budgetMs = 90 * 60 * 1000; }
+        const res = await runEmailMedia({ ...pending.mediaArgs, recipient_email: pending.to, _confirmedByKey: true }, t, Date.now() + 90 * 60 * 1000);
         if (res && res.error) return { error: res.error };
         const partsNote = res && res.parts_count > 1 ? ` ב-${res.parts_count} חלקים מסודרים` : '';
         const text = `המייל נשלח בהצלחה לכתובת ${pending.to}${partsNote}. ${KB_MORE}`;
@@ -5281,7 +5487,9 @@ async function handleEmailConfirmStep(s, q) {
           ? 'המייל נשלח, אבל חלק מהקבצים היו גדולים מדי ולא צורפו'
           : 'המייל נשלח בהצלחה לכתובת שאישרת';
       }
-      s.confirmedEmails.add(pending.to);
+      if (pending.returnMode === 'route') {
+        return await speakAndReturn(s, `${done}.${pending.routeMenuReminder || ''}`, Date.now() + 30000, 'route', 'emailed');
+      }
       return await speakAndReturn(s, `${done}. ${KB_MORE}`, Date.now() + 30000, 'ans', '');
     } catch (e) {
       console.error('email confirm:', e.message);
@@ -5350,31 +5558,25 @@ async function handleRouteMenuKey(s, q) {
 
   if (d === '4') {
     const toMail = defaultRecipient(s);
+    const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
+    const destClean = (routes[0] && routes[0].destClean) || 'יעד';
+    const payload = { subject: `מסלולי תחבורה ציבורית: ${originClean} אל ${destClean}`, body: s.routeEmailBody || alts.join('\n\n'), files: [] };
     if (!toMail) {
-      const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
-      const destClean = (routes[0] && routes[0].destClean) || 'יעד';
       s.pendingEmail = {
         to: '', spelled: '', saveAsDefault: false,
-        payload: { subject: `מסלולי תחבורה ציבורית: ${originClean} אל ${destClean}`, body: s.routeEmailBody || alts.join('\n\n'), files: [] }
+        payload, returnMode: 'route', routeMenuReminder: menuReminder
       };
       s.n++; s.mode = 'reenter_email_rec'; s.p = 'EQ' + s.e + s.n; s.name = 'eq' + s.e + 'n' + s.n;
       const ref = await sysClip(s, 'עדיין לא שמורה לך כתובת מייל. אמור כעת באנגלית את כתובת המייל שלך ובסיום הקש סולמית');
       return 'read=' + ref + '=' + s.p + ',no,record,' + s.d + ',' + s.name + ',no,,,3,45';
     }
-    try {
-      const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
-      const destClean = (routes[0] && routes[0].destClean) || 'יעד';
-      await sendViaGasEmail({
-        to: toMail,
-        subject: `מסלולי תחבורה ציבורית: ${originClean} אל ${destClean}`,
-        body: s.routeEmailBody || alts.join('\n\n'),
-        files: []
-      }, Date.now() + 25000);
-      return await speakAndReturn(s, 'שלחתי את כל המסלולים למייל שלך.' + menuReminder, Date.now() + 30000, 'route', 'emailed');
-    } catch (e) {
-      console.error('route email:', e.message);
-      return await speakAndReturn(s, 'לא הצלחתי לשלוח את המייל כעת.' + menuReminder, Date.now() + 25000, 'route', '');
-    }
+    const spelled = spellEmailForHebrewSpeech(toMail);
+    s.pendingEmail = {
+      to: toMail, spelled, saveAsDefault: false,
+      payload, returnMode: 'route', routeMenuReminder: menuReminder
+    };
+    s.awaitingEmailConfirm = true;
+    return await speakAndReturn(s, `לשלוח את המסלולים לכתובת: ${spelled}? לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0.`, Date.now() + 40000, 'email_confirm', '');
   }
 
   if (d === '6' && s.ph && s.routeQueryMeta) {
@@ -5413,6 +5615,58 @@ async function handleRouteMenuKey(s, q) {
 
   s.awaitingRouteChoice = false;
   return await tapAny(s, KB_MORE);
+}
+
+// ============================================================================
+// שלוחת קיצורי המקשים האישיים (מוגדרים בדיבור, מופעלים במקש 8)
+// ============================================================================
+async function enterShortcutsHub(s) {
+  if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
+  const sc = (s.callerMem && s.callerMem.shortcuts) || {};
+  const keys = Object.keys(sc).filter(k => /^[1-9]$/.test(k) && sc[k] && sc[k].prompt).sort();
+  if (!keys.length) {
+    return await speakAndReturn(
+      s,
+      'עדיין אין לך קיצורי מקשים שמורים. להקלטת קיצור חדש בדיבור, למשל אמור קיצור 1 זמן אמת בתחנה 61518, הקש כוכבית או 1. לחזרה לתפריט הקש 0.',
+      Date.now() + 30000,
+      'shortcuts',
+      ''
+    );
+  }
+  const itemsText = keys.map(k => `ל${sc[k].label || sc[k].prompt} הקש ${k}`).join(', ');
+  return await speakAndReturn(
+    s,
+    `קיצורי המקשים האישיים שלך: ${itemsText}. להוספה או שינוי קיצור בדיבור הקש כוכבית, לחזרה לתפריט הקש 0.`,
+    Date.now() + 35000,
+    'shortcuts',
+    ''
+  );
+}
+
+async function handleShortcutsKey(s, q) {
+  const d = digitsOf(q[s.p]);
+  if (d === '0') return await tapAny(s, MENU, null);
+  if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
+  const sc = (s.callerMem && s.callerMem.shortcuts) || {};
+  const hasAny = Object.keys(sc).some(k => /^[1-9]$/.test(k) && sc[k] && sc[k].prompt);
+
+  if (d === '*' || (!hasAny && d === '1')) {
+    return await askFor(s, 'אמור איזה מספר מקש מ-1 עד 9 תרצה להגדיר ומה הקיצור יבצע, למשל קיצור 1 זמן אמת בתחנה 61518');
+  }
+  if (/^[1-9]$/.test(d)) {
+    const picked = sc[d];
+    if (picked && picked.prompt) {
+      return await runTurn(s, q, picked.prompt);
+    }
+    return await speakAndReturn(
+      s,
+      `במקש ${d} עדיין לא שמור קיצור. להוספת קיצור בדיבור הקש כוכבית, לחזרה הקש 0.`,
+      Date.now() + 25000,
+      'shortcuts',
+      ''
+    );
+  }
+  return await tapAny(s, MENU, null);
 }
 
 // ============================================================================
@@ -5627,8 +5881,8 @@ async function fetchComprehensiveNewsBriefing(forceRefresh = false) {
       : 'כל הכתבות המרכזיות כבר הוקראו. ניתן להאזין למהדורת השעה המלאה.';
   }
 
-  const mainTail = ' להאזנה למהדורת השעה המוקלטת של כאן רשת ב הקש 1, למהדורת גלי צהל הקש 2, להרחבה וכתבות נוספות הקש 3, לרענון החדשות הקש 5, לתחזית מזג האוויר הקש 6, לרדיו בשידור חי הקש 7, ולחזרה לשיחה הקש 0.';
-  const moreTail = ' סוף ההרחבה. למהדורת כאן רשת ב הקש 1, לגלי צהל הקש 2, לרענון הקש 5, לתחזית מזג האוויר הקש 6, לרדיו חי הקש 7, ולחזרה לשיחה הקש 0.';
+  const mainTail = ' להאזנה למהדורת השעה המוקלטת של כאן רשת ב הקש 1, למהדורת גלי צהל הקש 2, להרחבה וכתבות נוספות הקש 3, לשידור חי בערוץ 14 וערוצי החדשות הקש 4, לרענון החדשות הקש 5, לתחזית מזג האוויר הקש 6, לרדיו בשידור חי הקש 7, ולחזרה לשיחה הקש 0.';
+  const moreTail = ' סוף ההרחבה. למהדורת כאן רשת ב הקש 1, לגלי צהל הקש 2, לשידור חי בערוץ 14 וערוצי החדשות הקש 4, לרענון הקש 5, לתחזית מזג האוויר הקש 6, לרדיו חי הקש 7, ולחזרה לשיחה הקש 0.';
   const res = {
     at: Date.now(),
     mainSpeech: mainBody + mainTail,
@@ -5674,6 +5928,12 @@ async function handleNewsHubKey(s, q) {
     } catch (e) {
       return await tapAny(s, 'לא הצלחתי לטעון את ההרחבה כרגע');
     }
+  }
+  if (d === '4' && LIVE_STREAM_EXT) {
+    const ch14 = LIVE_RADIO_STATIONS.find(x => x.sub === 'tv14');
+    if (ch14) ensureStationStreamer(ch14);
+    if (s.ph) pendingRadioTarget.set(s.ph, { station: 'tv14', view: 'tv', at: Date.now() });
+    return `go_to_folder=/${LIVE_STREAM_EXT}`;
   }
   if (d === '5') return await enterNewsHub(s, true);
   if (d === '6' && WEATHER_EXT) return `go_to_folder=/${WEATHER_EXT}`;
@@ -5777,6 +6037,31 @@ async function handleWeather(req, res) {
     }
   }
 
+  if (ws.state === 'confirm_email') {
+    ws.state = 'main';
+    const toMail = ws.pendingEmailTo;
+    ws.pendingEmailTo = '';
+    if (d === '1' && toMail) {
+      try {
+        const data = await ensureData(false);
+        const md = weatherModule.buildWeatherEmailMarkdown(data);
+        await sendViaGasEmail({
+          to: toMail,
+          subject: `תחזית מזג אוויר מלאה ל-14 יום — ${data.place}`,
+          body: md,
+          badgeText: 'מוקד מזג האוויר המלא • שלוחה 6',
+          files: [],
+          attachHtmlCopy: true
+        }, Date.now() + 30000);
+        return say(`טבלת התחזית המלאה לשבועיים עבור ${data.place} נשלחה בהצלחה.` + WEATHER_MENU_SHORT, 'WE');
+      } catch (e) {
+        console.error('weather confirm email:', e.message);
+        return say('לא הצלחתי לשלוח את המייל כעת.' + WEATHER_MENU_SHORT, 'WE');
+      }
+    }
+    return say('שליחת המייל בוטלה.' + WEATHER_MENU_SHORT, 'WE');
+  }
+
   if (d === '0' && ws.state === 'main') {
     dropSession(weatherSessions, id);
     return res.send(`go_to_folder=${chatDir}`);
@@ -5853,17 +6138,10 @@ async function handleWeather(req, res) {
       if (!toMail) {
         return say('עדיין לא שמורה לך כתובת מייל אישית. בקש מתהילה בשיחה לשמור את כתובת המייל שלך, ואז תוכל לשלוח לשם טבלאות תחזית.' + WEATHER_MENU_SHORT, 'WE');
       }
-      const data = await ensureData(false);
-      const md = weatherModule.buildWeatherEmailMarkdown(data);
-      await sendViaGasEmail({
-        to: toMail,
-        subject: `תחזית מזג אוויר מלאה ל-14 יום — ${data.place}`,
-        body: md,
-        badgeText: 'מוקד מזג האוויר המלא • שלוחה 6',
-        files: [],
-        attachHtmlCopy: true
-      }, Date.now() + 25000);
-      return say(`טבלת התחזית המלאה לשבועיים עבור ${data.place} נשלחה למייל שלך בהצלחה.` + WEATHER_MENU_SHORT, 'WE');
+      ws.state = 'confirm_email';
+      ws.pendingEmailTo = toMail;
+      const spelled = spellEmailForHebrewSpeech(toMail);
+      return say(`לשלוח את טבלת התחזית לשבועיים עבור ${ws.city.name} לכתובת: ${spelled}? לאישור ושליחה הקש 1, לביטול הקש 0.`, 'WEC', 10);
     }
 
     const data = await ensureData(false);
@@ -5901,6 +6179,7 @@ async function handleMenuKey(s, q) {
     }
     return await startDirectPlay(s, alert.item, null, () => updateCallerMemory(s.ph, m => { m.alerts = m.alerts.filter(a => a.item.id !== alert.item.id); }));
   }
+  if (d === '8') return await enterShortcutsHub(s);
   if (d === '9' && HISTORY_EXT) return `go_to_folder=/${HISTORY_EXT}`;
   if (d === '6' && WEATHER_EXT) return `go_to_folder=/${WEATHER_EXT}`;
   return await tapAny(s, MENU, null);
@@ -5914,10 +6193,11 @@ async function turnStep(s, q) {
   if (s.mode === 'reenter_email_rec') return await handleReenterEmailAudio(s, q);
   if (s.mode === 'route_choice') return await handleRouteMenuKey(s, q);
   if (s.mode === 'news_hub') return await handleNewsHubKey(s, q);
+  if (s.mode === 'shortcuts') return await handleShortcutsKey(s, q);
 
   if (s.mode === 'ans') {
     const d = digitsOf(q[s.p]);
-    if (!/^[12345679]$/.test(d)) return await tapAny(s, KB_MORE);
+    if (!/^[123456789]$/.test(d)) return await tapAny(s, KB_MORE);
     if (d === '1' || d === '2') s.interruptedLast = true;
     return await handleMenuKey(s, q);
   }
@@ -6121,6 +6401,21 @@ async function handleHistory(req, res) {
       if (!mem.conversations.length) return leave('השיחה נמחקה ואין שיחות נוספות', hs);
       if (hs.idx >= mem.conversations.length) hs.idx = 0;
     }
+  } else if (hs.state === 'confirm_email') {
+    hs.state = 'browse';
+    const pe = hs.pendingEmail;
+    hs.pendingEmail = null;
+    let msg = 'שליחת המייל בוטלה.';
+    if (d === '1' && pe) {
+      msg = 'תמליל השיחה נשלח למייל שלך.';
+      try {
+        await sendViaGasEmail({ to: pe.to, subject: `תמליל שיחה מקו AI: ${pe.title}`, body: pe.body, files: [], attachHtmlCopy: true }, Date.now() + 30000);
+      } catch (e) {
+        console.error('history email:', e.message);
+        msg = 'לא ניתן היה לשלוח את המייל כעת.';
+      }
+    }
+    return say(msg + ' להשמעה הקש 1, להמשך השיחה 2, לשיחה הבאה 5, לסימניות 8, ליציאה 0.', 'HM', 8);
   } else if (hs.p) {
     const cur = convs[hs.idx];
     if (d === '0') {
@@ -6154,14 +6449,10 @@ async function handleHistory(req, res) {
         return say('עדיין לא שמורה לך כתובת מייל. אמור לתהילה בשיחה מה כתובת המייל שלך כדי לשמור אותה. להשמעה הקש 1, להמשך השיחה 2, לבאה 5, לסימניות 8, ליציאה 0.', 'HM', 8);
       }
       const body = cur.turns.map((t, i) => `### שאלה ${i + 1}: ${t.q}\n${t.a}`).join('\n\n---\n\n');
-      let msg = 'תמליל השיחה נשלח למייל שלך.';
-      try {
-        await sendViaGasEmail({ to: toMail, subject: `תמליל שיחה מקו AI: ${cur.title}`, body, files: [], attachHtmlCopy: true }, Date.now() + 25000);
-      } catch (e) {
-        console.error('history email:', e.message);
-        msg = 'לא ניתן היה לשלוח את המייל כעת.';
-      }
-      return say(msg + ' להשמעה הקש 1, להמשך השיחה 2, לשיחה הבאה 5, לסימניות 8, ליציאה 0.', 'HM', 8);
+      hs.state = 'confirm_email';
+      hs.pendingEmail = { to: toMail, title: cur.title, body };
+      const spelled = spellEmailForHebrewSpeech(toMail);
+      return say(`לשלוח את תמליל השיחה לכתובת: ${spelled}? לאישור ושליחה הקש 1, לביטול הקש 0.`, 'HMC', 10);
     } else if (d === '2') {
       const callKey = ph + '_' + idOf(q);
       const old = calls[callKey];
@@ -6319,6 +6610,51 @@ async function runSelftest() {
         fs.rm(tmpGlz, { force: true }, () => {});
       }
     }),
+    check('live_tv_news', FFMPEG, async () => {
+      const specs = [
+        { sub: 'tv14', key: 'ch14' },
+        { sub: 'tv11', key: 'ch11' },
+        { sub: 'tv12', key: 'ch12' },
+        { sub: 'tv13', key: 'ch13' }
+      ];
+      const out = {};
+      const errors = {};
+      let passed = 0;
+      await Promise.all(specs.map(async ({ sub, key }) => {
+        const st = LIVE_RADIO_STATIONS.find(x => x.sub === sub);
+        const tmpWav = path.join(os.tmpdir(), `st_${sub}_${crypto.randomBytes(3).toString('hex')}.wav`);
+        try {
+          must(st, `חסרה תחנה ${sub}`);
+          const urls = st.resolveUrl
+            ? [await st.resolveUrl(0)]
+            : [st.url, ...(st.fallbackUrls || [])].filter(Boolean);
+          let bytes = 0;
+          let lastErr = null;
+          for (const u of urls) {
+            try {
+              await pipeHlsToFfmpeg(u, [
+                '-y', '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav
+              ], { timeoutMs: 18000, headers: st.headers });
+              bytes = fs.statSync(tmpWav).size;
+              if (bytes > 15000) break;
+            } catch (e) {
+              lastErr = e;
+            }
+          }
+          out[`${key}_bytes`] = bytes;
+          if (bytes > 15000) passed++;
+          else errors[key] = (lastErr && lastErr.message) || `קטן מדי (${bytes} בייט)`;
+        } catch (e) {
+          out[`${key}_bytes`] = 0;
+          errors[key] = e.message;
+        } finally {
+          fs.rm(tmpWav, { force: true }, () => {});
+        }
+      }));
+      must((out.ch14_bytes || 0) > 15000, `ערוץ 14 נכשל: ${errors.ch14 || out.ch14_bytes}`);
+      must(passed >= 3, `פחות מ-3 ערוצי טלוויזיה חיים עברו (${JSON.stringify(errors)})`);
+      return { ...out, passed, errors };
+    }),
     check('fon_downloader', process.env.FON_DOWNLOADER_URL, async () => {
       const h = await checkFonDownloaderHealth(20000);
       must(h && h.ok, 'שירות fon-downloader לא זמין');
@@ -6351,6 +6687,14 @@ async function runSelftest() {
       must(sess.responseStatus === 'OK', sess.message || 'GetSession failed');
       return { units: sess.units, free_tzintuk_ext_ready: ext58.status === 'ok' };
     }),
+    check('edge_cache', !!(process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL), async () => {
+      const base = edgeCacheBase();
+      const r = await safeFetch(`${base}/cache/stats`, { timeoutMs: 12000, headers: downloaderHeaders(false) });
+      must(r.ok, `HTTP ${r.status}`);
+      const j = JSON.parse(await readTextLimited(r, 64 * 1024));
+      must(j && j.ok, 'edge cache unhealthy');
+      return { base, entries: j.entries ?? null, hits: j.hits ?? null, hit_rate_pct: j.hit_rate_pct ?? null };
+    }),
     check('ffmpeg', true, async () => {
       must(FFMPEG, 'ffmpeg לא זמין');
       await execFileP(FFMPEG, ['-version'], { timeout: 8000 });
@@ -6367,7 +6711,8 @@ async function runSelftest() {
     player_position_reporting: PLAYER_API_ENABLED,
     public_url_known: !!PUBLIC_URL,
     weather_ext: WEATHER_EXT,
-    downloader_configured: !!process.env.FON_DOWNLOADER_URL
+    downloader_configured: !!process.env.FON_DOWNLOADER_URL,
+    edge_cache_configured: !!(process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL)
   };
   const core = ['gemini_text', 'yemot_api', 'ffmpeg'];
   const ok = core.every(k => checks[k].ok) && (checks.google_cloud_tts.ok || checks.gemini_tts_backup.ok);
@@ -6573,21 +6918,74 @@ function needsKeepAlive(now = Date.now()) {
     !!(reminderPhones && reminderPhones.size);
 }
 
-const LIVE_RADIO_STATIONS = [
-  { sub: '1', name: 'כאן רשת ב', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3' },
-  { sub: '2', name: 'רדיו 103 אף אם', url: 'https://cdn.cybercdn.live/103FM/Live/icecast.audio' },
-  { sub: '3', name: 'גלי צהל', url: 'https://glzwizzlv.bynetcdn.com/glz_mp3' },
-  { sub: '4', name: 'גלגלצ', url: 'https://glzwizzlv.bynetcdn.com/glglz_mp3' },
-  { sub: '5', name: 'כאן גימל', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_gimel/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_GIMMEL.mp3' },
-  { sub: '6', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' },
-  { sub: '7', name: 'רדיו קול חי', url: 'https://live.kcm.fm/live-new' },
-  { sub: '8', name: 'רדיו קול ברמה', url: 'http://kb.cdnwz.net/kol_barama' }
+const MAKO_LIVE_CANDIDATES = [
+  { host: 'https://mako-streaming.akamaized.net', lp: '/n12/hls/live/20000821/k12rh/index.m3u8', rv: 'AKAMAI' },
+  { host: 'https://mako-streaming.akamaized.net', lp: '/stream/hls/live/20000821/k12rh-dvr/index.m3u8', rv: 'AKAMAI' },
+  { host: 'https://d2249b6f08tjt0.cloudfront.net', lp: '/k12dvr/index.m3u8?b-in-range=0-5600', rv: 'AWS' }
 ];
+
+async function resolveMakoLiveUrl(attemptIdx = 0) {
+  const cand = MAKO_LIVE_CANDIDATES[attemptIdx] || MAKO_LIVE_CANDIDATES[0];
+  const u = `https://mass.mako.co.il/ClicksStatistics/entitlementsServicesV2.jsp?et=ngt&lp=${encodeURIComponent(cand.lp)}&rv=${cand.rv}`;
+  const r = await fetch(u, {
+    headers: {
+      'User-Agent': DOWNLOAD_BROWSER_UA,
+      'Accept': 'application/json, text/plain, */*',
+      'Origin': 'https://www.mako.co.il',
+      'Referer': 'https://www.mako.co.il/'
+    },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!r.ok) throw new Error(`Mako ticket HTTP ${r.status}`);
+  const j = await r.json().catch(() => null);
+  const rawTicket = j && j.caseId === '1' && j.tickets && j.tickets[0] && j.tickets[0].ticket;
+  if (!rawTicket) throw new Error(`Mako ticket denied (caseId=${j && j.caseId})`);
+  const ticket = decodeURIComponent(String(rawTicket).replace(/\+/g, ' '));
+  const sep = cand.lp.includes('?') ? '&' : '?';
+  return `${cand.host}${cand.lp}${sep}${ticket}`;
+}
+
+const LIVE_RADIO_STATIONS = [
+  { sub: '1', category: 'radio', name: 'כאן רשת ב', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3' },
+  { sub: '2', category: 'radio', name: 'רדיו 103 אף אם', url: 'https://cdn.cybercdn.live/103FM/Live/icecast.audio' },
+  { sub: '3', category: 'radio', name: 'גלי צהל', url: 'https://glzwizzlv.bynetcdn.com/glz_mp3' },
+  { sub: '4', category: 'radio', name: 'גלגלצ', url: 'https://glzwizzlv.bynetcdn.com/glglz_mp3' },
+  { sub: '5', category: 'radio', name: 'כאן גימל', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_gimel/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_GIMMEL.mp3' },
+  { sub: '6', category: 'radio', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' },
+  { sub: '7', category: 'radio', name: 'רדיו קול חי', url: 'https://live.kcm.fm/live-new' },
+  { sub: '8', category: 'radio', name: 'רדיו קול ברמה', url: 'http://kb.cdnwz.net/kol_barama' },
+  { sub: 'tv14', tvKey: '4', category: 'tv', name: 'ערוץ 14', isHls: true, url: 'https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8'] },
+  { sub: 'tv11', tvKey: '1', category: 'tv', name: 'כאן 11', isHls: true, url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions'] },
+  { sub: 'tv12', tvKey: '2', category: 'tv', name: 'ערוץ 12', isHls: true, resolveUrl: resolveMakoLiveUrl, maxUrlAttempts: 3 },
+  { sub: 'tv13', tvKey: '3', category: 'tv', name: 'ערוץ 13', isHls: true, url: 'https://dsk76kvc9kie6.cloudfront.net/media/87f59c77-03f6-4bad-a648-897e095e7360/mainManifest.m3u8', fallbackUrls: ['https://d18b0e6mopany4.cloudfront.net/out/v1/2f2bc414a3db4698a8e94b89eaf2da2a/index.m3u8', 'https://d2xg1g9o5vns8m.cloudfront.net/out/v1/0855d703f7d5436fae6a9c7ce8ca5075/index.m3u8'], headers: { Referer: 'https://13tv.co.il/live/' } }
+];
+
+const pendingRadioTarget = new Map();
+
+function resolveLiveStation(query) {
+  const q = String(query || '').trim().toLowerCase().replace(/["'״׳]/g, ' ').replace(/\s+/g, ' ');
+  if (!q) return null;
+  const bySub = sub => LIVE_RADIO_STATIONS.find(x => x.sub === sub) || null;
+  if (/(?:\btv14\b|\b14\b|עכשיו\s*14|ערוץ\s*14|חדשות\s*14|\bc14\b|\bnow\s*14\b)/.test(q)) return bySub('tv14');
+  if (/(?:\btv11\b|\b11\b|כאן\s*11|ערוץ\s*11|חדשות\s*11|\bkan\s*11\b)/.test(q)) return bySub('tv11');
+  if (/(?:\btv12\b|\b12\b|קשת\s*12|ערוץ\s*12|חדשות\s*12|\bn12\b|keshet\s*12)/.test(q)) return bySub('tv12');
+  if (/(?:\btv13\b|\b13\b|רשת\s*13|ערוץ\s*13|חדשות\s*13|reshet\s*13|\b13tv\b)/.test(q)) return bySub('tv13');
+  if (/^[1-8]$/.test(q)) return bySub(q);
+  if (/רשת\s*ב|כאן\s*ב/.test(q)) return bySub('1');
+  if (/103/.test(q)) return bySub('2');
+  if (/גלגלצ|גלגלץ/.test(q)) return bySub('4');
+  if (/גלי\s*צהל|גלצ/.test(q)) return bySub('3');
+  if (/גימל|רשת\s*ג/.test(q)) return bySub('5');
+  if (/קול\s*חי\s*מיוזיק/.test(q)) return bySub('6');
+  if (/קול\s*חי/.test(q)) return bySub('7');
+  if (/קול\s*ברמה/.test(q)) return bySub('8');
+  return null;
+}
 
 const radioSessions = {};
 const stationStreamers = {}; // sub -> continuous streamer state
 
-async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = null } = {}) {
+async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = null, headers = null } = {}) {
   if (!FFMPEG) throw new Error('ffmpeg unavailable');
   const ctrl = new AbortController();
   let timedOut = false;
@@ -6598,7 +6996,7 @@ async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = n
   let reader = null;
   try {
     const r = await fetch(url, {
-      headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': 'audio/*,*/*', 'Icy-MetaData': '0' },
+      headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': 'audio/*,*/*', 'Icy-MetaData': '0', ...(headers || {}) },
       redirect: 'follow',
       signal: ctrl.signal
     });
@@ -6667,7 +7065,7 @@ async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = n
   }
 }
 
-async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn = null } = {}) {
+async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn = null, headers = null } = {}) {
   if (!FFMPEG) throw new Error('ffmpeg unavailable');
   const ctrl = new AbortController();
   let timedOut = false;
@@ -6683,7 +7081,7 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
     if (t.unref) t.unref();
     try {
       return await fetch(targetUrl, {
-        headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': '*/*' },
+        headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': '*/*', ...(headers || {}) },
         redirect: 'follow',
         signal: subCtrl.signal
       });
@@ -6700,11 +7098,32 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
     if (!mRes.ok) throw new Error(`HTTP ${mRes.status} from HLS playlist`);
     const mTxt = await mRes.text();
     let mediaUrl = mRes.url || masterUrl;
-    if (/#EXT-X-STREAM-INF/i.test(mTxt)) {
+    let resolvedAudioOnly = false;
+    if (/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO/i.test(mTxt)) {
+      const audioMatches = [...mTxt.matchAll(/#EXT-X-MEDIA:([^\n]+)/gi)]
+        .filter(m => /TYPE=AUDIO/i.test(m[1]) && /URI="([^"]+)"/i.test(m[1]));
+      const def = audioMatches.find(m => /DEFAULT=(?:"?YES"?)/i.test(m[1])) || audioMatches[0];
+      if (def) {
+        const uriM = /URI="([^"]+)"/i.exec(def[1]);
+        if (uriM && uriM[1]) {
+          mediaUrl = new URL(uriM[1], mediaUrl).toString();
+          resolvedAudioOnly = true;
+        }
+      }
+    }
+    if (!resolvedAudioOnly && /#EXT-X-STREAM-INF/i.test(mTxt)) {
       const lines = mTxt.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      const variantLine = lines.find(l => !l.startsWith('#'));
-      if (!variantLine) throw new Error('HLS master playlist has no variants');
-      mediaUrl = new URL(variantLine, mediaUrl).toString();
+      let best = null;
+      for (let i = 0; i < lines.length; i++) {
+        if (/^#EXT-X-STREAM-INF:/i.test(lines[i])) {
+          const bwM = /BANDWIDTH=(\d+)/i.exec(lines[i]);
+          const bw = bwM ? Number(bwM[1]) : 999999999;
+          const nextUri = lines.slice(i + 1).find(l => !l.startsWith('#'));
+          if (nextUri && (!best || bw < best.bw)) best = { bw, uri: nextUri };
+        }
+      }
+      if (!best) throw new Error('HLS master playlist has no variants');
+      mediaUrl = new URL(best.uri, mediaUrl).toString();
     }
 
     proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...outputArgs], {
@@ -6770,7 +7189,13 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
         while (!ctrl.signal.aborted && !procExited) {
           try {
             const pRes = await fetchWithAbort(mediaUrl, 8500);
-            if (!pRes.ok) throw new Error(`HLS media HTTP ${pRes.status}`);
+            if (!pRes.ok) {
+              if (pRes.status === 401 || pRes.status === 403 || pRes.status === 410) {
+                pumpErr = new Error(`HLS auth HTTP ${pRes.status}`);
+                break;
+              }
+              throw new Error(`HLS media HTTP ${pRes.status}`);
+            }
             const pTxt = await pRes.text();
             const baseUrl = pRes.url || mediaUrl;
 
@@ -6789,16 +7214,18 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
               .filter(l => l && !l.startsWith('#'))
               .map(l => new URL(l, baseUrl).toString());
 
+            // שומר על חלון 24 מקטעים אחרונים כדי למנוע טעינה חוזרת ברשימות DVR ארוכות (12/13)
+            const recent = segUrls.slice(-24);
             let toFetch;
             if (firstPoll) {
-              toFetch = segUrls.slice(-3);
-              for (const u of segUrls) seen.add(u);
+              toFetch = recent.slice(-2);
+              for (const u of recent) seen.add(u);
               firstPoll = false;
             } else {
-              toFetch = segUrls.filter(u => !seen.has(u));
-              for (const u of segUrls) seen.add(u);
-              if (seen.size > 200) {
-                for (const old of [...seen].slice(0, seen.size - 120)) seen.delete(old);
+              toFetch = recent.filter(u => !seen.has(u));
+              for (const u of recent) seen.add(u);
+              if (seen.size > 120) {
+                for (const old of [...seen].slice(0, seen.size - 80)) seen.delete(old);
               }
             }
 
@@ -6807,13 +7234,20 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
               for (const segUrl of toFetch) {
                 if (ctrl.signal.aborted || procExited) break;
                 const sRes = await fetchWithAbort(segUrl, 9000);
-                if (!sRes.ok) continue;
+                if (!sRes.ok) {
+                  if (sRes.status === 401 || sRes.status === 403 || sRes.status === 410) {
+                    pumpErr = new Error(`HLS segment auth HTTP ${sRes.status}`);
+                    break;
+                  }
+                  continue;
+                }
                 const segBuf = Buffer.from(await sRes.arrayBuffer());
                 if (segBuf.length) {
                   lastDataAt = Date.now();
                   await writeStdin(segBuf);
                 }
               }
+              if (pumpErr) break;
             }
           } catch (e) {
             if (ctrl.signal.aborted || procExited) break;
@@ -6916,9 +7350,34 @@ function ensureStationStreamer(station) {
   };
   stationStreamers[station.sub] = streamer;
 
+  const staticUrls = [station.url, ...(station.fallbackUrls || []), ...(station.fallbackUrl ? [station.fallbackUrl] : [])].filter(Boolean);
+  const maxAttempts = station.maxUrlAttempts || staticUrls.length || 1;
+
   // הזרמה רציפה אחת במקטעים נקיים של 10 שניות (HLS דרך fetch -> pipe:0 או Icecast ישיר)
-  const spawnContinuous = (streamUrl) => {
+  const spawnContinuous = async () => {
     if (!FFMPEG || stationStreamers[station.sub] !== streamer) return;
+    const attemptIdx = Math.min(streamer.urlIndex, Math.max(0, maxAttempts - 1));
+    let streamUrl = staticUrls[attemptIdx] || staticUrls[0] || '';
+    if (typeof station.resolveUrl === 'function') {
+      try {
+        streamUrl = await station.resolveUrl(attemptIdx);
+      } catch (e) {
+        if (stationStreamers[station.sub] !== streamer) return;
+        streamer.consecutiveShortFails++;
+        if (streamer.urlIndex + 1 < maxAttempts) {
+          streamer.urlIndex++;
+          setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(); }, 300).unref();
+        } else {
+          streamer.failedError = e.message || 'שגיאה בקבלת כתובת השידור';
+        }
+        return;
+      }
+    }
+    if (!streamUrl || stationStreamers[station.sub] !== streamer) {
+      streamer.failedError = 'לא נמצאה כתובת שידור תקינה';
+      return;
+    }
+
     const runGen = ++streamer.streamGen;
     streamer.activeGen = runGen;
     streamer.nextSeqToRead = 0;
@@ -6929,13 +7388,16 @@ function ensureStationStreamer(station) {
       '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
       '-f', 'segment', '-segment_time', '10', '-segment_format', 'wav', pattern
     ];
-    const runner = /\.m3u8(\?|$)/i.test(streamUrl)
+    const useHls = Boolean(station.isHls || /\.m3u8(\?|$)/i.test(streamUrl));
+    const runner = useHls
       ? pipeHlsToFfmpeg(streamUrl, segArgs, {
           timeoutMs: 0,
+          headers: station.headers,
           onSpawn: (proc, ctrl) => { streamer.proc = proc; streamer.abortCtrl = ctrl; }
         })
       : pipeUrlToFfmpeg(streamUrl, segArgs, {
           timeoutMs: 0,
+          headers: station.headers,
           onSpawn: (proc, ctrl) => { streamer.proc = proc; streamer.abortCtrl = ctrl; }
         });
 
@@ -6943,14 +7405,14 @@ function ensureStationStreamer(station) {
       if (stationStreamers[station.sub] !== streamer) return;
       const ranMs = Date.now() - runStart;
       const producedSegments = streamer.seqCounter - seqAtStart;
-      const isQuickFail = !!err || (ranMs < 7000 && producedSegments === 0);
+      const isQuickFail = (!!err && (ranMs < 15000 || producedSegments === 0)) || (ranMs < 7000 && producedSegments === 0);
 
       if (isQuickFail) {
         streamer.consecutiveShortFails++;
-        if (streamer.urlIndex === 0 && station.fallbackUrl) {
-          streamer.urlIndex = 1;
+        if (streamer.urlIndex + 1 < maxAttempts) {
+          streamer.urlIndex++;
           streamer.consecutiveShortFails = 0;
-          spawnContinuous(station.fallbackUrl);
+          spawnContinuous();
           return;
         }
         if (streamer.consecutiveShortFails >= 2) {
@@ -6958,21 +7420,22 @@ function ensureStationStreamer(station) {
           return;
         }
         if (Date.now() - streamer.lastActiveAt < 60000) {
-          setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 800).unref();
+          setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(); }, 800).unref();
         }
         return;
       }
 
       streamer.consecutiveShortFails = 0;
+      streamer.urlIndex = 0;
       if (Date.now() - streamer.lastActiveAt < 60000) {
-        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1000).unref();
+        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(); }, 700).unref();
       }
     };
 
     runner.then(() => handleEnded(null)).catch(handleEnded);
   };
 
-  spawnContinuous(station.url);
+  spawnContinuous();
 
   const slots = ['a', 'b', 'c', 'd'];
   streamer.pollTimer = setInterval(async () => {
@@ -7031,6 +7494,18 @@ function ensureStationStreamer(station) {
   return streamer;
 }
 
+const RADIO_MENU_SPEECH = 'רדיו וערוצי חדשות בשידור חי. לערוצי החדשות 14, 11, 12 ו-13 הקש כוכבית. לתחנות הרדיו: לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. לתפריט הקש 9, ולחזרה לשיחה עם תהילה הקש 0.';
+const TV_NEWS_MENU_SPEECH = 'ערוצי החדשות בשידור חי. לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. לתחנות הרדיו הקש כוכבית, לתפריט הקש 9, ולחזרה לשיחה עם תהילה הקש 0.';
+
+async function radioMenuRef(radioDir, view) {
+  const isTv = view === 'tv';
+  try {
+    return await sysClip({ d: radioDir }, isTv ? TV_NEWS_MENU_SPEECH : RADIO_MENU_SPEECH, 14000, isTv ? 'rad_tv_menu_v1' : 'rad_menu_v2');
+  } catch (e) {
+    return `f-${radioDir}/M1003`;
+  }
+}
+
 async function handleLiveRadio(req, res) {
   const q = { ...req.query, ...req.body };
   const ph = phoneOf(q);
@@ -7047,23 +7522,58 @@ async function handleLiveRadio(req, res) {
   let rs = radioSessions[id];
   if (!rs) {
     rs = radioSessions[id] = {
-      n: 0, p: '', station: '', lastSeq: -1, connecting: false, waitCount: 0,
+      n: 0, p: '', station: '', view: 'radio', lastSeq: -1, connecting: false, waitCount: 0,
       t: Date.now(), e: crypto.randomBytes(3).toString('hex')
     };
   }
   rs.t = Date.now();
 
   const pressed = rs.p ? digitsOf(q[rs.p]) : '';
+  if (!rs.station && !pressed && ph && pendingRadioTarget.size) {
+    const now = Date.now();
+    for (const [k, v] of pendingRadioTarget) {
+      if (now - v.at > 60000) pendingRadioTarget.delete(k);
+    }
+    const target = pendingRadioTarget.get(ph);
+    if (target) {
+      pendingRadioTarget.delete(ph);
+      if (now - target.at < 35000) {
+        rs.view = target.view || 'radio';
+        if (target.station) {
+          rs.station = target.station;
+          rs.lastSeq = -1;
+          rs.connecting = false;
+          rs.waitCount = 0;
+        }
+      }
+    }
+  }
+
   if (pressed === '0') {
     delete radioSessions[id];
     return res.send(`go_to_folder=${chatDir}`);
   }
-  if (pressed === '9' || pressed === '*') {
+  if (pressed === '*') {
+    rs.view = rs.view === 'tv' ? 'radio' : 'tv';
     rs.station = '';
     rs.lastSeq = -1;
     rs.connecting = false;
     rs.waitCount = 0;
-  } else if (/^[1-8]$/.test(pressed)) {
+  } else if (pressed === '9') {
+    rs.station = '';
+    rs.lastSeq = -1;
+    rs.connecting = false;
+    rs.waitCount = 0;
+  } else if (rs.view === 'tv' && /^[1-4]$/.test(pressed)) {
+    const tvMap = { '1': 'tv11', '2': 'tv12', '3': 'tv13', '4': 'tv14' };
+    const nextSub = tvMap[pressed];
+    if (rs.station !== nextSub) {
+      rs.station = nextSub;
+      rs.lastSeq = -1;
+      rs.connecting = false;
+      rs.waitCount = 0;
+    }
+  } else if (rs.view !== 'tv' && /^[1-8]$/.test(pressed)) {
     if (rs.station !== pressed) {
       rs.station = pressed;
       rs.lastSeq = -1;
@@ -7073,16 +7583,18 @@ async function handleLiveRadio(req, res) {
   }
 
   if (!rs.station) {
+    const menuRef = await radioMenuRef(radioDir, rs.view);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
-    return res.send(`read=f-${radioDir}/M1003=${rs.p},no,1,1,9${TAP_EMPTY}`);
+    return res.send(`read=${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   const st = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
   if (!st || !FFMPEG) {
     rs.station = '';
     rs.waitCount = 0;
+    const menuRef = await radioMenuRef(radioDir, rs.view);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
-    return res.send(`read=f-${radioDir}/M1003=${rs.p},no,1,1,9${TAP_EMPTY}`);
+    return res.send(`read=${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   const streamer = ensureStationStreamer(st);
@@ -7111,9 +7623,10 @@ async function handleLiveRadio(req, res) {
     rs.lastSeq = -1;
     rs.connecting = false;
     rs.waitCount = 0;
-    const errRef = await sysClip({ d: radioDir }, `מצטערת, השידור של ${st.name} לא מגיב או נתקע כרגע. בחר תחנה אחרת`, 14000, `rad_err_${st.sub}`);
+    const errRef = await sysClip({ d: radioDir }, `מצטערת, השידור של ${st.name} לא מגיב או נתקע כרגע. בחר תחנה אחרת`, 14000, `rad_err_${st.sub}`).catch(() => '');
+    const menuRef = await radioMenuRef(radioDir, rs.view);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
-    return res.send(`read=${errRef}.f-${radioDir}/M1003=${rs.p},no,1,1,9${TAP_EMPTY}`);
+    return res.send(`read=${errRef ? errRef + '.' : ''}${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   if (!hasFreshSegment()) {
@@ -7134,20 +7647,18 @@ async function setupYemotExtensionsOnBoot() {
   if (!TOKEN || !PUBLIC_URL) return;
   const keyQ = API_SECRET ? `?key=${encodeURIComponent(API_SECRET)}` : '';
 
-  // 1. שלוחת הרדיו החי (7) + תפריט 8 התחנות (M1003)
+  // 1. שלוחת הרדיו וערוצי החדשות בשידור חי (7)
   if (LIVE_STREAM_EXT) {
     const radioDir = '/' + LIVE_STREAM_EXT;
     try {
-      await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו בשידור חי\napi_link=${PUBLIC_URL}/radio${keyQ}`, 10000);
-      const existingWavs = await listYemotWavSet(radioDir);
-      if (!existingWavs.has('M1003') && (TTS_KEYS.length || CLOUD_TTS_KEY)) {
-        const menuSpeech = 'רדיו בשידור חי. לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. להחלפת תחנה תוך כדי האזנה הקש את מספר התחנה, לתפריט התחנות הקש 9, ולחזרה לשיחה עם תהילה הקש 0.';
-        const wavBuf = await ttsMergedWav(menuSpeech, Date.now() + 25000, { voice: VOICE });
-        await upload('M1003', wavBuf, Date.now() + 25000, radioDir, 22000);
+      await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו וערוצי חדשות חי\napi_link=${PUBLIC_URL}/radio${keyQ}`, 10000);
+      if (TTS_KEYS.length || CLOUD_TTS_KEY) {
+        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v2').catch(() => {});
+        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v1').catch(() => {});
       }
       sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 12000, 'rad_conn').catch(() => {});
       sysClip({ d: radioDir }, 'עוד רגע, השידור עולה', 12000, 'rad_wait').catch(() => {});
-      console.log(`live radio relay configured on ${radioDir} -> ${PUBLIC_URL}/radio`);
+      console.log(`live radio & TV news relay configured on ${radioDir} -> ${PUBLIC_URL}/radio`);
     } catch (e) {
       console.error('live radio setup note:', e.message);
     }
@@ -7301,6 +7812,9 @@ module.exports = {
     ttsOne, runSelftest, sweepSessions, checkFollows, TEXT_MODELS, TTS_LIST, GROQ_REASONING_MODELS,
     DEFAULT_HOME_PLACE, resolveSavedPlaceText, extractIsraeliStopCode, resolveIsraeliBusStop,
     fetchLiveStopArrivals, runBusStopInfo, runGoogleMapsRoute, runGetWeather,
-    pipeHlsToFfmpeg, pipeUrlToFfmpeg, LIVE_RADIO_STATIONS
+    pipeHlsToFfmpeg, pipeUrlToFfmpeg, LIVE_RADIO_STATIONS,
+    enterShortcutsHub, handleShortcutsKey, dispatchOrRequireEmailConfirmation,
+    resolveOrConfirmEmailRecipient, formatEtaHe, pushJobProgress, runSaveCallerMemory,
+    edgeCacheBase, resolveLiveStation, resolveMakoLiveUrl, pendingRadioTarget
   }
 };

@@ -122,9 +122,87 @@ function decodeImsBuffer(buf) {
   return buf.toString('utf8');
 }
 
+function getEdgeCacheBase() {
+  return String(process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
+}
+
+function edgeCacheHeaders() {
+  const h = { 'User-Agent': 'KavAI-Weather/5.1' };
+  const sec = String(process.env.DOWNLOADER_SECRET || '').trim();
+  if (sec) h['x-downloader-secret'] = sec;
+  return h;
+}
+
+function parseImsCountryXml(xml, out) {
+  const parsed = xmlParser.parse(xml);
+  const root = Object.values(parsed).find(v => v && typeof v === 'object' && v.Location);
+  if (!root) return;
+  out.issueTime = decodeXmlEntities(nodeText(root.Identification && root.Identification.IssueDateTime));
+  const loc = Array.isArray(root.Location) ? root.Location[0] : root.Location;
+  const units = (loc && loc.LocationData && loc.LocationData.TimeUnitData) || [];
+  for (const tu of (Array.isArray(units) ? units : [units])) {
+    const dt = decodeXmlEntities(nodeText(tu.Date));
+    const elems = [].concat(tu.Element || []);
+    for (const el of elems) {
+      const name = decodeXmlEntities(nodeText(el.ElementName));
+      if (/Weather in Hebrew/i.test(name)) {
+        const val = decodeXmlEntities(nodeText(el.ElementValue));
+        if (dt && val) out.countryDays[dt] = val;
+      }
+    }
+  }
+}
+
+function parseImsCitiesXml(xml, out) {
+  const parsed = xmlParser.parse(xml);
+  const root = Object.values(parsed).find(v => v && typeof v === 'object' && v.Location);
+  if (!root) return;
+  const locs = [].concat(root.Location || []);
+  for (const l of locs) {
+    const meta = l.LocationMetaData || {};
+    const nameHeb = decodeXmlEntities(nodeText(meta.LocationNameHeb));
+    const lat = Number(nodeText(meta.DisplayLat));
+    const lon = Number(nodeText(meta.DisplayLon));
+    const remarks = decodeXmlEntities(nodeText(meta.RemarksHeb));
+    const days = {};
+    const units = [].concat((l.LocationData && l.LocationData.TimeUnitData) || []);
+    for (const tu of units) {
+      const dt = decodeXmlEntities(nodeText(tu.Date));
+      if (!dt) continue;
+      const dObj = {};
+      for (const el of [].concat(tu.Element || [])) {
+        dObj[decodeXmlEntities(nodeText(el.ElementName))] = decodeXmlEntities(nodeText(el.ElementValue));
+      }
+      days[dt] = dObj;
+    }
+    if (nameHeb && Number.isFinite(lat) && Number.isFinite(lon)) {
+      out.cities.push({ nameHeb, lat, lon, remarks, days });
+    }
+  }
+}
+
 async function fetchImsCountryAndCities() {
   if (imsCache.data && Date.now() - imsCache.at < 30 * 60000) return imsCache.data;
   const out = { issueTime: '', countryDays: {}, cities: [] };
+
+  const edgeBase = getEdgeCacheBase();
+  if (edgeBase) {
+    try {
+      const rc = await fetch(`${edgeBase}/cache/ims`, {
+        headers: edgeCacheHeaders(),
+        signal: AbortSignal.timeout(7000)
+      });
+      if (rc.ok) {
+        const jc = await rc.json().catch(() => null);
+        if (jc && jc.countryXmlB64) parseImsCountryXml(decodeImsBuffer(Buffer.from(jc.countryXmlB64, 'base64')), out);
+        if (jc && jc.citiesXmlB64) parseImsCitiesXml(decodeImsBuffer(Buffer.from(jc.citiesXmlB64, 'base64')), out);
+        if (Object.keys(out.countryDays).length || out.cities.length) {
+          imsCache = { at: Date.now(), data: out };
+          return out;
+        }
+      }
+    } catch (e) {}
+  }
 
   await Promise.allSettled([
     (async () => {
@@ -133,24 +211,7 @@ async function fetchImsCountryAndCities() {
         signal: AbortSignal.timeout(8000)
       });
       if (!r.ok) return;
-      const xml = decodeImsBuffer(Buffer.from(await r.arrayBuffer()));
-      const parsed = xmlParser.parse(xml);
-      const root = Object.values(parsed).find(v => v && typeof v === 'object' && v.Location);
-      if (!root) return;
-      out.issueTime = decodeXmlEntities(nodeText(root.Identification && root.Identification.IssueDateTime));
-      const loc = Array.isArray(root.Location) ? root.Location[0] : root.Location;
-      const units = (loc && loc.LocationData && loc.LocationData.TimeUnitData) || [];
-      for (const tu of (Array.isArray(units) ? units : [units])) {
-        const dt = decodeXmlEntities(nodeText(tu.Date));
-        const elems = [].concat(tu.Element || []);
-        for (const el of elems) {
-          const name = decodeXmlEntities(nodeText(el.ElementName));
-          if (/Weather in Hebrew/i.test(name)) {
-            const val = decodeXmlEntities(nodeText(el.ElementValue));
-            if (dt && val) out.countryDays[dt] = val;
-          }
-        }
-      }
+      parseImsCountryXml(decodeImsBuffer(Buffer.from(await r.arrayBuffer())), out);
     })(),
     (async () => {
       const r = await fetch('https://ims.gov.il/sites/default/files/ims_data/xml_files/isr_cities.xml', {
@@ -158,32 +219,7 @@ async function fetchImsCountryAndCities() {
         signal: AbortSignal.timeout(8000)
       });
       if (!r.ok) return;
-      const xml = decodeImsBuffer(Buffer.from(await r.arrayBuffer()));
-      const parsed = xmlParser.parse(xml);
-      const root = Object.values(parsed).find(v => v && typeof v === 'object' && v.Location);
-      if (!root) return;
-      const locs = [].concat(root.Location || []);
-      for (const l of locs) {
-        const meta = l.LocationMetaData || {};
-        const nameHeb = decodeXmlEntities(nodeText(meta.LocationNameHeb));
-        const lat = Number(nodeText(meta.DisplayLat));
-        const lon = Number(nodeText(meta.DisplayLon));
-        const remarks = decodeXmlEntities(nodeText(meta.RemarksHeb));
-        const days = {};
-        const units = [].concat((l.LocationData && l.LocationData.TimeUnitData) || []);
-        for (const tu of units) {
-          const dt = decodeXmlEntities(nodeText(tu.Date));
-          if (!dt) continue;
-          const dObj = {};
-          for (const el of [].concat(tu.Element || [])) {
-            dObj[decodeXmlEntities(nodeText(el.ElementName))] = decodeXmlEntities(nodeText(el.ElementValue));
-          }
-          days[dt] = dObj;
-        }
-        if (nameHeb && Number.isFinite(lat) && Number.isFinite(lon)) {
-          out.cities.push({ nameHeb, lat, lon, remarks, days });
-        }
-      }
+      parseImsCitiesXml(decodeImsBuffer(Buffer.from(await r.arrayBuffer())), out);
     })()
   ]);
 
@@ -267,6 +303,21 @@ async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
     `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max,precipitation_sum,rain_sum,precipitation_hours,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
     `&hourly=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,cloud_cover`;
+
+  // Edge / Relay Cache first if configured (prevents 429 & caches identical queries across calls)
+  const edgeBase = getEdgeCacheBase();
+  if (edgeBase) {
+    try {
+      const rEdge = await fetch(`${edgeBase}/cache/open-meteo?${qs}`, {
+        headers: edgeCacheHeaders(),
+        signal: AbortSignal.timeout(Math.min(12000, timeoutMs || 12000))
+      });
+      if (rEdge.ok) {
+        const jEdge = await rEdge.json().catch(() => null);
+        if (jEdge && jEdge.daily) return jEdge;
+      }
+    } catch (e) {}
+  }
 
   try {
     const r = await fetch(`https://api.open-meteo.com/v1/forecast?${qs}`, {
