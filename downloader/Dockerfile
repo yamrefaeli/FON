@@ -1,7 +1,6 @@
 FROM node:22-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    NODE_ENV=production \
     PATH="/opt/venv/bin:${PATH}" \
     PORT=10000
 
@@ -29,10 +28,11 @@ RUN python3 -m venv /opt/venv \
 # Build Brainicism/bgutil-ytdlp-pot-provider HTTP server (Node.js)
 RUN git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
     && cd /opt/bgutil/server \
-    && npm ci --no-audit --no-fund \
-    && npx tsc \
+    && npm ci --include=dev --no-audit --no-fund \
+    && ./node_modules/.bin/tsc \
     && npm prune --omit=dev
 
+ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
