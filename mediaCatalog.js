@@ -22,10 +22,11 @@ const CURATED_PODCASTS_AND_RADIO = [
     id: 'kan_hourly',
     category: 'חדשות ואקטואליה - כאן רשת ב',
     name: 'חדשות כאן - מהדורת השעה',
-    keywords: ['חדשות כאן', 'מהדורת השעה', 'חדשות', 'רשת ב חדשות', 'מבזק', 'כאן'],
+    keywords: ['חדשות כאן', 'מהדורת השעה', 'חדשות השעה', 'חדשות', 'רשת ב חדשות', 'מבזק', 'מבזק חדשות', 'כאן'],
     type: 'audio_rss',
     url: 'https://www.spreaker.com/show/6095076/episodes/feed',
-    description: 'מהדורת החדשות העדכנית של כאן רשת ב המתעדכנת מדי שעה עגולה (כ-5 דקות).'
+    maxDurationSec: 315,
+    description: 'מהדורת החדשות העדכנית של כאן רשת ב המתעדכנת מדי שעה עגולה (עד 5 דקות).'
   },
   {
     id: 'kan_reshet_bet',
@@ -116,19 +117,20 @@ const CURATED_PODCASTS_AND_RADIO = [
     id: 'glz_main',
     category: 'גלי צה"ל וגלגלצ',
     name: 'גלי צה"ל - כל התוכניות והראיונות',
-    keywords: ['גלצ', 'גלי צהל', 'רזי ברקאי', 'רינו צרור', 'אפי טריגר', 'נכון להבוקר'],
+    keywords: ['גלצ תוכניות', 'גלי צהל תוכניות', 'רזי ברקאי', 'רינו צרור', 'אפי טריגר', 'נכון להבוקר'],
     type: 'audio_rss',
-    url: 'https://omny.fm/shows/glz/playlists/glz.rss',
+    url: 'ytsearch:גלי צהל ראיונות אקטואליה',
     description: 'מיטב התוכניות, הראיונות והשיחות של גלי צה"ל.'
   },
   {
     id: 'glz_news',
     category: 'גלי צה"ל וגלגלצ',
-    name: 'גלי צה"ל - מהדורות החדשות',
-    keywords: ['חדשות גלצ', 'יומן הבוקר', 'יומן הצהריים', 'גלי צהל חדשות'],
+    name: 'גלי צה"ל - מהדורת השעה',
+    keywords: ['חדשות גלצ', 'גלצ', 'גלי צהל', 'גלי צהל חדשות', 'מהדורת השעה גלצ', 'חדשות גלי צהל'],
     type: 'audio_rss',
-    url: 'https://omny.fm/shows/glz/playlists/news.rss',
-    description: 'מהדורות החדשות והיומנים של גלי צה"ל.'
+    url: 'https://omny.fm/shows/newsbulletin/playlists/podcast.rss',
+    maxDurationSec: 315,
+    description: 'מהדורת החדשות העדכנית של גלי צה"ל המתעדכנת מדי שעה עגולה (כ-3 עד 5 דקות).'
   },
   {
     id: 'glglz_music',
@@ -136,7 +138,7 @@ const CURATED_PODCASTS_AND_RADIO = [
     name: 'גלגלצ - ספיישלים ופלייליסט',
     keywords: ['גלגלצ', 'מצעד גלגלצ', 'מוזיקה גלגלצ', 'המצעד השנתי'],
     type: 'audio_rss',
-    url: 'https://omny.fm/shows/glglz/playlists/glglz-playlist.rss',
+    url: 'ytsearch:גלגלצ המצעד מוזיקה ישראלית',
     description: 'הספיישלים, המצעדים ותוכניות המוזיקה של גלגלצ.'
   },
 
@@ -484,24 +486,9 @@ const SEARCH_STOPWORDS = /^(שיר|שירים|שירו|סינגל|סינגלים
 const cleanSearchTerm = s => String(s || '').split(/\s+/).filter(w => w && !SEARCH_STOPWORDS.test(w)).join(' ').trim();
 
 // ============================================================================
-// מנוע חיפוש וחילוץ אודיו מלא מיוטיוב (לכל שיר ישראלי מכל סגנון + תכניות TV)
+// מנוע חיפוש וחילוץ מיוטיוב + SoundCloud (מופנה לשירות fon-downloader הנפרד)
 // פועל דרך safeFetch כדי לשמור על הגנת SSRF מלאה
 // ============================================================================
-const INVIDIOUS_INSTANCES = [
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
-  'https://invidious.tiekoetter.com',
-  'https://yt.artemislena.eu',
-  'https://invidious.jing.rocks'
-];
-
-const PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
-  'https://pipedapi.reallyaweso.me',
-  'https://pipedapi.adminforge.de',
-  'https://api.piped.private.coffee',
-  'https://pipedapi.drgns.space'
-];
 
 // ============================================================================
 // מנוע SoundCloud לחילוץ שירים ישראליים מלאים ב-MP3 ישיר (ללא חסימות ענן וללא 30 שניות!)
@@ -786,28 +773,6 @@ async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
     }
   } catch (e) {}
 
-  // 2. גיבוי דרך שרתי Invidious במקביל
-  const invTasks = INVIDIOUS_INSTANCES.map(async base => {
-    const raw = await fetchTextSafe(`${base}/api/v1/search?q=${encodeURIComponent(q)}&type=video&region=IL`, 6500);
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr) || !arr.length) throw new Error('empty');
-    return arr
-      .filter(v => v.videoId && v.title && !BLOCKED_CONTENT_RE.test(v.title) && (!minDurationSeconds || !v.lengthSeconds || v.lengthSeconds >= minDurationSeconds))
-      .slice(0, limit)
-      .map(v => ({
-        videoId: v.videoId,
-        title: decodeBasicEntities(v.title),
-        author: decodeBasicEntities(v.author || ''),
-        durationText: formatDurationSeconds(v.lengthSeconds || 0),
-        durationSeconds: v.lengthSeconds || 0,
-        youtubeUrl: `https://www.youtube.com/watch?v=${v.videoId}`
-      }));
-  });
-
-  try {
-    return await Promise.any(invTasks);
-  } catch (e) {}
-
   return [];
 }
 
@@ -885,65 +850,101 @@ async function resolveViaInnertube(videoId) {
   return null;
 }
 
-async function resolveViaInvidious(videoId) {
-  const tasks = INVIDIOUS_INSTANCES.map(async base => {
-    const raw = await fetchTextSafe(`${base}/api/v1/videos/${videoId}?local=true`, 6000);
-    const j = JSON.parse(raw);
-    const af = (j.adaptiveFormats || []).filter(f => f.url && String(f.type || '').startsWith('audio/'));
-    af.sort((a, b) => {
-      const aMp4 = String(a.type || '').includes('mp4') ? 1 : 0;
-      const bMp4 = String(b.type || '').includes('mp4') ? 1 : 0;
-      if (aMp4 !== bMp4) return bMp4 - aMp4;
-      return (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0);
-    });
-    if (af[0] && af[0].url) return af[0].url.startsWith('/') ? base + af[0].url : af[0].url;
-    const fs = (j.formatStreams || []).find(f => f.url);
-    if (fs && fs.url) return fs.url.startsWith('/') ? base + fs.url : fs.url;
-    throw new Error('no audio stream');
-  });
-  try { return await Promise.any(tasks); } catch (e) { return null; }
+// ============================================================================
+// שירות ההורדות הייעודי והנפרד (fon-downloader: yt-dlp + bgutil PO-Token + FFmpeg)
+// ============================================================================
+const getDownloaderBase = () => String(process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
+const getDownloaderSecret = () => String(process.env.DOWNLOADER_SECRET || '').trim();
+
+function downloaderHeaders(json = true) {
+  const h = { 'User-Agent': BROWSER_UA };
+  if (json) h['Content-Type'] = 'application/json';
+  const sec = getDownloaderSecret();
+  if (sec) h['x-downloader-secret'] = sec;
+  return h;
 }
 
-async function resolveViaPiped(videoId) {
-  const tasks = PIPED_INSTANCES.map(async base => {
-    const raw = await fetchTextSafe(`${base}/streams/${videoId}`, 6000);
-    const j = JSON.parse(raw);
-    const streams = (j.audioStreams || []).filter(s => s.url);
-    streams.sort((a, b) => {
-      const aM4a = String(a.mimeType || '').includes('mp4') ? 1 : 0;
-      const bM4a = String(b.mimeType || '').includes('mp4') ? 1 : 0;
-      if (aM4a !== bM4a) return bM4a - aM4a;
-      return (b.bitrate || 0) - (a.bitrate || 0);
+async function checkFonDownloaderHealth(timeoutMs = 15000) {
+  const base = getDownloaderBase();
+  if (!base) return null;
+  const r = await safeFetch(`${base}/health`, { timeoutMs, headers: downloaderHeaders(false) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return JSON.parse(await readTextLimited(r, 128 * 1024));
+}
+
+async function resolveViaFonDownloader(youtubeUrl, { mode = 'audio', quality = '480', timeoutMs = 35000 } = {}) {
+  const base = getDownloaderBase();
+  if (!base) return null;
+  try {
+    const r = await safeFetch(`${base}/resolve`, {
+      method: 'POST',
+      timeoutMs,
+      headers: downloaderHeaders(true),
+      body: JSON.stringify({ url: youtubeUrl, mode, quality })
     });
-    if (streams[0] && streams[0].url) return streams[0].url;
-    throw new Error('no piped audio');
+    if (!r.ok) return null;
+    const j = JSON.parse(await readTextLimited(r, 512 * 1024));
+    return (j && j.ok && j.streamUrl) ? j : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function startFonDownloaderJob({ url, mode = 'audio', quality = '480', format = 'mp3', maxPartMb = 18, maxDurationSec = 0, title = '' }) {
+  const base = getDownloaderBase();
+  if (!base) throw new Error('שירות ההורדות הנפרד (FON_DOWNLOADER_URL) לא מוגדר');
+  const r = await safeFetch(`${base}/jobs`, {
+    method: 'POST',
+    timeoutMs: 25000,
+    headers: downloaderHeaders(true),
+    body: JSON.stringify({ url, mode, quality, format, maxPartMb, maxDurationSec, title })
   });
-  try { return await Promise.any(tasks); } catch (e) { return null; }
+  const txt = await readTextLimited(r, 256 * 1024);
+  const j = JSON.parse(txt || '{}');
+  if (!r.ok || !j.ok || !j.jobId) throw new Error(j.error || `HTTP ${r.status}`);
+  return j.jobId;
+}
+
+async function pollFonDownloaderJob(jobId) {
+  const base = getDownloaderBase();
+  if (!base) throw new Error('FON_DOWNLOADER_URL not set');
+  const r = await safeFetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
+    timeoutMs: 12000,
+    headers: downloaderHeaders(false)
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return JSON.parse(await readTextLimited(r, 256 * 1024));
+}
+
+function getFonDownloaderPartUrl(jobId, partIndex) {
+  const base = getDownloaderBase();
+  return base ? `${base}/jobs/${encodeURIComponent(jobId)}/part/${partIndex}` : '';
+}
+
+function deleteFonDownloaderJob(jobId) {
+  const base = getDownloaderBase();
+  if (!base || !jobId) return;
+  safeFetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    timeoutMs: 8000,
+    headers: downloaderHeaders(false)
+  }).catch(() => {});
 }
 
 async function resolveViaCobalt(youtubeUrl) {
-  const endpoints = [
-    process.env.COBALT_API_URL,
-    'https://cobalt.meowing.de/',
-    'https://cobalt.canine.tools/',
-    'https://cbl.tnix.dev/',
-    'https://api.cobalt.tools/'
-  ].filter(Boolean);
-
-  const tasks = endpoints.map(async ep => {
+  const ep = String(process.env.COBALT_API_URL || '').trim();
+  if (!ep) return null;
+  try {
     const r = await safeFetch(ep, {
       method: 'POST',
-      timeoutMs: 7000,
+      timeoutMs: 8000,
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': BROWSER_UA },
       body: JSON.stringify({ url: youtubeUrl, downloadMode: 'audio', audioFormat: 'mp3' })
     });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (!r.ok) return null;
     const j = JSON.parse(await readTextLimited(r, 512 * 1024));
-    if (j && j.url) return j.url;
-    throw new Error('no cobalt url');
-  });
-
-  try { return await Promise.any(tasks); } catch (e) { return null; }
+    return (j && j.url) || null;
+  } catch (e) { return null; }
 }
 
 let ytDlpInitPromise = null;
@@ -1062,20 +1063,20 @@ async function resolveYoutubeAudioUrl(youtubeUrl) {
 
   const canonicalUrl = `https://www.youtube.com/watch?v=${vid}`;
 
-  // שלב 1: Cobalt קהילתי + Piped + Invidious במקביל (עוקפים חסימת IP של דאטה-סנטר!)
+  // שלב 1 (עיקרי): שירות fon-downloader הנפרד (yt-dlp + bgutil PO-Token)
   let audioUrl = null;
-  try {
-    audioUrl = await Promise.any([
-      resolveViaCobalt(canonicalUrl).then(u => { if (!u) throw new Error('null'); return u; }),
-      resolveViaPiped(vid).then(u => { if (!u) throw new Error('null'); return u; }),
-      resolveViaInvidious(vid).then(u => { if (!u) throw new Error('null'); return u; })
-    ]);
-  } catch (e) {}
+  if (getDownloaderBase()) {
+    const dl = await resolveViaFonDownloader(canonicalUrl, { mode: 'audio' });
+    if (dl && dl.streamUrl) audioUrl = dl.streamUrl;
+  }
 
-  // שלב 2: Innertube ישיר
+  // שלב 2: Cobalt פרטי אם הוגדר
+  if (!audioUrl && process.env.COBALT_API_URL) {
+    audioUrl = await resolveViaCobalt(canonicalUrl);
+  }
+
+  // שלב 3: Innertube + yt-dlp מקומי כגיבוי בלבד
   if (!audioUrl) audioUrl = await resolveViaInnertube(vid);
-
-  // שלב 3: yt-dlp כגיבוי
   if (!audioUrl) audioUrl = await resolveViaYtDlp(canonicalUrl);
 
   if (audioUrl) {
@@ -1743,7 +1744,15 @@ async function fetchShowEpisodes(feedUrl, limit = 15) {
     .map((it, pos) => ({ it, pos, ms: Date.parse(nodeText(it.pubDate || it.published) || '') || 0 }));
   if (list.every(x => x.ms)) list.sort((a, b) => b.ms - a.ms || a.pos - b.pos);
 
-  const episodes = [];
+  const isHourlyNewsFeed = /spreaker\.com\/show\/6095076|omny\.fm\/shows\/newsbulletin/i.test(rawUrl);
+  const parseItunesSec = v => {
+    const s = String(v || '').trim();
+    if (!s) return 0;
+    if (/^\d+$/.test(s)) return Number(s);
+    return parseDurationToSeconds(s);
+  };
+
+  let episodes = [];
   const headlines = [];
 
   for (let i = 0; i < list.length; i++) {
@@ -1753,19 +1762,26 @@ async function fetchShowEpisodes(feedUrl, limit = 15) {
     const summary = decodeBasicEntities(nodeText(it.description || it['itunes:summary'] || it.summary) || '').slice(0, 220);
     const guid = decodeBasicEntities(nodeText(it.guid) || it.id || title);
     const pubDate = formatDateHe(ms);
+    const durationSec = parseItunesSec(nodeText(it['itunes:duration']));
 
-    if (headlines.length < 10) headlines.push({ index: headlines.length + 1, title, summary, pubDate });
+    if (headlines.length < 10) headlines.push({ index: headlines.length + 1, title, summary, pubDate, durationSec });
 
     const encs = [].concat(it.enclosure || [], it['media:content'] || []);
     for (const enc of encs) {
       const u = decodeEntities((enc && (enc['@_url'] || enc.url)) || '');
       const tp = (enc && (enc['@_type'] || enc.type)) || '';
       if (u && isPlayableAudioUrl(u, tp)) {
-        episodes.push({ index: episodes.length + 1, guid: String(guid).slice(0, 120), title, summary, pubDate, publishedAt: ms, audioUrl: u });
+        episodes.push({ index: episodes.length + 1, guid: String(guid).slice(0, 120), title, summary, pubDate, publishedAt: ms, durationSec, audioUrl: u });
         break;
       }
     }
-    if (episodes.length >= limit) break;
+    if (episodes.length >= (isHourlyNewsFeed ? Math.max(limit, 10) : limit)) break;
+  }
+
+  if (isHourlyNewsFeed && episodes.length) {
+    const shortBulletins = episodes.filter(e => !e.durationSec || (e.durationSec >= 30 && e.durationSec <= 600));
+    if (shortBulletins.length) episodes = shortBulletins.slice(0, limit);
+    else episodes = episodes.slice(0, limit);
   }
 
   return { showTitle, episodes, headlines };
@@ -1797,6 +1813,13 @@ module.exports = {
   resolveYoutubeAudioUrl,
   resolveSoundCloudPermalink,
   searchYoutubeVideos,
+  checkFonDownloaderHealth,
+  resolveViaFonDownloader,
+  startFonDownloaderJob,
+  pollFonDownloaderJob,
+  getFonDownloaderPartUrl,
+  deleteFonDownloaderJob,
+  downloaderHeaders,
   isPlayableAudioUrl,
   safeFetch,
   readTextLimited,

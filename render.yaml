@@ -34,8 +34,12 @@ services:
         value: "1"
       - key: CHAT_EXT
         value: "5"
-      - key: BOOKMARKS_EXT
+      - key: WEATHER_EXT
         value: "6"
+      - key: FON_DOWNLOADER_URL
+        sync: false
+      - key: DOWNLOADER_SECRET
+        sync: false
       - key: LIVE_STREAM_EXT
         value: "7"
       - key: MEDIA_PLAYER_EXT

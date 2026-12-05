@@ -1,0 +1,5 @@
+node_modules/
+downloader/node_modules/
+.env
+*.log
+/tmp/
