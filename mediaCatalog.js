@@ -666,13 +666,18 @@ function extractVideosFromYtInitialData(data, limit = 12) {
         const durationText = (vr.lengthText && vr.lengthText.simpleText) || '';
         const durationSeconds = parseDurationToSeconds(durationText);
         if (title && !BLOCKED_CONTENT_RE.test(title) && !BLOCKED_CONTENT_RE.test(author)) {
+          const ytUrl = `https://www.youtube.com/watch?v=${vid}`;
           videos.push({
+            id: vid,
             videoId: vid,
             title,
             author,
+            channel: author,
+            duration: durationText,
             durationText,
             durationSeconds,
-            youtubeUrl: `https://www.youtube.com/watch?v=${vid}`
+            url: ytUrl,
+            youtubeUrl: ytUrl
           });
         }
       }
@@ -737,14 +742,20 @@ async function searchYoutubeVideos(query, limit = 10, minDurationSeconds = 0) {
           const durationSeconds = durMap[vid] || 0;
           if (!title || BLOCKED_CONTENT_RE.test(title) || BLOCKED_CONTENT_RE.test(author)) continue;
           if (minDurationSeconds > 0 && durationSeconds > 0 && durationSeconds < minDurationSeconds) continue;
+          const durTxt = formatDurationSeconds(durationSeconds);
+          const ytUrl = `https://www.youtube.com/watch?v=${vid}`;
           apiResults.push({
+            id: vid,
             videoId: vid,
             title,
             author,
-            durationText: formatDurationSeconds(durationSeconds),
+            channel: author,
+            duration: durTxt,
+            durationText: durTxt,
             durationSeconds,
             publishedAtMs: Date.parse(it.snippet.publishedAt || '') || 0,
-            youtubeUrl: `https://www.youtube.com/watch?v=${vid}`
+            url: ytUrl,
+            youtubeUrl: ytUrl
           });
           if (apiResults.length >= limit) break;
         }
@@ -890,26 +901,26 @@ async function resolveViaFonDownloader(youtubeUrl, { mode = 'audio', quality = '
   }
 }
 
-async function startFonDownloaderJob({ url, mode = 'audio', quality = '480', format = 'mp3', maxPartMb = 18, maxDurationSec = 0, title = '' }) {
+async function startFonDownloaderJob({ url, mode = 'audio', quality = '480', format = 'mp3', maxPartMb = 18, maxDurationSec = 0, title = '' }, timeoutMs = 25000) {
   const base = getDownloaderBase();
   if (!base) throw new Error('שירות ההורדות הנפרד (FON_DOWNLOADER_URL) לא מוגדר');
   const r = await safeFetch(`${base}/jobs`, {
     method: 'POST',
-    timeoutMs: 25000,
+    timeoutMs,
     headers: downloaderHeaders(true),
     body: JSON.stringify({ url, mode, quality, format, maxPartMb, maxDurationSec, title })
   });
   const txt = await readTextLimited(r, 256 * 1024);
   const j = JSON.parse(txt || '{}');
   if (!r.ok || !j.ok || !j.jobId) throw new Error(j.error || `HTTP ${r.status}`);
-  return j.jobId;
+  return { ok: true, jobId: j.jobId };
 }
 
-async function pollFonDownloaderJob(jobId) {
+async function pollFonDownloaderJob(jobId, timeoutMs = 12000) {
   const base = getDownloaderBase();
   if (!base) throw new Error('FON_DOWNLOADER_URL not set');
   const r = await safeFetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
-    timeoutMs: 12000,
+    timeoutMs,
     headers: downloaderHeaders(false)
   });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -923,8 +934,8 @@ function getFonDownloaderPartUrl(jobId, partIndex) {
 
 function deleteFonDownloaderJob(jobId) {
   const base = getDownloaderBase();
-  if (!base || !jobId) return;
-  safeFetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
+  if (!base || !jobId) return Promise.resolve();
+  return safeFetch(`${base}/jobs/${encodeURIComponent(jobId)}`, {
     method: 'DELETE',
     timeoutMs: 8000,
     headers: downloaderHeaders(false)

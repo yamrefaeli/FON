@@ -3,7 +3,7 @@ const { XMLParser } = require('fast-xml-parser');
 const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', processEntities: false });
 
 const PRESET_CITIES = [
-  { key: '1', name: 'מודיעין עילית', lat: 31.92515, lon: 35.05310 },
+  { key: '1', name: 'מודיעין עילית', lat: 31.925272, lon: 35.053242 },
   { key: '2', name: 'ירושלים', lat: 31.7683, lon: 35.2137 },
   { key: '3', name: 'תל אביב', lat: 32.0853, lon: 34.7818 },
   { key: '4', name: 'חיפה', lat: 32.7940, lon: 34.9896 },
@@ -758,6 +758,42 @@ function buildImsOfficialSpeech(data) {
   return lines.join(' ');
 }
 
+function buildOfficialPrimarySpeech(data) {
+  const c = data.current || {};
+  const lines = [`תחזית מזג האוויר הרשמית מהשירות המטאורולוגי הישראלי, עבור ${data.place}.`];
+
+  let curLine = `כעת ב${data.place}: ${c.conditionHe || ''}, ${c.tempC} מעלות`;
+  if (Number.isFinite(c.feelsLikeC) && Number.isFinite(c.tempC) && Math.abs(c.feelsLikeC - c.tempC) >= 2) {
+    curLine += ` (מורגש כמו ${c.feelsLikeC})`;
+  }
+  curLine += `, לחות ${c.humidity} אחוז, רוח ${c.windDirHe ? c.windDirHe + ' ' : ''}${c.windKmh} קמ"ש.`;
+  lines.push(curLine);
+
+  const imsEntries = Object.entries(data.imsCountryDays || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  if (imsEntries.length) {
+    const dayByDate = {};
+    for (const d of (data.forecast || [])) dayByDate[d.date] = d;
+    lines.push('פירוט התחזית הרשמית לימים הקרובים:');
+    for (let i = 0; i < Math.min(5, imsEntries.length); i++) {
+      const [dt, txt] = imsEntries[i];
+      const matched = dayByDate[dt];
+      const lbl = matched || dateLabelParts(dt, i === 0 ? 0 : (i === 1 ? 1 : -1));
+      const cleanTxt = String(txt || '').trim().replace(/\.$/, '');
+      let part = `${lbl.weekdayHe || lbl.rawWeekdayHe || dt}, ${lbl.dateHe || ''}: ${cleanTxt}.`.replace(/\s+/g, ' ');
+      if (matched && Number.isFinite(matched.minC) && Number.isFinite(matched.maxC)) {
+        part += ` טמפרטורות ב${data.place}: מ-${matched.minC} עד ${matched.maxC} מעלות.`;
+      }
+      lines.push(part);
+    }
+  } else {
+    lines.push('הטקסט הרשמי של השירות המטאורולוגי לא זמין זמנית, להלן עיקרי התחזית המטאורולוגית לימים הקרובים:');
+    for (const day of (data.forecast || []).slice(0, 4)) {
+      lines.push(describeDayCompactFull(day));
+    }
+  }
+  return lines.join(' ');
+}
+
 function buildWeatherEmailMarkdown(data) {
   const c = data.current;
   const lines = [
@@ -800,5 +836,6 @@ module.exports = {
   buildSecondWeekSpeech,
   buildSingleDayDetailedSpeech,
   buildImsOfficialSpeech,
+  buildOfficialPrimarySpeech,
   buildWeatherEmailMarkdown
 };

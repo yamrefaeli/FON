@@ -984,15 +984,19 @@ const BASE_RULES = [
 ].join('\n');
 
 const GROUP_RULES = {
-  transit: 'תחבורה: לכל מסלול הגעה רק google_maps_route. בלי הקדמות — פתחי ישר ב"המסלול המהיר ביותר:" והקריאי את recommended_spoken_response כלשונו.',
+  transit: [
+    'תחבורה:',
+    '- לכל מסלול הגעה (כתובות, "בית" שמוגדר קבוע כתחנת הבעל שם טוב 61518 חפציבה מודיעין עילית, או מספרי תחנות 4-5 ספרות ב-origin_stop_code ו-destination_stop_code): google_maps_route. בלי הקדמות — הקריאי את recommended_spoken_response כלשונו.',
+    '- לבדיקת פרטי תחנה וזמן אמת SIRI (מתי מגיע האוטובוס הבא לתחנה מסוימת לפי מספר תחנה): bus_stop_info.'
+  ].join('\n'),
   media: [
     'מדיה וכלים נוספים:',
     '- שיר או זמר: find_songs, עם שם הזמר וכתיבים חלופיים בעברית ובאנגלית. משמיעים רק item_id שחזר מכלי.',
-    '- יוטיוב: youtube_search מוצא סרטונים עם item_id שאפשר גם להשמיע (play_media_item) וגם להוריד ולשלוח למייל (email_media). שאלי את המתקשר אם לשלוח כאודיו MP3 או כווידאו MP4 ובאיזו איכות (360p, 480p, 720p, 1080p); קבצים מעל 24 מ"ב מתפצלים אוטומטית למספר מיילים מסודרים.',
+    '- יוטיוב: youtube_search מוצא סרטונים עם item_id שאפשר גם להשמיע (play_media_item) וגם להוריד ולשלוח למייל (email_media). שאלי את המתקשר אם לשלוח כאודיו MP3 או כווידאו MP4 ובאיזו איכות (360p, 480p, 720p, 1080p); קבצים מעל 24 מ"ב מתפצלים אוטומטית למספר מיילים מסודרים. אם המתקשר ביקש גם להשמיע וגם לשלוח למייל, קראי ל-email_media באותו שלב או לפני play_media_item (כי השמעה מעבירה לנגן מיד בסיום הצעד).',
     '- אם status הוא not_found: אמרי שלא נמצא שיר מלא להורדה ואילו מקורות נבדקו. אם יש commercial_releases, אמרי את שם היציאה ותאריכה. הציעי מעקב עם צנתוק (follow_artist).',
     '- "חדש" נקבע רק לפי תאריך הפרסום שחזר; אמרי את התאריך.',
     '- פודקאסט, שיעור או רדיו: browse_podcasts ואז play_media_item. "הפרק הבא" או "להמשיך": episode.',
-    '- תחזית מזג אוויר: get_weather נותן תחזית מלאה לשבוע או שבועיים (1 עד 14 יום, ברירת מחדל 7), וכן קיימת שלוחת מזג האוויר המלאה במקש 6.',
+    '- תחזית מזג אוויר: get_weather נותן תחזית רשמית מהשירות המטאורולוגי וכן תחזית מפורטת לשבוע או שבועיים (1 עד 14 יום, ברירת מחדל 7), וכן קיימת שלוחת מזג האוויר המלאה במקש 6.',
     '- צנתוקים בחינם: אם המתקשר מבקש להירשם לצנתוקים או לקבל התרעה חינמית, הפעילי register_tzintuk או הפני לשלוחה 5 ואז 8.'
   ].join('\n'),
   production: [
@@ -1042,6 +1046,10 @@ function buildTurnContext(s, groups) {
       const eps = Object.values(mem.episodeProgress || {}).slice(-5);
       if (eps.length) parts.push('פרקים אחרונים שנשמעו: ' + eps.map(v => `${v.showName}: "${clip(v.lastEpisodeTitle, 50)}"`).join(' | ') + '.');
     }
+  }
+  const hasCustomHome = !!(mem && mem.savedPlaces && Object.keys(mem.savedPlaces).some(k => /^(?:ה)?בית$/i.test(k.trim())));
+  if (groups.has('transit') && !hasCustomHome) {
+    parts.push(`כתובת ברירת מחדל לבית: ${DEFAULT_HOME_PLACE.name}.`);
   }
   const wm = s.workingMemory || {};
   if (groups.has('transit') && wm.lastRoutes && wm.lastRoutes.length) {
@@ -1448,7 +1456,7 @@ function finalizeTopRoutes(builtRoutes, originClean, destClean) {
 }
 
 // סעיף 4: פתיחה חדה וישירה ב-"המסלול המהיר ביותר:" ללא הקדמות מיותרות!
-function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix) {
+function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix, liveNote = '') {
   if (!routes.length) return '';
   const parts = [];
   if (notePrefix) parts.push(notePrefix);
@@ -1456,6 +1464,7 @@ function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix) {
   for (let i = 1; i < routes.length; i++) {
     parts.push(routes[i].shortSummary);
   }
+  if (liveNote) parts.push(liveNote);
   const tail = routes.length > 1
     ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, למייל 4, להליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`
     : `לשליחה למייל הקש 4, להרחבה והליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`;
@@ -1463,12 +1472,13 @@ function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix) {
   return parts.join(' ');
 }
 
-function buildTransitEmailBody(routes, originClean, destClean) {
+function buildTransitEmailBody(routes, originClean, destClean, liveNote = '') {
   const lines = [
     `# מסלולי תחבורה ציבורית: מ-${originClean} אל ${destClean}`,
     `הופק ב-${nowIsraelInfo().humanHe}`,
+    liveNote ? `- **${liveNote}**` : '',
     '---'
-  ];
+  ].filter(Boolean);
   for (const r of routes) {
     lines.push(`## חלופה ${r.option}: ${r.lines} (סה"כ ${r.duration} | יציאה: ${r.departure || '-'} | הגעה: ${r.arrival || '-'})`);
     lines.push(r.fullText);
@@ -1479,7 +1489,7 @@ function buildTransitEmailBody(routes, originClean, destClean) {
 }
 
 // ============================================================================
-// כלים 1–2: Google Places + Google Maps Routes v2
+// כלים 1–2ב: Google Places + Google Maps Routes v2 + זיהוי מספרי תחנות וזמן אמת SIRI
 // ============================================================================
 const PLACES_DECL = {
   name: 'google_places_search',
@@ -1529,20 +1539,204 @@ async function runGooglePlacesSearch(args, s, deadline) {
   return { status: 'ok', count: places.length, places };
 }
 
-const MAPS_DECL = {
-  name: 'google_maps_route',
-  description: 'REQUIRED for all Israeli public transit, bus, train, light rail, walking, and driving routes.',
+const DEFAULT_HOME_PLACE = {
+  stopCode: '61518',
+  name: 'תחנת הבעל שם טוב 61518, חפציבה, מודיעין עילית',
+  lat: 31.925272,
+  lon: 35.053242,
+  spec: '@31.925272,35.053242|תחנת הבעל שם טוב 61518, חפציבה, מודיעין עילית'
+};
+
+const busStopCache = new Map();
+
+function extractIsraeliStopCode(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return '';
+  if (s.includes(DEFAULT_HOME_PLACE.stopCode) || /@31\.925272,35\.053242/.test(s)) return DEFAULT_HOME_PLACE.stopCode;
+  if (/^\d{4,5}$/.test(s)) return s;
+  const m = /(?:תחנ(?:ה|ת)?(?:\s+(?:אוטובוס|מוצא|יעד|מספר|מס['״]?|קוד))?|מק["״]?ט(?:\s+תחנה)?|מספר\s+תחנה|מס['״]?\s*תחנה|קוד\s+תחנה|stop\s*#?)\s*[:#-]?\s*(\d{4,5})\b/i.exec(s);
+  return m ? m[1] : '';
+}
+
+async function resolveIsraeliBusStop(stopCodeOrText, deadline) {
+  const code = /^\d{4,5}$/.test(String(stopCodeOrText || '').trim())
+    ? String(stopCodeOrText).trim()
+    : extractIsraeliStopCode(stopCodeOrText);
+  if (!code) return null;
+
+  if (code === DEFAULT_HOME_PLACE.stopCode) {
+    return {
+      code: '61518',
+      name: 'בעל שם טוב',
+      city: 'מודיעין עילית',
+      lat: 31.925272,
+      lon: 35.053242,
+      label: 'תחנה 61518 - בעל שם טוב, מודיעין עילית',
+      spec: { location: { latLng: { latitude: 31.925272, longitude: 35.053242 } } }
+    };
+  }
+
+  const cached = busStopCache.get(code);
+  if (cached && Date.now() - cached.at < 24 * 3600000) return cached.data;
+
+  try {
+    const r = await http(`https://open-bus-stride-api.hasadna.org.il/gtfs_stops/list?code=${encodeURIComponent(code)}&limit=5`, {
+      headers: { 'User-Agent': CRAWLER_UA, 'Accept': 'application/json' }
+    }, 6500, deadline);
+    if (r.ok) {
+      const rows = await r.json().catch(() => []);
+      const hit = Array.isArray(rows)
+        ? (rows.find(x => String(x.code) === code && Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon)))
+           || rows.find(x => Number.isFinite(Number(x.lat)) && Number.isFinite(Number(x.lon))))
+        : null;
+      if (hit) {
+        const name = cleanTransitHe(hit.name || `תחנה ${code}`);
+        const city = cleanTransitHe(hit.city || '');
+        const lat = Number(hit.lat);
+        const lon = Number(hit.lon);
+        const stopObj = {
+          code,
+          name,
+          city,
+          lat,
+          lon,
+          label: `תחנה ${code} - ${name}${city ? ', ' + city : ''}`,
+          spec: { location: { latLng: { latitude: lat, longitude: lon } } }
+        };
+        busStopCache.set(code, { at: Date.now(), data: stopObj });
+        while (busStopCache.size > 200) busStopCache.delete(busStopCache.keys().next().value);
+        return stopObj;
+      }
+    }
+  } catch (e) {
+    if (isBudget(e)) throw e;
+  }
+
+  if (MAPS_KEY) {
+    try {
+      const places = await queryGooglePlacesIL(`תחנת אוטובוס ${code} ישראל`, 1, deadline);
+      if (places && places[0] && places[0].placeId) {
+        const stopObj = {
+          code,
+          name: places[0].name || `תחנה ${code}`,
+          city: places[0].address || '',
+          lat: null,
+          lon: null,
+          label: `תחנה ${code} - ${places[0].name || places[0].address || ''}`.trim(),
+          spec: { placeId: places[0].placeId }
+        };
+        busStopCache.set(code, { at: Date.now(), data: stopObj });
+        while (busStopCache.size > 200) busStopCache.delete(busStopCache.keys().next().value);
+        return stopObj;
+      }
+    } catch (e) {
+      if (isBudget(e)) throw e;
+    }
+  }
+  return null;
+}
+
+async function fetchLiveStopArrivals(stopCode, timeoutMs = 4500) {
+  const code = String(stopCode || '').replace(/\D/g, '');
+  if (!code) return null;
+  try {
+    const r = await fetch(`https://curlbus.app/${encodeURIComponent(code)}`, {
+      headers: { 'Accept': 'application/json', 'User-Agent': CRAWLER_UA },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    if (!j || !j.visits) return null;
+    const rawList = Array.isArray(j.visits[code])
+      ? j.visits[code]
+      : Object.values(j.visits).flat().filter(Boolean);
+    const now = Date.now();
+    const arrivals = rawList
+      .map(v => {
+        const line = String(v.line_name || (v.static_info && v.static_info.route && v.static_info.route.short_name) || v.route_short_name || '').trim();
+        const etaMs = Date.parse(v.eta || v.expected_arrival || '');
+        if (!line || !Number.isFinite(etaMs) || etaMs < now - 60000) return null;
+        const minutes = Math.max(0, Math.round((etaMs - now) / 60000));
+        return {
+          line,
+          eta: fmtTimeIL(etaMs),
+          etaMs,
+          minutes,
+          operator: cleanAgencyName(v.operator_name || '')
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.etaMs - b.etaMs)
+      .slice(0, 6);
+
+    if (!arrivals.length) return null;
+    const topStr = arrivals.slice(0, 4).map(a =>
+      `קו ${a.line} ${a.minutes <= 1 ? 'עכשיו או בעוד דקה' : `בעוד ${a.minutes} דקות`} (${a.eta})`
+    ).join(', ');
+    return {
+      stopCode: code,
+      arrivals: arrivals.map(({ etaMs, ...rest }) => rest),
+      summaryHe: `זמן אמת בתחנה ${code}: ${topStr}.`
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+const BUS_STOP_DECL = {
+  name: 'bus_stop_info',
+  description: 'Look up an Israeli public transit bus stop by its 4-5 digit stop code (מספר תחנה / מק"ט תחנה) to get its exact stop name, city, and LIVE real-time SIRI next bus arrivals.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming origin & destination, e.g. "מחפשת לך נסיעה מרבי עקיבא בבני ברק לכותל המערבי בגוגל מפות"' },
-      origin: { type: 'STRING', description: 'Starting address/station/landmark with city in Israel' },
-      destination: { type: 'STRING', description: 'Destination address/station/landmark with city in Israel' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming the stop code, e.g. "בודקת זמן אמת ופרטים עבור תחנה 61518"' },
+      stop_code: { type: 'STRING', description: '4 or 5 digit Israeli bus stop code (e.g. "61518" or "3014"). Use "61518" if asking about the Home station.' }
+    },
+    required: ['action_announcement', 'stop_code']
+  }
+};
+
+async function runBusStopInfo(args, s, deadline) {
+  const raw = String(args.stop_code || '').trim();
+  const code = /בית/i.test(raw) ? DEFAULT_HOME_PLACE.stopCode : raw.replace(/\D/g, '');
+  if (!code || code.length < 4 || code.length > 5) {
+    return { error: 'יש לציין מספר תחנה חוקי של 4 או 5 ספרות (למשל 61518).' };
+  }
+  const [stop, live] = await Promise.all([
+    resolveIsraeliBusStop(code, deadline),
+    fetchLiveStopArrivals(code, 5000)
+  ]);
+  if (!stop && !live) {
+    return { status: 'not_found', error: `לא נמצאה תחנת אוטובוס ישראלית מספר ${code}.` };
+  }
+  const stopLabel = stop ? stop.label : `תחנה ${code}`;
+  const livePart = live && live.summaryHe
+    ? live.summaryHe
+    : 'כרגע אין אוטובוסים קרובים המדווחים בזמן אמת לתחנה זו.';
+  return {
+    status: 'ok',
+    stop: stop || { code, label: stopLabel },
+    live_arrivals: live ? live.arrivals : [],
+    recommended_spoken_response: `${stopLabel}. ${livePart}`
+  };
+}
+
+const MAPS_DECL = {
+  name: 'google_maps_route',
+  description: 'REQUIRED for all Israeli public transit, bus, train, light rail, walking, and driving routes. Supports street addresses, landmarks, saved place "בית" (default: תחנת הבעל שם טוב 61518 חפציבה מודיעין עילית), AND 4-5 digit Israeli bus stop codes via origin_stop_code / destination_stop_code or inside origin / destination.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming origin & destination, e.g. "מחפשת לך נסיעה מתחנה 61518 לתחנה 3014"' },
+      origin: { type: 'STRING', description: 'Starting address, station, "בית", or 4-5 digit stop code in Israel' },
+      destination: { type: 'STRING', description: 'Destination address, station, "בית", or 4-5 digit stop code in Israel' },
+      origin_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli origin bus stop code (מספר תחנת מוצא), e.g. "61518"' },
+      destination_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli destination bus stop code (מספר תחנת יעד), e.g. "3014"' },
       mode: { type: 'STRING', description: '"transit" (default), "walking", or "driving"' },
       departure_time: { type: 'STRING', description: 'Optional: "now", "HH:MM", "+30m", or ISO-8601' },
       arrival_time: { type: 'STRING', description: 'Optional (transit): desired arrival time in "HH:MM" or ISO-8601' }
     },
-    required: ['action_announcement', 'origin', 'destination']
+    required: ['action_announcement']
   }
 };
 
@@ -1570,12 +1764,17 @@ async function computeRoutesV2Call(originSpec, destSpec, travelMode, depIso, arr
 
 function resolveSavedPlaceText(raw, mem) {
   const txt = String(raw || '').trim();
-  if (!txt || !mem || !mem.savedPlaces) return txt;
+  if (!txt) return txt;
   const stripped = txt.replace(/^(?:מה|מ|ל|אל|ה)\s*/i, '').replace(/\s+שלי$/i, '').trim().toLowerCase();
-  for (const [label, addr] of Object.entries(mem.savedPlaces)) {
-    const l = label.trim().toLowerCase();
-    const lStrip = l.replace(/^ה/, '');
-    if (l === txt.toLowerCase() || l === stripped || lStrip === stripped) return addr;
+  if (mem && mem.savedPlaces) {
+    for (const [label, addr] of Object.entries(mem.savedPlaces)) {
+      const l = label.trim().toLowerCase();
+      const lStrip = l.replace(/^ה/, '');
+      if (l === txt.toLowerCase() || l === stripped || lStrip === stripped) return addr;
+    }
+  }
+  if (/^(?:מה|מ|ל|אל|ה)?בית(?:ה| שלי)?$/i.test(txt) || stripped === 'בית' || stripped === 'ביתה') {
+    return DEFAULT_HOME_PLACE.spec;
   }
   return txt;
 }
@@ -1593,8 +1792,14 @@ async function runGoogleMapsRoute(args, s, deadline) {
   if (!MAPS_KEY) return { error: 'GOOGLE_MAPS_API_KEY is not configured' };
   const mem = s && s.callerMem;
   let modeInput = String(args.mode || 'transit').toLowerCase();
-  let originRaw = String(args.origin || '').trim();
-  let destRaw = String(args.destination || '').trim();
+  const originStopArg = String(args.origin_stop_code || '').replace(/\D/g, '');
+  const destStopArg = String(args.destination_stop_code || '').replace(/\D/g, '');
+  let originRaw = String(args.origin || originStopArg || '').trim();
+  let destRaw = String(args.destination || destStopArg || '').trim();
+
+  if (!originRaw || !destRaw) {
+    return { error: 'יש לציין נקודת מוצא או מספר תחנת מוצא, וכן יעד או מספר תחנת יעד.' };
+  }
 
   // תמיכה בטעינת מסלול שמור לפי שם אם נשלח ב-origin או כבקשת מסלול שמור
   if (mem && Array.isArray(mem.savedRoutes) && mem.savedRoutes.length) {
@@ -1612,31 +1817,57 @@ async function runGoogleMapsRoute(args, s, deadline) {
   originRaw = resolveSavedPlaceText(originRaw, mem);
   destRaw = resolveSavedPlaceText(destRaw, mem);
 
+  const oCode = originStopArg || extractIsraeliStopCode(originRaw);
+  const dCode = destStopArg || extractIsraeliStopCode(destRaw);
+  const [originStop, destStop] = await Promise.all([
+    oCode ? resolveIsraeliBusStop(oCode, deadline) : null,
+    dCode ? resolveIsraeliBusStop(dCode, deadline) : null
+  ]);
+  if (oCode && /^\d{4,5}$/.test(originStopArg || originRaw) && !originStop) {
+    return { error: `לא נמצאה תחנת אוטובוס ישראלית עם מספר ${oCode}.` };
+  }
+  if (dCode && /^\d{4,5}$/.test(destStopArg || destRaw) && !destStop) {
+    return { error: `לא נמצאה תחנת אוטובוס ישראלית עם מספר ${dCode}.` };
+  }
+
   const originGps = parseGpsPlaceSpec(originRaw);
   const destGps = parseGpsPlaceSpec(destRaw);
-  const originInitSpec = originGps ? originGps.spec : { address: originRaw };
-  const destInitSpec = destGps ? destGps.spec : { address: destRaw };
+  const originInitSpec = originStop ? originStop.spec : (originGps ? originGps.spec : { address: originRaw });
+  const destInitSpec = destStop ? destStop.spec : (destGps ? destGps.spec : { address: destRaw });
 
   const modeMap = { transit: 'TRANSIT', walking: 'WALK', driving: 'DRIVE', bicycling: 'BICYCLE' };
   const travelMode = modeMap[modeInput] || 'TRANSIT';
-  let originClean = cleanTransitHe(originGps ? originGps.label : originRaw);
-  let destClean = cleanTransitHe(destGps ? destGps.label : destRaw);
+  let originClean = cleanTransitHe(originStop ? originStop.label : (originGps ? originGps.label : originRaw));
+  let destClean = cleanTransitHe(destStop ? destStop.label : (destGps ? destGps.label : destRaw));
   const depIso = parseIsraelTimeInput(args.departure_time);
   const arrIso = parseIsraelTimeInput(args.arrival_time);
 
   let notePrefix = '';
-  let v2 = await computeRoutesV2Call(originInitSpec, destInitSpec, travelMode, depIso, arrIso, deadline);
+  if (originStop || destStop) {
+    const oPart = originStop ? `מתחנה ${originStop.code} (${originStop.name})` : `מ-${originClean}`;
+    const dPart = destStop ? `אל תחנה ${destStop.code} (${destStop.name})` : `אל ${destClean}`;
+    notePrefix = `${oPart} ${dPart}.`;
+  }
 
-  if ((!v2.routes || !v2.routes.length) && MAPS_KEY && (!originGps || !destGps)) {
+  const liveSiriPromise = (originStop && travelMode === 'TRANSIT' && !depIso && !arrIso)
+    ? fetchLiveStopArrivals(originStop.code, 4200).catch(() => null)
+    : Promise.resolve(null);
+
+  let [v2, liveSiri] = await Promise.all([
+    computeRoutesV2Call(originInitSpec, destInitSpec, travelMode, depIso, arrIso, deadline),
+    liveSiriPromise
+  ]);
+
+  if ((!v2.routes || !v2.routes.length) && MAPS_KEY && (!(originStop || originGps) || !(destStop || destGps))) {
     const [oPlaces, dPlaces] = await Promise.all([
-      originGps ? Promise.resolve([]) : queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
-      destGps ? Promise.resolve([]) : queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
+      (originStop || originGps) ? Promise.resolve([]) : queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
+      (destStop || destGps) ? Promise.resolve([]) : queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
     ]);
     if (oPlaces.length || dPlaces.length) {
-      const oSpec = originGps ? originGps.spec : (oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw });
-      const dSpec = destGps ? destGps.spec : (dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw });
-      if (oPlaces[0] && oPlaces[0].name) originClean = oPlaces[0].name;
-      if (dPlaces[0] && dPlaces[0].name) destClean = dPlaces[0].name;
+      const oSpec = originStop ? originStop.spec : (originGps ? originGps.spec : (oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw }));
+      const dSpec = destStop ? destStop.spec : (destGps ? destGps.spec : (dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw }));
+      if (!originStop && oPlaces[0] && oPlaces[0].name) originClean = oPlaces[0].name;
+      if (!destStop && dPlaces[0] && dPlaces[0].name) destClean = dPlaces[0].name;
       v2 = await computeRoutesV2Call(oSpec, dSpec, travelMode, depIso, arrIso, deadline);
     }
   }
@@ -1645,7 +1876,7 @@ async function runGoogleMapsRoute(args, s, deadline) {
     const morningTry = await computeRoutesV2Call(originInitSpec, destInitSpec, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
     if (morningTry.routes && morningTry.routes.length) {
       v2 = morningTry;
-      notePrefix = 'כעת אין אוטובוסים פעילים, בבוקר הקרוב:';
+      notePrefix = `${notePrefix ? notePrefix + ' ' : ''}כעת אין אוטובוסים פעילים, בבוקר הקרוב:`;
     }
   }
 
@@ -1659,14 +1890,20 @@ async function runGoogleMapsRoute(args, s, deadline) {
 
   const built = v2.routes.map(rt => buildPolishedRouteV2(rt, originClean, destClean));
   const polished = finalizeTopRoutes(built, originClean, destClean);
-  const overviewSpeech = buildInitialTransitSpeech(polished, originClean, destClean, notePrefix);
+  const liveNote = liveSiri && liveSiri.summaryHe ? liveSiri.summaryHe : '';
+  const overviewSpeech = buildInitialTransitSpeech(polished, originClean, destClean, notePrefix, liveNote);
 
   if (s) {
     s.routeObjects = polished;
     s.routeAlternatives = polished.map(x => x.fullText);
     s.routeOverviewSpeech = overviewSpeech;
-    s.routeEmailBody = buildTransitEmailBody(polished, originClean, destClean);
-    s.routeQueryMeta = { origin: originRaw, destination: destRaw, mode: args.mode || 'transit', baseDepMs: polished[0].firstDepMs || Date.now() };
+    s.routeEmailBody = buildTransitEmailBody(polished, originClean, destClean, liveNote);
+    s.routeQueryMeta = {
+      origin: originStop ? originStop.code : originRaw,
+      destination: destStop ? destStop.code : destRaw,
+      mode: args.mode || 'transit',
+      baseDepMs: polished[0].firstDepMs || Date.now()
+    };
     s.routeAudioCache = {};
     s.selectedRouteIdx = 0;
     s.awaitingRouteChoice = true;
@@ -1676,8 +1913,11 @@ async function runGoogleMapsRoute(args, s, deadline) {
 
   return {
     status: 'ok',
+    origin_stop: originStop || null,
+    destination_stop: destStop || null,
+    live_arrivals: liveSiri ? liveSiri.arrivals : [],
     recommended_spoken_response: overviewSpeech,
-    instruction_to_model: 'Output recommended_spoken_response directly starting immediately with "המסלול המהיר ביותר:" with ZERO preamble or extra introduction!'
+    instruction_to_model: 'Output recommended_spoken_response directly with ZERO preamble or extra introduction!'
   };
 }
 
@@ -2574,6 +2814,7 @@ async function runGetWeather(args, s, deadline) {
         tip: d.tipHe || ''
       })),
       ims_country_days: data.imsCountryDays || {},
+      official_primary_speech: weatherModule.buildOfficialPrimarySpeech(data),
       weekly_speech: weatherModule.buildWeeklyForecastSpeech(data),
       hourly_today_tomorrow: weatherModule.buildTodayTomorrowHourlySpeech(data),
       ...(days > 7 ? { week2_speech: weatherModule.buildSecondWeekSpeech(data) } : {})
@@ -2642,15 +2883,17 @@ async function runYoutubeSearch(args, s, deadline) {
   if (!rawResults.length) return { status: 'not_found' };
 
   const items = rawResults.map(v => {
-    const vid = v.id || ((/(?:v=|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(v.url || '') || [])[1]) || crypto.randomBytes(4).toString('hex');
+    const rawUrl = v.youtubeUrl || v.url || (v.videoId || v.id ? `https://www.youtube.com/watch?v=${v.videoId || v.id}` : '');
+    const vid = v.videoId || v.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(rawUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+    const finalUrl = rawUrl || `https://www.youtube.com/watch?v=${vid}`;
     return {
       id: `yt_${vid}`,
       type: 'youtube',
       title: v.title || 'סרטון מיוטיוב',
-      youtubeUrl: v.url,
-      pageUrl: v.url,
+      youtubeUrl: finalUrl,
+      pageUrl: finalUrl,
       audioUrl: '',
-      source: v.channel || 'YouTube',
+      source: v.channel || v.author || 'YouTube',
       publishedHe: v.published || '',
       downloadAllowed: true
     };
@@ -2660,10 +2903,10 @@ async function runYoutubeSearch(args, s, deadline) {
   const results = rawResults.map((v, i) => ({
     item_id: items[i].id,
     title: v.title,
-    channel: v.channel || '',
+    channel: v.channel || v.author || '',
     published: v.published || '',
-    duration: v.duration || '',
-    url: v.url
+    duration: v.duration || v.durationText || '',
+    url: items[i].youtubeUrl
   }));
   return {
     status: 'ok',
@@ -2822,15 +3065,17 @@ async function runFindSongs(args, s, deadline) {
   }
 
   const ytItems = (youtube || []).map(v => {
-    const vid = v.id || ((/(?:v=|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(v.url || '') || [])[1]) || crypto.randomBytes(4).toString('hex');
+    const rawUrl = v.youtubeUrl || v.url || (v.videoId || v.id ? `https://www.youtube.com/watch?v=${v.videoId || v.id}` : '');
+    const vid = v.videoId || v.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(rawUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+    const finalUrl = rawUrl || `https://www.youtube.com/watch?v=${vid}`;
     return {
       id: `yt_${vid}`,
       type: 'youtube',
       title: v.title || 'תוצאה מיוטיוב',
-      youtubeUrl: v.url,
-      pageUrl: v.url,
+      youtubeUrl: finalUrl,
+      pageUrl: finalUrl,
       audioUrl: '',
-      source: v.channel || 'YouTube',
+      source: v.channel || v.author || 'YouTube',
       publishedHe: v.published || '',
       downloadAllowed: true
     };
@@ -2848,7 +3093,7 @@ async function runFindSongs(args, s, deadline) {
     item_id: x.id,
     title: x.title,
     channel: x.source,
-    duration: (youtube[idx] && youtube[idx].duration) || '',
+    duration: (youtube[idx] && (youtube[idx].duration || youtube[idx].durationText)) || '',
     url: x.youtubeUrl
   }));
   s.workingMemory = s.workingMemory || {};
@@ -3092,7 +3337,8 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
         maxDurationSec: item.maxDurationSec || 0,
         title: item.title || 'audio'
       }, Math.min(25000, Math.max(8000, deadline - Date.now())));
-      dlJobId = started.jobId;
+      dlJobId = typeof started === 'string' ? started : (started && started.jobId);
+      if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
       let st = null;
       while (Date.now() < deadline - 6000) {
         await sleep(2000);
@@ -3104,7 +3350,7 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
         throw new Error('חרג מזמן ההמתנה בהורדת השמע מיוטיוב');
       }
       const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, st.parts[0].index), {
-        headers: downloaderHeaders(),
+        headers: downloaderHeaders(false),
         timeoutMs: Math.max(12000, deadline - Date.now())
       });
       if (!rPart.ok) throw new Error(`שגיאה במשיכת השמע (${rPart.status})`);
@@ -3117,7 +3363,7 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
       if (isBudget(e) || e instanceof UserError) throw e;
       lastErr = e;
     } finally {
-      if (dlJobId) deleteFonDownloaderJob(dlJobId).catch(() => {});
+      if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
     }
   }
 
@@ -3391,14 +3637,17 @@ async function runEmailMedia(args, sOrTurn, deadline) {
       const ytHits = await searchYoutubeVideos(query, 3);
       if (ytHits && ytHits.length) {
         const hit = ytHits[0];
+        const hitUrl = hit.youtubeUrl || hit.url || '';
+        const hitVid = hit.videoId || hit.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(hitUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+        const resolvedUrl = hitUrl || `https://www.youtube.com/watch?v=${hitVid}`;
         item = {
-          id: `yt_${hit.id}`,
+          id: `yt_${hitVid}`,
           type: 'youtube',
           title: clip(hit.title || query, 90),
-          youtubeUrl: hit.url,
-          pageUrl: hit.url,
+          youtubeUrl: resolvedUrl,
+          pageUrl: resolvedUrl,
           audioUrl: '',
-          source: 'YouTube',
+          source: hit.channel || hit.author || 'YouTube',
           downloadAllowed: true
         };
         rememberFoundItems(sOrTurn, [item]);
@@ -3460,7 +3709,8 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         maxPartMb,
         title: item.title || 'media'
       }, 25000);
-      dlJobId = started.jobId;
+      dlJobId = typeof started === 'string' ? started : (started && started.jobId);
+      if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
 
       let status = null;
       let lastPctMilestone = 0;
@@ -3506,7 +3756,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           { force: i === 0 }
         );
         const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, p.index), {
-          headers: downloaderHeaders(),
+          headers: downloaderHeaders(false),
           timeoutMs: 65000
         });
         if (!rPart.ok) throw new Error(`שגיאה בקריאת חלק ${i + 1} משירות ההורדות (${rPart.status})`);
@@ -3539,7 +3789,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         duration_sec: status.durationSec || 0
       };
     } finally {
-      if (dlJobId) deleteFonDownloaderJob(dlJobId).catch(() => {});
+      if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
     }
   }
 
@@ -3904,7 +4154,7 @@ const REGISTER_TZINTUK_DECL = {
 };
 
 const GROUP_PATTERNS = {
-  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)/,
+  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/,
   media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|מועדפים|סימני|מעקב|תעקוב|יוטיוב|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול/,
   production: /מייל|דוא"?ל|תשלח|שלח|וורד|מסמך|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר אינטרנט|תמונ|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|חשב|תכתוב|כתוב לי|לכתוב|סכם|ברקע|צנתוק|תבנה|לבנות|יוטיוב/i
 };
@@ -3918,7 +4168,10 @@ function routeGroups(text, sticky) {
 
 function declsForGroups(groups, opts = {}) {
   const decls = [PARALLEL_SEARCH_DECL, FETCH_WEBPAGE_DECL, WEATHER_DECL, SAVE_MEMORY_DECL, LOAD_TOOLS_DECL];
-  if (groups.has('transit') && MAPS_KEY) decls.push(MAPS_DECL, PLACES_DECL);
+  if (groups.has('transit')) {
+    decls.push(BUS_STOP_DECL);
+    if (MAPS_KEY) decls.push(MAPS_DECL, PLACES_DECL);
+  }
   if (groups.has('media')) {
     decls.push(FIND_SONGS_DECL, BROWSE_PODCASTS_DECL, YOUTUBE_DECL);
     if (!opts.isBackground) decls.push(PLAY_MEDIA_ITEM_DECL, MY_LIBRARY_DECL, FOLLOW_ARTIST_DECL);
@@ -3946,7 +4199,8 @@ const ACTION_LABELS = {
   send_email: 'שליחת המייל', create_and_email_files: 'יצירת הקבצים ושליחתם', generate_image: 'יצירת התמונה',
   search_and_email_images: 'חיפוש התמונות ושליחתן', email_media: 'שליחת הקובץ למייל', play_media_item: 'ההשמעה',
   save_caller_memory: 'השמירה', my_library: 'העדכון בספרייה', follow_artist: 'המעקב אחרי הזמר',
-  generate_audio: 'יצירת ההקלטה', start_background_task: 'משימת הרקע', register_tzintuk: 'ההרשמה לצנתוקים'
+  generate_audio: 'יצירת ההקלטה', start_background_task: 'משימת הרקע', register_tzintuk: 'ההרשמה לצנתוקים',
+  bus_stop_info: 'בדיקת התחנה'
 };
 
 // הודעה קבועה מהשרת על פעולה שנכשלה, כדי שלא תיאמר הצלחה בטעות
@@ -3961,6 +4215,7 @@ async function executeTool(fname, args, t, deadline) {
   switch (fname) {
     case 'google_maps_route': return runGoogleMapsRoute(args, t, deadline);
     case 'google_places_search': return runGooglePlacesSearch(args, t, deadline);
+    case 'bus_stop_info': return runBusStopInfo(args, t, deadline);
     case 'web_search_parallel': return runParallelGroqSearch(args.queries, t, deadline);
     case 'fetch_webpage': return runFetchWebpage(args, t, deadline);
     case 'get_weather': return runGetWeather(args, t, deadline);
@@ -4863,7 +5118,7 @@ async function holdStep(s, q) {
 // קובץ הקלטה קצר (עד כ-45 שניות) נשלח למודל לדיוק; ארוך יותר נשלח כתמליל בלבד
 const MAX_INLINE_AUDIO_BYTES = 720000;
 const TOOL_GROUP = {
-  google_maps_route: 'transit', google_places_search: 'transit',
+  google_maps_route: 'transit', google_places_search: 'transit', bus_stop_info: 'transit',
   find_songs: 'media', browse_podcasts: 'media', play_media_item: 'media', my_library: 'media', follow_artist: 'media', email_media: 'media', register_tzintuk: 'media',
   deep_reasoning_expert: 'production', send_email: 'production', create_and_email_files: 'production', generate_image: 'production', search_and_email_images: 'production'
 };
@@ -5469,8 +5724,8 @@ async function handleWeather(req, res) {
   }
   ws.t = Date.now();
 
-  const WEATHER_MENU = ' לפירוט לפי שעות היום ומחר הקש 1, להארכה לשבועיים המלאים הקש 2, לבחירת יום מסוים לפירוט מלא הקש 3, להחלפת עיר ושמירת ברירת מחדל הקש 4, לסקירת השירות המטאורולוגי הקש 5, לשליחת טבלת התחזית לשבועיים למייל הקש 6, לרענון הקש 9, ולחזרה לשיחה הקש 0.';
-  const WEATHER_MENU_SHORT = ' לשעות היום ומחר הקש 1, לשבועיים 2, לבחירת יום 3, להחלפת עיר 4, לסקירת השירות המטאורולוגי 5, למייל 6, לתחזית השבועית 9, ולחזרה לשיחה 0.';
+  const WEATHER_MENU = ' לתחזית השבועית המלאה ל-7 ימים הקש 1, להארכה לשבועיים המלאים הקש 2, לפירוט שעתי להיום ומחר הקש 3, לבחירת יום מסוים לפירוט מלא הקש 4, להחלפת עיר ושמירת ברירת מחדל הקש 5, לשליחת טבלת התחזית לשבועיים למייל הקש 6, לרענון התחזית הרשמית הקש 9, ולחזרה לשיחה הקש 0.';
+  const WEATHER_MENU_SHORT = ' לתחזית שבועית מלאה הקש 1, לשבועיים 2, לשעתי היום ומחר 3, לבחירת יום 4, להחלפת עיר 5, למייל 6, לתחזית הרשמית הראשית 9, ולחזרה לשיחה 0.';
 
   const say = async (text, prefix = 'WV', wait = 9) => {
     cleanupReplyFiles(ws);
@@ -5513,7 +5768,7 @@ async function handleWeather(req, res) {
       ws.data = null;
       if (ph) updateCallerMemory(ph, m => { m.weatherCity = ws.city; }).catch(() => {});
       const data = await ensureData(true);
-      return say(`העיר הוחלפה ונשמרה כברירת מחדל: ${ws.city.name}. ` + weatherModule.buildWeeklyForecastSpeech(data) + WEATHER_MENU, 'WW');
+      return say(`העיר הוחלפה ונשמרה כברירת מחדל: ${ws.city.name}. ` + weatherModule.buildOfficialPrimarySpeech(data) + WEATHER_MENU, 'WO');
     } catch (e) {
       console.error('weather record city:', e.message);
       return say('לא הצלחתי לקלוט את ההקלטה כרגע.' + WEATHER_MENU_SHORT, 'WC');
@@ -5541,7 +5796,7 @@ async function handleWeather(req, res) {
       ws.data = null;
       if (ph) updateCallerMemory(ph, m => { m.weatherCity = ws.city; }).catch(() => {});
       const data = await ensureData(true);
-      return say(`העיר הוגדרה ונשמרה: ${chosen.name}. ` + weatherModule.buildWeeklyForecastSpeech(data) + WEATHER_MENU, 'WW');
+      return say(`העיר הוגדרה ונשמרה: ${chosen.name}. ` + weatherModule.buildOfficialPrimarySpeech(data) + WEATHER_MENU, 'WO');
     }
     return say('חוזרים לתפריט התחזית.' + WEATHER_MENU_SHORT, 'WM');
   }
@@ -5560,7 +5815,7 @@ async function handleWeather(req, res) {
       const data = await ensureData(false);
       const targetIdx = isW2 ? 6 + idxNum : idxNum - 1;
       const detail = weatherModule.buildSingleDayDetailedSpeech(data, targetIdx);
-      return say(detail + ' לפירוט יום נוסף הקש 3.' + WEATHER_MENU_SHORT, 'WD');
+      return say(detail + ' לפירוט יום נוסף הקש 4.' + WEATHER_MENU_SHORT, 'WD');
     }
     return say('חוזרים לתפריט התחזית.' + WEATHER_MENU_SHORT, 'WM');
   }
@@ -5568,30 +5823,30 @@ async function handleWeather(req, res) {
   try {
     if (!ws.p || d === '9') {
       const data = await ensureData(d === '9');
-      return say(weatherModule.buildWeeklyForecastSpeech(data) + WEATHER_MENU, 'WW');
+      return say(weatherModule.buildOfficialPrimarySpeech(data) + WEATHER_MENU, 'WO');
     }
     if (d === '1') {
       const data = await ensureData(false);
-      return say(weatherModule.buildTodayTomorrowHourlySpeech(data) + WEATHER_MENU_SHORT, 'WH');
+      return say(weatherModule.buildWeeklyForecastSpeech(data) + WEATHER_MENU_SHORT, 'WW');
     }
     if (d === '2') {
       const data = await ensureData(false);
       return say(weatherModule.buildSecondWeekSpeech(data) + WEATHER_MENU_SHORT, 'W2');
     }
     if (d === '3') {
+      const data = await ensureData(false);
+      return say(weatherModule.buildTodayTomorrowHourlySpeech(data) + WEATHER_MENU_SHORT, 'WH');
+    }
+    if (d === '4') {
       ws.state = 'pick_day';
       const data = await ensureData(false);
       const opts = data.forecast.slice(0, 7).map((day, i) => `ל${day.weekdayHe} הקש ${i + 1}`).join(', ');
       return say(`בחר יום מהשבוע הקרוב: ${opts}, ולבחירה מימי השבוע השני הקש 8.`, 'WPD');
     }
-    if (d === '4') {
+    if (d === '5') {
       ws.state = 'pick_city';
       const cityList = weatherModule.PRESET_CITIES.map(c => `ל${c.name} הקש ${c.key}`).join(', ');
       return say(`בחירת עיר לתחזית: ${cityList}, ולהקלטת שם עיר אחרת הקש 9, לחזרה הקש 0.`, 'WPC');
-    }
-    if (d === '5') {
-      const data = await ensureData(false);
-      return say(weatherModule.buildImsOfficialSpeech(data) + WEATHER_MENU_SHORT, 'WI');
     }
     if (d === '6') {
       const toMail = defaultRecipient({ ph, callerMem: mem });
@@ -5612,7 +5867,7 @@ async function handleWeather(req, res) {
     }
 
     const data = await ensureData(false);
-    return say(weatherModule.buildWeeklyForecastSpeech(data) + WEATHER_MENU, 'WW');
+    return say(weatherModule.buildOfficialPrimarySpeech(data) + WEATHER_MENU, 'WO');
   } catch (e) {
     console.error('weather hub error:', e.message);
     return say('לא הצלחתי לטעון כרגע את נתוני מזג האוויר. לרענון הקש 9, ולחזרה לשיחה הקש 0.', 'WERR');
@@ -6043,16 +6298,25 @@ async function runSelftest() {
       }
     }),
     check('live_radio_relay', FFMPEG, async () => {
-      const tmpWav = path.join(os.tmpdir(), 'st_rad_' + crypto.randomBytes(3).toString('hex') + '.wav');
+      const tmpHls = path.join(os.tmpdir(), 'st_rad_hls_' + crypto.randomBytes(3).toString('hex') + '.wav');
+      const tmpGlz = path.join(os.tmpdir(), 'st_rad_glz_' + crypto.randomBytes(3).toString('hex') + '.wav');
       try {
-        await pipeUrlToFfmpeg(LIVE_RADIO_STATIONS[0].url, [
-          '-y', '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav
-        ], { timeoutMs: 12000 });
-        const bytes = fs.statSync(tmpWav).size;
-        must(bytes > 10000, 'זרם הרדיו החי ריק');
-        return { station: LIVE_RADIO_STATIONS[0].name, sample_bytes: bytes };
+        await Promise.all([
+          pipeHlsToFfmpeg(LIVE_RADIO_STATIONS[0].url, [
+            '-y', '-t', '3', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpHls
+          ], { timeoutMs: 16000 }),
+          pipeUrlToFfmpeg(LIVE_RADIO_STATIONS[2].url, [
+            '-y', '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpGlz
+          ], { timeoutMs: 12000 })
+        ]);
+        const kanBytes = fs.statSync(tmpHls).size;
+        const glzBytes = fs.statSync(tmpGlz).size;
+        must(kanBytes > 30000, `זרם HLS כאן רשת ב קצר מדי (${kanBytes} בייט)`);
+        must(glzBytes > 15000, `זרם גלי צהל קצר מדי (${glzBytes} בייט)`);
+        return { kan_bet_hls_bytes: kanBytes, glz_mp3_bytes: glzBytes };
       } finally {
-        fs.rm(tmpWav, { force: true }, () => {});
+        fs.rm(tmpHls, { force: true }, () => {});
+        fs.rm(tmpGlz, { force: true }, () => {});
       }
     }),
     check('fon_downloader', process.env.FON_DOWNLOADER_URL, async () => {
@@ -6310,11 +6574,11 @@ function needsKeepAlive(now = Date.now()) {
 }
 
 const LIVE_RADIO_STATIONS = [
-  { sub: '1', name: 'כאן רשת ב', url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3', fallbackUrl: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions' },
+  { sub: '1', name: 'כאן רשת ב', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3' },
   { sub: '2', name: 'רדיו 103 אף אם', url: 'https://cdn.cybercdn.live/103FM/Live/icecast.audio' },
   { sub: '3', name: 'גלי צהל', url: 'https://glzwizzlv.bynetcdn.com/glz_mp3' },
   { sub: '4', name: 'גלגלצ', url: 'https://glzwizzlv.bynetcdn.com/glglz_mp3' },
-  { sub: '5', name: 'כאן גימל', url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_GIMMEL.mp3' },
+  { sub: '5', name: 'כאן גימל', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_gimel/live.livx/playlist.m3u8?renditions', fallbackUrl: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_GIMMEL.mp3' },
   { sub: '6', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' },
   { sub: '7', name: 'רדיו קול חי', url: 'https://live.kcm.fm/live-new' },
   { sub: '8', name: 'רדיו קול ברמה', url: 'http://kb.cdnwz.net/kol_barama' }
@@ -6403,6 +6667,189 @@ async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = n
   }
 }
 
+async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn = null } = {}) {
+  if (!FFMPEG) throw new Error('ffmpeg unavailable');
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : null;
+  if (timer && timer.unref) timer.unref();
+
+  const fetchWithAbort = async (targetUrl, ms = 8500) => {
+    const subCtrl = new AbortController();
+    const onParent = () => subCtrl.abort();
+    if (ctrl.signal.aborted) subCtrl.abort();
+    else ctrl.signal.addEventListener('abort', onParent, { once: true });
+    const t = setTimeout(() => subCtrl.abort(), ms);
+    if (t.unref) t.unref();
+    try {
+      return await fetch(targetUrl, {
+        headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': '*/*' },
+        redirect: 'follow',
+        signal: subCtrl.signal
+      });
+    } finally {
+      clearTimeout(t);
+      ctrl.signal.removeEventListener('abort', onParent);
+    }
+  };
+
+  let proc = null;
+  let procExited = false;
+  try {
+    const mRes = await fetchWithAbort(masterUrl, 9000);
+    if (!mRes.ok) throw new Error(`HTTP ${mRes.status} from HLS playlist`);
+    const mTxt = await mRes.text();
+    let mediaUrl = mRes.url || masterUrl;
+    if (/#EXT-X-STREAM-INF/i.test(mTxt)) {
+      const lines = mTxt.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const variantLine = lines.find(l => !l.startsWith('#'));
+      if (!variantLine) throw new Error('HLS master playlist has no variants');
+      mediaUrl = new URL(variantLine, mediaUrl).toString();
+    }
+
+    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...outputArgs], {
+      stdio: ['pipe', 'ignore', 'pipe']
+    });
+    if (onSpawn) onSpawn(proc, ctrl);
+
+    let errTail = '';
+    proc.stderr.on('data', d => { errTail = (errTail + d.toString('utf8')).slice(-400); });
+    proc.stdin.on('error', () => {});
+
+    const exitPromise = new Promise((resolve, reject) => {
+      proc.on('close', (code, sig) => {
+        procExited = true;
+        if (timer) clearTimeout(timer);
+        try { ctrl.abort(); } catch (e) {}
+        if (code === 0) resolve();
+        else reject(new Error(errTail.trim() || (timedOut ? 'hls stream timeout' : `ffmpeg exit ${code || sig}`)));
+      });
+      proc.on('error', err => {
+        procExited = true;
+        if (timer) clearTimeout(timer);
+        try { ctrl.abort(); } catch (e) {}
+        reject(err);
+      });
+    });
+
+    const writeStdin = async buf => {
+      if (!buf || !buf.length || ctrl.signal.aborted || procExited || !proc.stdin.writable || proc.stdin.destroyed) return false;
+      const ok = proc.stdin.write(buf);
+      if (!ok) {
+        await new Promise(res => {
+          const doneDrain = () => {
+            proc.stdin.removeListener('drain', doneDrain);
+            proc.stdin.removeListener('close', doneDrain);
+            proc.stdin.removeListener('error', doneDrain);
+            res();
+          };
+          proc.stdin.once('drain', doneDrain);
+          proc.stdin.once('close', doneDrain);
+          proc.stdin.once('error', doneDrain);
+        });
+      }
+      return true;
+    };
+
+    const abortableSleep = ms => new Promise(res => {
+      if (ctrl.signal.aborted || procExited) return res();
+      const t = setTimeout(() => { ctrl.signal.removeEventListener('abort', onA); res(); }, ms);
+      if (t.unref) t.unref();
+      const onA = () => { clearTimeout(t); res(); };
+      ctrl.signal.addEventListener('abort', onA, { once: true });
+    });
+
+    let pumpErr = null;
+    const pump = (async () => {
+      const seen = new Set();
+      let firstPoll = true;
+      let sentMap = false;
+      let consecutiveErr = 0;
+      let lastDataAt = Date.now();
+      try {
+        while (!ctrl.signal.aborted && !procExited) {
+          try {
+            const pRes = await fetchWithAbort(mediaUrl, 8500);
+            if (!pRes.ok) throw new Error(`HLS media HTTP ${pRes.status}`);
+            const pTxt = await pRes.text();
+            const baseUrl = pRes.url || mediaUrl;
+
+            if (!sentMap) {
+              const mapM = /#EXT-X-MAP:[^\n]*URI="([^"]+)"/i.exec(pTxt);
+              if (mapM && mapM[1]) {
+                const mapRes = await fetchWithAbort(new URL(mapM[1], baseUrl).toString(), 8500);
+                if (mapRes.ok) await writeStdin(Buffer.from(await mapRes.arrayBuffer()));
+              }
+              sentMap = true;
+            }
+
+            const segUrls = pTxt
+              .split(/\r?\n/)
+              .map(l => l.trim())
+              .filter(l => l && !l.startsWith('#'))
+              .map(l => new URL(l, baseUrl).toString());
+
+            let toFetch;
+            if (firstPoll) {
+              toFetch = segUrls.slice(-3);
+              for (const u of segUrls) seen.add(u);
+              firstPoll = false;
+            } else {
+              toFetch = segUrls.filter(u => !seen.has(u));
+              for (const u of segUrls) seen.add(u);
+              if (seen.size > 200) {
+                for (const old of [...seen].slice(0, seen.size - 120)) seen.delete(old);
+              }
+            }
+
+            if (toFetch.length) {
+              consecutiveErr = 0;
+              for (const segUrl of toFetch) {
+                if (ctrl.signal.aborted || procExited) break;
+                const sRes = await fetchWithAbort(segUrl, 9000);
+                if (!sRes.ok) continue;
+                const segBuf = Buffer.from(await sRes.arrayBuffer());
+                if (segBuf.length) {
+                  lastDataAt = Date.now();
+                  await writeStdin(segBuf);
+                }
+              }
+            }
+          } catch (e) {
+            if (ctrl.signal.aborted || procExited) break;
+            consecutiveErr++;
+            if (consecutiveErr >= 4) { pumpErr = e; break; }
+          }
+
+          if (Date.now() - lastDataAt > 25000) {
+            pumpErr = new Error('HLS stream stalled');
+            break;
+          }
+          await abortableSleep(2000);
+        }
+      } finally {
+        try { proc.stdin.end(); } catch (e) {}
+        if (pumpErr && proc && !procExited && proc.exitCode === null) {
+          try { proc.kill('SIGKILL'); } catch (e) {}
+        }
+      }
+    })();
+
+    try {
+      await exitPromise;
+    } catch (e) {
+      throw pumpErr || e;
+    }
+    await pump;
+  } finally {
+    if (timer) clearTimeout(timer);
+    try { ctrl.abort(); } catch (e) {}
+    if (proc && proc.exitCode === null) {
+      try { proc.kill('SIGKILL'); } catch (e) {}
+    }
+  }
+}
+
 function stopStationStreamer(sub) {
   const st = stationStreamers[sub];
   if (!st) return;
@@ -6450,6 +6897,12 @@ function ensureStationStreamer(station) {
     proc: null,
     abortCtrl: null,
     urlIndex: 0,
+    streamGen: 0,
+    activeGen: 0,
+    pollGen: 0,
+    seqCounter: 0,
+    consecutiveShortFails: 0,
+    uploadErrors: 0,
     pollTimer: null,
     latest: null,
     nextSeqToRead: 0,
@@ -6463,76 +6916,78 @@ function ensureStationStreamer(station) {
   };
   stationStreamers[station.sub] = streamer;
 
-  // 1. הפעלת לכידת פתיחה מהירה של 6 שניות (דרך fetch -> pipe:0 לעקיפת מגבלת SSL של ffmpeg-static)
-  if (FFMPEG) {
-    const initWav = path.join(dir, 'init.wav');
-    pipeUrlToFfmpeg(station.url, [
-      '-y', '-t', '6', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', initWav
-    ], { timeoutMs: 14000 }).then(async () => {
-      if (!stationStreamers[station.sub] || !fs.existsSync(initWav)) return;
-      const buf = fs.readFileSync(initWav);
-      fs.rm(initWav, { force: true }, () => {});
-      if (buf.length < 4000) return;
-      const wavName = `lr_${station.sub}_init`;
-      await upload(wavName, buf, Date.now() + 18000, radioDir, 15000);
-      if (stationStreamers[station.sub] && !streamer.latest) {
-        streamer.latest = { seq: 0, wavName, uploadedAt: Date.now() };
-      }
-    }).catch(() => { fs.rm(initWav, { force: true }, () => {}); });
-  }
-
-  // 2. הזרמה רציפה ברקע עם מקטעים של 14 שניות דרך fetch -> pipe:0
+  // הזרמה רציפה אחת במקטעים נקיים של 10 שניות (HLS דרך fetch -> pipe:0 או Icecast ישיר)
   const spawnContinuous = (streamUrl) => {
-    if (!FFMPEG || !stationStreamers[station.sub]) return;
-    const pattern = path.join(dir, 'seg_%04d.wav');
+    if (!FFMPEG || stationStreamers[station.sub] !== streamer) return;
+    const runGen = ++streamer.streamGen;
+    streamer.activeGen = runGen;
+    streamer.nextSeqToRead = 0;
+    const runStart = Date.now();
+    const seqAtStart = streamer.seqCounter;
+    const pattern = path.join(dir, `g${runGen}_seg_%04d.wav`);
+    const segArgs = [
+      '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
+      '-f', 'segment', '-segment_time', '10', '-segment_format', 'wav', pattern
+    ];
     const runner = /\.m3u8(\?|$)/i.test(streamUrl)
-      ? new Promise((resolve, reject) => {
-          const proc = spawn(FFMPEG, [
-            '-hide_banner', '-loglevel', 'error', '-user_agent', DOWNLOAD_BROWSER_UA,
-            '-i', streamUrl, '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
-            '-f', 'segment', '-segment_time', '14', '-segment_format', 'wav', pattern
-          ], { stdio: ['ignore', 'ignore', 'pipe'] });
-          streamer.proc = proc;
-          let errTail = '';
-          proc.stderr.on('data', d => { errTail = (errTail + d.toString('utf8')).slice(-400); });
-          proc.on('close', code => code === 0 ? resolve() : reject(new Error(errTail.trim() || `stream closed (${code})`)));
+      ? pipeHlsToFfmpeg(streamUrl, segArgs, {
+          timeoutMs: 0,
+          onSpawn: (proc, ctrl) => { streamer.proc = proc; streamer.abortCtrl = ctrl; }
         })
-      : pipeUrlToFfmpeg(streamUrl, [
-          '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
-          '-f', 'segment', '-segment_time', '14', '-segment_format', 'wav', pattern
-        ], {
+      : pipeUrlToFfmpeg(streamUrl, segArgs, {
           timeoutMs: 0,
           onSpawn: (proc, ctrl) => { streamer.proc = proc; streamer.abortCtrl = ctrl; }
         });
 
-    runner.then(() => {
+    const handleEnded = err => {
       if (stationStreamers[station.sub] !== streamer) return;
-      if (Date.now() - streamer.lastActiveAt < 60000) {
-        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1200).unref();
-      }
-    }).catch(e => {
-      if (stationStreamers[station.sub] !== streamer) return;
-      if (!streamer.latest && streamer.urlIndex === 0 && station.fallbackUrl) {
-        streamer.urlIndex = 1;
-        spawnContinuous(station.fallbackUrl);
+      const ranMs = Date.now() - runStart;
+      const producedSegments = streamer.seqCounter - seqAtStart;
+      const isQuickFail = !!err || (ranMs < 7000 && producedSegments === 0);
+
+      if (isQuickFail) {
+        streamer.consecutiveShortFails++;
+        if (streamer.urlIndex === 0 && station.fallbackUrl) {
+          streamer.urlIndex = 1;
+          streamer.consecutiveShortFails = 0;
+          spawnContinuous(station.fallbackUrl);
+          return;
+        }
+        if (streamer.consecutiveShortFails >= 2) {
+          streamer.failedError = (err && err.message) || 'הזרם מהתחנה התנתק מיד';
+          return;
+        }
+        if (Date.now() - streamer.lastActiveAt < 60000) {
+          setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 800).unref();
+        }
         return;
       }
-      if (!streamer.latest) {
-        streamer.failedError = e.message || 'stream closed';
-      } else if (Date.now() - streamer.lastActiveAt < 60000) {
-        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1200).unref();
+
+      streamer.consecutiveShortFails = 0;
+      if (Date.now() - streamer.lastActiveAt < 60000) {
+        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1000).unref();
       }
-    });
+    };
+
+    runner.then(() => handleEnded(null)).catch(handleEnded);
   };
 
   spawnContinuous(station.url);
 
-  const slots = ['a', 'b', 'c'];
+  const slots = ['a', 'b', 'c', 'd'];
   streamer.pollTimer = setInterval(async () => {
-    if (streamer.uploading || !stationStreamers[station.sub]) return;
+    if (streamer.uploading || stationStreamers[station.sub] !== streamer) return;
+    const gen = streamer.activeGen;
+    if (!gen) return;
+    if (streamer.pollGen !== gen) {
+      streamer.lastKnownSize = {};
+      streamer.lastSizeTime = {};
+      streamer.pollGen = gen;
+    }
+
     const seq = streamer.nextSeqToRead;
-    const curFile = path.join(dir, `seg_${String(seq).padStart(4, '0')}.wav`);
-    const nextFile = path.join(dir, `seg_${String(seq + 1).padStart(4, '0')}.wav`);
+    const curFile = path.join(dir, `g${gen}_seg_${String(seq).padStart(4, '0')}.wav`);
+    const nextFile = path.join(dir, `g${gen}_seg_${String(seq + 1).padStart(4, '0')}.wav`);
     if (!fs.existsSync(curFile)) return;
 
     const sz = fs.statSync(curFile).size;
@@ -6544,7 +6999,7 @@ function ensureStationStreamer(station) {
         streamer.lastSizeTime[seq] = now;
         return;
       }
-      if (!streamer.lastSizeTime[seq] || now - streamer.lastSizeTime[seq] < 900 || sz < 16000) return;
+      if (!streamer.lastSizeTime[seq] || now - streamer.lastSizeTime[seq] < 1200 || sz < 32000) return;
     }
 
     streamer.uploading = true;
@@ -6552,19 +7007,25 @@ function ensureStationStreamer(station) {
       const buf = fs.readFileSync(curFile);
       fs.rm(curFile, { force: true }, () => {});
       streamer.nextSeqToRead = seq + 1;
-      if (buf.length >= 4000) {
+      if (buf.length >= 16000) {
         const slotChar = slots[streamer.slotIdx % slots.length];
         streamer.slotIdx++;
         const wavName = `lr_${station.sub}_${slotChar}`;
         await upload(wavName, buf, Date.now() + 20000, radioDir, 18000);
-        streamer.latest = { seq: seq + 1, wavName, uploadedAt: Date.now() };
+        streamer.uploadErrors = 0;
+        streamer.seqCounter++;
+        streamer.latest = { seq: streamer.seqCounter, wavName, uploadedAt: Date.now(), bytes: buf.length };
       }
     } catch (e) {
       console.error('radio upload segment:', station.name, e.message);
+      streamer.uploadErrors++;
+      if (streamer.uploadErrors >= 3) {
+        streamer.failedError = 'שגיאה בהעלאת השידור למערכת ימות המשיח';
+      }
     } finally {
       streamer.uploading = false;
     }
-  }, 450);
+  }, 400);
   streamer.pollTimer.unref();
 
   return streamer;
@@ -6585,7 +7046,10 @@ async function handleLiveRadio(req, res) {
 
   let rs = radioSessions[id];
   if (!rs) {
-    rs = radioSessions[id] = { n: 0, p: '', station: '', lastSeq: -1, connecting: false, t: Date.now(), e: crypto.randomBytes(3).toString('hex') };
+    rs = radioSessions[id] = {
+      n: 0, p: '', station: '', lastSeq: -1, connecting: false, waitCount: 0,
+      t: Date.now(), e: crypto.randomBytes(3).toString('hex')
+    };
   }
   rs.t = Date.now();
 
@@ -6598,11 +7062,13 @@ async function handleLiveRadio(req, res) {
     rs.station = '';
     rs.lastSeq = -1;
     rs.connecting = false;
+    rs.waitCount = 0;
   } else if (/^[1-8]$/.test(pressed)) {
     if (rs.station !== pressed) {
       rs.station = pressed;
       rs.lastSeq = -1;
       rs.connecting = false;
+      rs.waitCount = 0;
     }
   }
 
@@ -6614,38 +7080,44 @@ async function handleLiveRadio(req, res) {
   const st = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
   if (!st || !FFMPEG) {
     rs.station = '';
+    rs.waitCount = 0;
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
     return res.send(`read=f-${radioDir}/M1003=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   const streamer = ensureStationStreamer(st);
-  const hasFreshSegment = () => streamer.latest && streamer.latest.seq > rs.lastSeq && (Date.now() - streamer.latest.uploadedAt < 45000);
+  const hasFreshSegment = () => streamer.latest && streamer.latest.seq > rs.lastSeq && (Date.now() - streamer.latest.uploadedAt < 35000);
 
   if (!hasFreshSegment() && !rs.connecting && !streamer.failedError) {
     rs.connecting = true;
-    const connRef = await sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 10000, 'rad_conn');
+    rs.waitCount = 0;
+    const connRef = await sysClip({ d: radioDir }, `מתחבר כעת לשידור של ${st.name}, רק רגע`, 10000, `rad_conn_${st.sub}`);
     rs.n++; rs.p = 'RC' + rs.e + rs.n;
-    return res.send(`read=${connRef}=${rs.p},no,1,1,4${TAP_EMPTY}`);
+    return res.send(`read=${connRef}=${rs.p},no,1,1,5${TAP_EMPTY}`);
   }
 
   if (!hasFreshSegment() && !streamer.failedError) {
-    const waitEnd = Date.now() + 6500;
+    const waitEnd = Date.now() + 7500;
     while (Date.now() < waitEnd && !hasFreshSegment() && !streamer.failedError) {
       await sleep(250);
     }
   }
 
-  if (streamer.failedError && !hasFreshSegment()) {
-    console.error('live radio stream error:', st.name, streamer.failedError);
+  if ((streamer.failedError && !hasFreshSegment()) || (!hasFreshSegment() && rs.waitCount >= 2)) {
+    const reason = streamer.failedError || `timeout after ${rs.waitCount} retries`;
+    console.error('live radio stream error:', st.name, reason);
+    stopStationStreamer(st.sub);
     rs.station = '';
     rs.lastSeq = -1;
     rs.connecting = false;
-    const errRef = await sysClip({ d: radioDir }, `לא הצלחתי להתחבר כעת לשידור של ${st.name}. בחר תחנה אחרת`, 14000);
+    rs.waitCount = 0;
+    const errRef = await sysClip({ d: radioDir }, `מצטערת, השידור של ${st.name} לא מגיב או נתקע כרגע. בחר תחנה אחרת`, 14000, `rad_err_${st.sub}`);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
     return res.send(`read=${errRef}.f-${radioDir}/M1003=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   if (!hasFreshSegment()) {
+    rs.waitCount++;
     const waitRef = await sysClip({ d: radioDir }, 'עוד רגע, השידור עולה', 8000, 'rad_wait');
     rs.n++; rs.p = 'RW' + rs.e + rs.n;
     return res.send(`read=${waitRef}=${rs.p},no,1,1,3${TAP_EMPTY}`);
@@ -6653,6 +7125,7 @@ async function handleLiveRadio(req, res) {
 
   rs.lastSeq = streamer.latest.seq;
   rs.connecting = false;
+  rs.waitCount = 0;
   rs.n++; rs.p = 'RP' + rs.e + rs.n;
   return res.send(`read=f-${radioDir}/${streamer.latest.wavName}=${rs.p},no,1,1,1${TAP_EMPTY}`);
 }
@@ -6825,6 +7298,9 @@ module.exports = {
     parseGasReply, sendViaGasEmail, fitAndBatchAttachments, loadCallerMemory, updateCallerMemory,
     buildHistoryForModel, routeGroups, declsForGroups, failedActionNotes, parseArtifactFiles,
     relevantPassages, playerIni, ensureInLibrary, newSession, createTurn, runDeepReasoningExpert,
-    ttsOne, runSelftest, sweepSessions, checkFollows, TEXT_MODELS, TTS_LIST, GROQ_REASONING_MODELS
+    ttsOne, runSelftest, sweepSessions, checkFollows, TEXT_MODELS, TTS_LIST, GROQ_REASONING_MODELS,
+    DEFAULT_HOME_PLACE, resolveSavedPlaceText, extractIsraeliStopCode, resolveIsraeliBusStop,
+    fetchLiveStopArrivals, runBusStopInfo, runGoogleMapsRoute, runGetWeather,
+    pipeHlsToFfmpeg, pipeUrlToFfmpeg, LIVE_RADIO_STATIONS
   }
 };
