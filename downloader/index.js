@@ -12,6 +12,7 @@ app.use(express.json({ limit: '1mb' }));
 const PORT = Number(process.env.PORT) || 10000;
 const SECRET = String(process.env.DOWNLOADER_SECRET || '').trim();
 const POT_BASE_URL = String(process.env.POT_BASE_URL || 'http://127.0.0.1:4416').trim().replace(/\/+$/, '');
+const WARP_PROXY = String(process.env.YTDLP_PROXY || 'http://127.0.0.1:8118').trim();
 const JOBS_ROOT = path.join(os.tmpdir(), 'fon_jobs');
 fs.mkdirSync(JOBS_ROOT, { recursive: true });
 
@@ -21,6 +22,7 @@ const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_BIN || 'ffprobe';
 const MAX_CONCURRENT_JOBS = 2;
 const JOB_TTL_MS = 20 * 60 * 1000;
+const ytdlpEnv = { ...process.env, YT_DLP_POT_PROVIDER_URL: POT_BASE_URL };
 
 const jobs = new Map();
 const safeFilename = name => (String(name || 'media').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90) || 'media');
@@ -46,16 +48,20 @@ function getCookiesArgs() {
   return [];
 }
 
-function baseYtDlpArgs(extraClientArgs = null) {
+function baseYtDlpArgs(extraClientArgs = null, useProxy = false) {
   const args = [
     '--no-playlist',
     '--no-warnings',
     '--no-check-certificates',
+    '--force-ipv4',
     '--js-runtimes', 'node',
     '--extractor-args', `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`
   ];
   if (extraClientArgs) {
     args.push('--extractor-args', extraClientArgs);
+  }
+  if (useProxy && WARP_PROXY) {
+    args.push('--proxy', WARP_PROXY);
   }
   return [...args, ...getCookiesArgs()];
 }
@@ -65,7 +71,13 @@ function formatSelector(mode, quality) {
     return 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best';
   }
   const q = [360, 480, 720, 1080].includes(Number(quality)) ? Number(quality) : 480;
-  return `bestvideo[height<=${q}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${q}]+bestaudio/best[height<=${q}][ext=mp4]/best[height<=${q}]/best`;
+  return `bestvideo*[height<=${q}][ext=mp4]+bestaudio[ext=m4a]/bestvideo*[height<=${q}]+bestaudio/best[height<=${q}]/best`;
+}
+
+function sortArgsForMode(mode, quality) {
+  if (mode !== 'video') return [];
+  const q = [360, 480, 720, 1080].includes(Number(quality)) ? Number(quality) : 480;
+  return ['-S', `res:${q},ext:mp4:m4a`];
 }
 
 async function pingPotServer() {
@@ -77,6 +89,84 @@ async function pingPotServer() {
   } catch (e) {
     return { ok: false, error: e.message };
   }
+}
+
+const healthState = {
+  ready: false,
+  ytdlp_version: '',
+  ffmpeg: false,
+  pot_server_ok: false,
+  pot_version: '',
+  warp_ok: false,
+  warp_ip: '',
+  warp_status: '',
+  checked_at: 0
+};
+
+async function probeWarp() {
+  if (!WARP_PROXY) return { ok: false, ip: '', status: 'disabled' };
+  try {
+    const { stdout } = await execFileP('curl', [
+      '-sf', '--max-time', '6', '--proxy', WARP_PROXY, 'https://www.cloudflare.com/cdn-cgi/trace'
+    ], { timeout: 7500 });
+    const warpMatch = /^warp=(.+)$/m.exec(stdout);
+    const ipMatch = /^ip=(.+)$/m.exec(stdout);
+    const warpVal = warpMatch ? warpMatch[1].trim() : '';
+    const ok = /^on|plus$/i.test(warpVal);
+    healthState.warp_ok = ok;
+    healthState.warp_status = warpVal;
+    healthState.warp_ip = ipMatch ? ipMatch[1].trim() : '';
+    return { ok, ip: healthState.warp_ip, status: warpVal };
+  } catch (e) {
+    healthState.warp_ok = false;
+    healthState.warp_status = 'err';
+    return { ok: false, error: String(e.message || e).slice(0, 120) };
+  }
+}
+
+async function refreshHealthState() {
+  if (!healthState.ytdlp_version) {
+    try {
+      const { stdout } = await execFileP(YTDLP, ['--version'], { timeout: 6000 });
+      healthState.ytdlp_version = String(stdout).trim();
+    } catch (e) {}
+  }
+  if (!healthState.ffmpeg) {
+    try {
+      await execFileP(FFMPEG, ['-version'], { timeout: 6000 });
+      healthState.ffmpeg = true;
+    } catch (e) {}
+  }
+  const [pot, warp] = await Promise.all([pingPotServer(), probeWarp()]);
+  healthState.pot_server_ok = pot.ok;
+  healthState.pot_version = pot.version || healthState.pot_version || '';
+  healthState.warp_ok = warp.ok;
+  healthState.ready = !!(healthState.ytdlp_version && healthState.ffmpeg);
+  healthState.checked_at = Date.now();
+  return healthState;
+}
+
+setTimeout(() => refreshHealthState().catch(() => {}), 1000).unref();
+setTimeout(() => refreshHealthState().catch(() => {}), 8000).unref();
+setInterval(() => refreshHealthState().catch(() => {}), 60000).unref();
+
+async function buildYtDlpAttempts() {
+  if (!healthState.warp_ok && Date.now() - healthState.checked_at > 5000) {
+    await probeWarp();
+  }
+  const clientSpecs = [
+    { label: 'tv_embed', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage' },
+    { label: 'mweb_safari', spec: 'youtube:player_client=mweb,tv,web_safari' },
+    { label: 'ios_android', spec: 'youtube:player_client=ios_producer,android_vr,tv_downgraded' }
+  ];
+  const attempts = [];
+  if (healthState.warp_ok) {
+    for (const c of clientSpecs) attempts.push({ label: `warp:${c.label}`, spec: c.spec, useProxy: true });
+    for (const c of clientSpecs.slice(0, 2)) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
+  } else {
+    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
+  }
+  return attempts;
 }
 
 async function probeMedia(file) {
@@ -111,7 +201,8 @@ async function updateYtDlpQuiet() {
     console.log('[updater] checking yt-dlp update...');
     await execFileP(PIP, ['install', '--no-cache-dir', '-U', 'yt-dlp[default]'], { timeout: 120000 });
     const { stdout } = await execFileP(YTDLP, ['--version'], { timeout: 10000 });
-    console.log('[updater] yt-dlp version:', String(stdout).trim());
+    healthState.ytdlp_version = String(stdout).trim();
+    console.log('[updater] yt-dlp version:', healthState.ytdlp_version);
   } catch (e) {
     console.warn('[updater] note:', e.message);
   }
@@ -120,34 +211,40 @@ async function updateYtDlpQuiet() {
 setTimeout(updateYtDlpQuiet, 5 * 60 * 1000).unref();
 setInterval(updateYtDlpQuiet, 12 * 3600 * 1000).unref();
 
-// Health check (unauthenticated for Render)
-app.get('/health', async (req, res) => {
-  const pot = await pingPotServer();
-  let ytdlpVer = '';
-  let ffmpegOk = false;
-  try {
-    const { stdout } = await execFileP(YTDLP, ['--version'], { timeout: 5000 });
-    ytdlpVer = String(stdout).trim();
-  } catch (e) {}
-  try {
-    await execFileP(FFMPEG, ['-version'], { timeout: 5000 });
-    ffmpegOk = true;
-  } catch (e) {}
+// Instantaneous health check (<1ms, zero subprocesses so Render never kills busy downloads)
+app.get('/health', (req, res) => {
   const activeJobs = [...jobs.values()].filter(j => j.status === 'running' || j.status === 'queued').length;
-  res.status(ytdlpVer && ffmpegOk ? 200 : 503).json({
-    ok: !!(ytdlpVer && ffmpegOk),
-    ytdlp_version: ytdlpVer,
-    pot_server_ok: pot.ok,
-    pot_version: pot.version || '',
-    ffmpeg: ffmpegOk,
+  res.status(200).json({
+    ok: true,
+    ...healthState,
     active_jobs: activeJobs,
     uptime_s: Math.round(process.uptime())
   });
 });
 
-app.get('/', (req, res) => res.json({ service: 'fon-downloader', ok: true }));
+app.get('/diag', checkAuth, async (req, res) => {
+  await refreshHealthState();
+  const testUrl = String(req.query.url || '').trim();
+  let ytdlpVerbose = '';
+  if (testUrl && /^https?:\/\//i.test(testUrl)) {
+    const attempts = await buildYtDlpAttempts();
+    const first = attempts[0];
+    try {
+      const { stdout, stderr } = await execFileP(YTDLP, [
+        ...baseYtDlpArgs(first.spec, first.useProxy),
+        '-v', '--simulate', '--skip-download', testUrl
+      ], { timeout: 25000, maxBuffer: 4 * 1024 * 1024, env: ytdlpEnv });
+      ytdlpVerbose = (stdout + '\n' + stderr).slice(0, 3500);
+    } catch (e) {
+      ytdlpVerbose = String((e.stdout || '') + '\n' + (e.stderr || '') + '\n' + e.message).slice(0, 3500);
+    }
+  }
+  res.json({ ok: true, health: healthState, ytdlpVerbose });
+});
 
-// Resolve direct stream URL + metadata via yt-dlp + bgutil
+app.get('/', (req, res) => res.json({ service: 'fon-downloader', ok: true, warp_ok: healthState.warp_ok }));
+
+// Resolve direct stream URL + metadata via yt-dlp + bgutil + WARP
 app.post('/resolve', checkAuth, async (req, res) => {
   const url = String((req.body && req.body.url) || '').trim();
   if (!url || !/^https?:\/\//i.test(url)) {
@@ -156,19 +253,21 @@ app.post('/resolve', checkAuth, async (req, res) => {
   const mode = String((req.body && req.body.mode) || 'audio').toLowerCase() === 'video' ? 'video' : 'audio';
   const quality = String((req.body && req.body.quality) || '480').replace(/\D/g, '') || '480';
   const fmt = formatSelector(mode, quality);
+  const sortArgs = sortArgsForMode(mode, quality);
 
-  const clientAttempts = [null, 'youtube:player_client=mweb,tv,web_safari', 'youtube:player_client=android_vr,tv'];
-  let lastErr = '';
-  for (const clientSpec of clientAttempts) {
+  const attempts = await buildYtDlpAttempts();
+  const errs = [];
+  for (const att of attempts) {
     try {
       const args = [
-        ...baseYtDlpArgs(clientSpec),
+        ...baseYtDlpArgs(att.spec, att.useProxy),
         '--dump-single-json',
         '--skip-download',
         '-f', fmt,
+        ...sortArgs,
         url
       ];
-      const { stdout } = await execFileP(YTDLP, args, { timeout: 28000, maxBuffer: 8 * 1024 * 1024 });
+      const { stdout } = await execFileP(YTDLP, args, { timeout: 28000, maxBuffer: 8 * 1024 * 1024, env: ytdlpEnv });
       const info = JSON.parse(stdout);
       let streamUrl = info.url || '';
       if (!streamUrl && Array.isArray(info.requested_formats) && info.requested_formats.length) {
@@ -181,6 +280,7 @@ app.post('/resolve', checkAuth, async (req, res) => {
       if (!streamUrl) throw new Error('no stream url in metadata');
       return res.json({
         ok: true,
+        strategy: att.label,
         title: info.title || '',
         durationSec: Math.round(Number(info.duration) || 0),
         streamUrl,
@@ -189,21 +289,23 @@ app.post('/resolve', checkAuth, async (req, res) => {
         webpageUrl: info.webpage_url || url
       });
     } catch (e) {
-      lastErr = String(e.stderr || e.message || e).slice(0, 350);
+      const msg = String(e.stderr || e.message || e).split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 220);
+      errs.push(`${att.label}: ${msg}`);
     }
   }
-  return res.status(502).json({ ok: false, error: lastErr || 'resolve failed' });
+  const summary = errs.join(' | ').slice(0, 700);
+  console.warn('[resolve failed]', summary);
+  return res.status(502).json({ ok: false, error: summary || 'resolve failed', attempts: errs });
 });
 
 function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurationSec) {
-  const clientAttempts = [null, 'youtube:player_client=mweb,tv,web_safari', 'youtube:player_client=android_vr,tv'];
-
-  const attemptOne = (clientSpec) => new Promise((resolve, reject) => {
+  const attemptOne = (att) => new Promise((resolve, reject) => {
     const args = [
-      ...baseYtDlpArgs(clientSpec),
+      ...baseYtDlpArgs(att.spec, att.useProxy),
       '--newline',
       '--progress',
       '-f', formatSelector(mode, quality),
+      ...sortArgsForMode(mode, quality),
       '-o', outTemplate
     ];
     if (format === 'mp3') {
@@ -216,7 +318,7 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
     }
     args.push(url);
 
-    const proc = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'], env: ytdlpEnv });
     let errBuf = '';
     const onLine = line => {
       const m = /\[download\]\s+(\d+(?:\.\d+)?)%/.exec(line);
@@ -254,20 +356,21 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
   });
 
   return (async () => {
-    let lastErr = null;
-    for (const c of clientAttempts) {
+    const attempts = await buildYtDlpAttempts();
+    const errs = [];
+    for (const att of attempts) {
       try {
-        await attemptOne(c);
+        await attemptOne(att);
         return;
       } catch (e) {
-        lastErr = e;
-        // Clean partial files before retry
+        const msg = String(e.message || e).split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 180);
+        errs.push(`${att.label}: ${msg}`);
         for (const fn of fs.readdirSync(job.dir)) {
           if (fn.startsWith('raw')) fs.rmSync(path.join(job.dir, fn), { force: true });
         }
       }
     }
-    throw lastErr || new Error('yt-dlp download failed');
+    throw new Error(errs.join(' | ').slice(0, 700) || 'yt-dlp download failed');
   })();
 }
 

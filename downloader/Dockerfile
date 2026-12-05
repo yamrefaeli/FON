@@ -32,7 +32,16 @@ RUN git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdl
     && ./node_modules/.bin/tsc \
     && npm prune --omit=dev
 
-ENV NODE_ENV=production
+# Install userspace Cloudflare WARP tools (wgcf + wireproxy, zero root/NET_ADMIN needed)
+RUN curl -fsSL -o /usr/local/bin/wgcf "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64" \
+    && chmod +x /usr/local/bin/wgcf \
+    && curl -fsSL "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz" \
+       | tar -xz -C /usr/local/bin wireproxy \
+    && chmod +x /usr/local/bin/wireproxy \
+    && wgcf --help >/dev/null && wireproxy --version
+
+ENV NODE_ENV=production \
+    YT_DLP_POT_PROVIDER_URL="http://127.0.0.1:4416"
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund

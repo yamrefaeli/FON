@@ -3067,7 +3067,7 @@ async function downloadToFile(url, file, deadline, maxBytes = 200 * 1024 * 1024)
   return got;
 }
 
-// מנוע הורדה רב-ערוצי עם ריענון טוקן אוטומטי, מעבר ל-HLS ב-FFmpeg ומקורות גיבוי (פתרון מלא לשגיאת 429!)
+// מנוע הורדה רב-ערוצי עם תמיכה בשירות fon-downloader (WARP + PO-Token) ליוטיוב + רענון טוקנים
 async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 1024) {
   const tried = new Set();
   const tryOne = async u => {
@@ -3079,6 +3079,48 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
   };
 
   let lastErr = null;
+  const ytSource = item.youtubeUrl
+    || (/youtube\.com|youtu\.be/i.test(item.pageUrl || '') ? item.pageUrl : '')
+    || (String(item.id || '').startsWith('yt_') ? `https://www.youtube.com/watch?v=${item.id.slice(3)}` : '');
+  if (ytSource && process.env.FON_DOWNLOADER_URL) {
+    let dlJobId = '';
+    try {
+      const started = await startFonDownloaderJob({
+        url: ytSource,
+        mode: 'audio',
+        format: 'mp3',
+        maxDurationSec: item.maxDurationSec || 0,
+        title: item.title || 'audio'
+      }, Math.min(25000, Math.max(8000, deadline - Date.now())));
+      dlJobId = started.jobId;
+      let st = null;
+      while (Date.now() < deadline - 6000) {
+        await sleep(2000);
+        st = await pollFonDownloaderJob(dlJobId, 12000);
+        if (st.status === 'ready') break;
+        if (st.status === 'error') throw new Error(st.error || 'הורדת השמע מיוטיוב נכשלה');
+      }
+      if (!st || st.status !== 'ready' || !(st.parts || []).length) {
+        throw new Error('חרג מזמן ההמתנה בהורדת השמע מיוטיוב');
+      }
+      const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, st.parts[0].index), {
+        headers: downloaderHeaders(),
+        timeoutMs: Math.max(12000, deadline - Date.now())
+      });
+      if (!rPart.ok) throw new Error(`שגיאה במשיכת השמע (${rPart.status})`);
+      const buf = Buffer.from(await rPart.arrayBuffer());
+      if (buf.length > maxBytes) throw new UserError('קובץ המדיה גדול מדי');
+      if (buf.length < 2048) throw new UserError('קובץ השמע שירד ריק');
+      fs.writeFileSync(file, buf);
+      return;
+    } catch (e) {
+      if (isBudget(e) || e instanceof UserError) throw e;
+      lastErr = e;
+    } finally {
+      if (dlJobId) deleteFonDownloaderJob(dlJobId).catch(() => {});
+    }
+  }
+
   // 1. אם מדובר ב-SoundCloud ויש pageUrl קבוע, נפיק תחילה טוקן טרי כדי למנוע שימוש חוזר שגורם ל-429
   if (item.pageUrl && /soundcloud\.com\//i.test(item.pageUrl)) {
     try {
@@ -3117,7 +3159,7 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
 
 const libraryBusy = {};
 function ensureInLibrary(s, item, deadline) {
-  const key = (s.ph || s.id || 'guest') + '|' + item.audioUrl;
+  const key = (s.ph || s.id || 'guest') + '|' + (item.audioUrl || item.youtubeUrl || item.id);
   if (!libraryBusy[key]) {
     libraryBusy[key] = prepareLibraryEntry(s, item, deadline).finally(() => { delete libraryBusy[key]; });
   }
@@ -3138,7 +3180,7 @@ async function prepareLibraryEntry(s, item, deadline) {
   if (!TOKEN) throw new UserError('החיבור לימות המשיח לא מוגדר');
   const job = (s && (s.job || (s.session && s.session.job))) || null;
   const mem = s.ph ? await loadCallerMemory(s.ph) : null;
-  const existing = mem && mem.library.find(e => (item.id && e.id === item.id) || e.audioUrl === item.audioUrl);
+  const existing = mem && mem.library.find(e => (item.id && e.id === item.id) || (item.audioUrl && e.audioUrl === item.audioUrl));
   if (existing && (await listYemotWavSet(existing.dir)).has('000')) {
     s.callerMem = mem;
     return existing;
