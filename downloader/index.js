@@ -597,6 +597,29 @@ app.delete('/jobs/:id', checkAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// Scoped Open-Meteo relay over Cloudflare WARP IP (prevents shared Render IP 429s)
+app.get('/open-meteo', checkAuth, async (req, res) => {
+  const u = new URL('https://api.open-meteo.com/v1/forecast');
+  for (const [k, v] of Object.entries(req.query || {})) {
+    if (k !== 'secret' && v !== undefined) u.searchParams.set(k, String(v));
+  }
+  const targetUrl = u.toString();
+  const attempts = healthState.warp_ok && WARP_PROXY
+    ? [['-sf', '--max-time', '12', '--proxy', WARP_PROXY, targetUrl], ['-sf', '--max-time', '12', targetUrl]]
+    : [['-sf', '--max-time', '12', targetUrl]];
+  let lastErr = '';
+  for (const args of attempts) {
+    try {
+      const { stdout } = await execFileP('curl', args, { timeout: 14000, maxBuffer: 4 * 1024 * 1024 });
+      const data = JSON.parse(stdout);
+      if (data && data.daily) return res.json(data);
+    } catch (e) {
+      lastErr = String(e.message || e).slice(0, 180);
+    }
+  }
+  return res.status(502).json({ ok: false, error: lastErr || 'open-meteo relay failed' });
+});
+
 // Lightweight live radio sample endpoint (optional offload)
 app.get('/radio/sample', checkAuth, async (req, res) => {
   const url = String(req.query.url || '').trim();

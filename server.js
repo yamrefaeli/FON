@@ -3201,12 +3201,11 @@ async function prepareLibraryEntry(s, item, deadline) {
     let directWavReady = false;
     if (item.maxDurationSec && item.maxDurationSec <= 360 && FFMPEG && item.audioUrl && !item.youtubeUrl) {
       try {
-        await execFileP(FFMPEG, [
-          '-y', '-v', 'error', '-user_agent', DOWNLOAD_BROWSER_UA,
-          '-t', String(maxSec), '-i', item.audioUrl,
+        await pipeUrlToFfmpeg(item.audioUrl, [
+          '-y', '-t', String(maxSec),
           '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav',
           tmp + '.wav'
-        ], { timeout: Math.min(45000, Math.max(12000, deadline - Date.now())) });
+        ], { timeoutMs: Math.min(45000, Math.max(12000, deadline - Date.now())) });
         if (fs.existsSync(tmp + '.wav') && fs.statSync(tmp + '.wav').size > 8000) directWavReady = true;
       } catch (e) {}
     }
@@ -6046,7 +6045,9 @@ async function runSelftest() {
     check('live_radio_relay', FFMPEG, async () => {
       const tmpWav = path.join(os.tmpdir(), 'st_rad_' + crypto.randomBytes(3).toString('hex') + '.wav');
       try {
-        await execFileP(FFMPEG, ['-y', '-v', 'error', '-user_agent', DOWNLOAD_BROWSER_UA, '-i', LIVE_RADIO_STATIONS[0].url, '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav], { timeout: 12000 });
+        await pipeUrlToFfmpeg(LIVE_RADIO_STATIONS[0].url, [
+          '-y', '-t', '2', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav
+        ], { timeoutMs: 12000 });
         const bytes = fs.statSync(tmpWav).size;
         must(bytes > 10000, 'זרם הרדיו החי ריק');
         return { station: LIVE_RADIO_STATIONS[0].name, sample_bytes: bytes };
@@ -6322,10 +6323,93 @@ const LIVE_RADIO_STATIONS = [
 const radioSessions = {};
 const stationStreamers = {}; // sub -> continuous streamer state
 
+async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = null } = {}) {
+  if (!FFMPEG) throw new Error('ffmpeg unavailable');
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : null;
+  if (timer && timer.unref) timer.unref();
+
+  let proc = null;
+  let reader = null;
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': DOWNLOAD_BROWSER_UA, 'Accept': 'audio/*,*/*', 'Icy-MetaData': '0' },
+      redirect: 'follow',
+      signal: ctrl.signal
+    });
+    if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} from stream`);
+
+    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...outputArgs], {
+      stdio: ['pipe', 'ignore', 'pipe']
+    });
+    if (onSpawn) onSpawn(proc, ctrl);
+
+    let errTail = '';
+    proc.stderr.on('data', d => { errTail = (errTail + d.toString('utf8')).slice(-400); });
+    proc.stdin.on('error', () => {});
+
+    const exitPromise = new Promise((resolve, reject) => {
+      proc.on('close', (code, sig) => {
+        if (timer) clearTimeout(timer);
+        if (reader) reader.cancel().catch(() => {});
+        try { ctrl.abort(); } catch (e) {}
+        if (code === 0) resolve();
+        else reject(new Error(errTail.trim() || (timedOut ? 'stream timeout' : `ffmpeg exit ${code || sig}`)));
+      });
+      proc.on('error', err => {
+        if (timer) clearTimeout(timer);
+        try { ctrl.abort(); } catch (e) {}
+        reject(err);
+      });
+    });
+
+    reader = r.body.getReader();
+    const pump = (async () => {
+      try {
+        while (!ctrl.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done || !value || ctrl.signal.aborted) break;
+          if (!proc.stdin.writable || proc.stdin.destroyed) break;
+          const ok = proc.stdin.write(value);
+          if (!ok) {
+            await new Promise(res => {
+              const doneDrain = () => {
+                proc.stdin.removeListener('drain', doneDrain);
+                proc.stdin.removeListener('close', doneDrain);
+                proc.stdin.removeListener('error', doneDrain);
+                res();
+              };
+              proc.stdin.once('drain', doneDrain);
+              proc.stdin.once('close', doneDrain);
+              proc.stdin.once('error', doneDrain);
+            });
+          }
+        }
+      } catch (e) {
+      } finally {
+        try { proc.stdin.end(); } catch (e) {}
+      }
+    })();
+
+    await exitPromise;
+    await pump;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (reader) reader.cancel().catch(() => {});
+    if (proc && proc.exitCode === null) {
+      try { proc.kill('SIGKILL'); } catch (e) {}
+    }
+  }
+}
+
 function stopStationStreamer(sub) {
   const st = stationStreamers[sub];
   if (!st) return;
   if (st.pollTimer) clearInterval(st.pollTimer);
+  if (st.abortCtrl) {
+    try { st.abortCtrl.abort(); } catch (e) {}
+  }
   if (st.proc) {
     try { st.proc.kill('SIGKILL'); } catch (e) {}
   }
@@ -6364,6 +6448,7 @@ function ensureStationStreamer(station) {
     station,
     dir,
     proc: null,
+    abortCtrl: null,
     urlIndex: 0,
     pollTimer: null,
     latest: null,
@@ -6378,13 +6463,12 @@ function ensureStationStreamer(station) {
   };
   stationStreamers[station.sub] = streamer;
 
-  // 1. הפעלת לכידת פתיחה מהירה של 6 שניות להתחלה זריזה בלי Timeout
+  // 1. הפעלת לכידת פתיחה מהירה של 6 שניות (דרך fetch -> pipe:0 לעקיפת מגבלת SSL של ffmpeg-static)
   if (FFMPEG) {
     const initWav = path.join(dir, 'init.wav');
-    execFileP(FFMPEG, [
-      '-y', '-v', 'error', '-user_agent', DOWNLOAD_BROWSER_UA,
-      '-i', station.url, '-t', '6', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', initWav
-    ], { timeout: 14000 }).then(async () => {
+    pipeUrlToFfmpeg(station.url, [
+      '-y', '-t', '6', '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', initWav
+    ], { timeoutMs: 14000 }).then(async () => {
       if (!stationStreamers[station.sub] || !fs.existsSync(initWav)) return;
       const buf = fs.readFileSync(initWav);
       fs.rm(initWav, { force: true }, () => {});
@@ -6397,23 +6481,36 @@ function ensureStationStreamer(station) {
     }).catch(() => { fs.rm(initWav, { force: true }, () => {}); });
   }
 
-  // 2. הזרמה רציפה ברקע עם מקטעים של 14 שניות (ללא פילטר loudnorm כבד)
+  // 2. הזרמה רציפה ברקע עם מקטעים של 14 שניות דרך fetch -> pipe:0
   const spawnContinuous = (streamUrl) => {
     if (!FFMPEG || !stationStreamers[station.sub]) return;
     const pattern = path.join(dir, 'seg_%04d.wav');
-    const proc = spawn(FFMPEG, [
-      '-hide_banner', '-loglevel', 'error',
-      '-user_agent', DOWNLOAD_BROWSER_UA,
-      '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3',
-      '-i', streamUrl,
-      '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
-      '-f', 'segment', '-segment_time', '14', '-segment_format', 'wav',
-      pattern
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const runner = /\.m3u8(\?|$)/i.test(streamUrl)
+      ? new Promise((resolve, reject) => {
+          const proc = spawn(FFMPEG, [
+            '-hide_banner', '-loglevel', 'error', '-user_agent', DOWNLOAD_BROWSER_UA,
+            '-i', streamUrl, '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
+            '-f', 'segment', '-segment_time', '14', '-segment_format', 'wav', pattern
+          ], { stdio: ['ignore', 'ignore', 'pipe'] });
+          streamer.proc = proc;
+          let errTail = '';
+          proc.stderr.on('data', d => { errTail = (errTail + d.toString('utf8')).slice(-400); });
+          proc.on('close', code => code === 0 ? resolve() : reject(new Error(errTail.trim() || `stream closed (${code})`)));
+        })
+      : pipeUrlToFfmpeg(streamUrl, [
+          '-vn', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
+          '-f', 'segment', '-segment_time', '14', '-segment_format', 'wav', pattern
+        ], {
+          timeoutMs: 0,
+          onSpawn: (proc, ctrl) => { streamer.proc = proc; streamer.abortCtrl = ctrl; }
+        });
 
-    let errTail = '';
-    proc.stderr.on('data', d => { errTail = (errTail + d.toString('utf8')).slice(-400); });
-    proc.on('close', code => {
+    runner.then(() => {
+      if (stationStreamers[station.sub] !== streamer) return;
+      if (Date.now() - streamer.lastActiveAt < 60000) {
+        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1200).unref();
+      }
+    }).catch(e => {
       if (stationStreamers[station.sub] !== streamer) return;
       if (!streamer.latest && streamer.urlIndex === 0 && station.fallbackUrl) {
         streamer.urlIndex = 1;
@@ -6421,15 +6518,11 @@ function ensureStationStreamer(station) {
         return;
       }
       if (!streamer.latest) {
-        streamer.failedError = errTail.trim() || `stream closed (${code})`;
+        streamer.failedError = e.message || 'stream closed';
       } else if (Date.now() - streamer.lastActiveAt < 60000) {
-        // חיבור מחדש אוטומטי אם הזרם נקטע באמצע האזנה
-        setTimeout(() => {
-          if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl);
-        }, 1200).unref();
+        setTimeout(() => { if (stationStreamers[station.sub] === streamer) spawnContinuous(streamUrl); }, 1200).unref();
       }
     });
-    streamer.proc = proc;
   };
 
   spawnContinuous(station.url);

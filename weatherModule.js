@@ -229,6 +229,241 @@ function summarizePeriodHours(rows) {
   };
 }
 
+function metSymbolToWmo(sym) {
+  const s = String(sym || '').toLowerCase();
+  if (/thunder/.test(s)) return 95;
+  if (/snow|sleet/.test(s)) return 73;
+  if (/heavyrainshowers/.test(s)) return 82;
+  if (/rainshowers/.test(s)) return 80;
+  if (/heavyrain/.test(s)) return 65;
+  if (/lightrain/.test(s)) return 61;
+  if (/rain/.test(s)) return 63;
+  if (/fog/.test(s)) return 45;
+  if (/clearsky/.test(s)) return 0;
+  if (/fair/.test(s)) return 1;
+  if (/partlycloudy/.test(s)) return 2;
+  if (/cloudy/.test(s)) return 3;
+  return 2;
+}
+
+function isoDateInIsrael(dateObj) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jerusalem',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', hour12: false
+    }).formatToParts(dateObj);
+    const m = {};
+    for (const p of parts) m[p.type] = p.value;
+    return { dateKey: `${m.year}-${m.month}-${m.day}`, hourNum: Number(m.hour) % 24 };
+  } catch (e) {
+    return { dateKey: dateObj.toISOString().slice(0, 10), hourNum: dateObj.getUTCHours() };
+  }
+}
+
+async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
+  const qs = `latitude=${target.lat}&longitude=${target.lon}` +
+    `&timezone=Asia%2FJerusalem&forecast_days=${reqDays}` +
+    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max,precipitation_sum,rain_sum,precipitation_hours,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
+    `&hourly=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,cloud_cover`;
+
+  try {
+    const r = await fetch(`https://api.open-meteo.com/v1/forecast?${qs}`, {
+      headers: { 'User-Agent': 'KavAI-Weather/5.1' },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      throw new Error(`Open-Meteo HTTP ${r.status} ${txt.slice(0, 100)}`);
+    }
+    const j = await r.json();
+    if (j && j.daily) return j;
+    throw new Error('Open-Meteo empty daily');
+  } catch (e) {
+    console.warn('Open-Meteo direct warn:', e.message);
+  }
+
+  const dlBase = String(process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
+  if (dlBase) {
+    try {
+      const dlSec = String(process.env.DOWNLOADER_SECRET || '').trim();
+      const headers = { 'User-Agent': 'KavAI-Weather/5.1' };
+      if (dlSec) headers['x-downloader-secret'] = dlSec;
+      const r2 = await fetch(`${dlBase}/open-meteo?${qs}`, {
+        headers,
+        signal: AbortSignal.timeout(14000)
+      });
+      if (r2.ok) {
+        const j2 = await r2.json();
+        if (j2 && j2.daily) return j2;
+      } else {
+        console.warn('Open-Meteo WARP relay HTTP', r2.status);
+      }
+    } catch (e2) {
+      console.warn('Open-Meteo WARP relay warn:', e2.message);
+    }
+  }
+  return null;
+}
+
+async function fetchMetNoAndGoogleFallback(target, reqDays, mapsKey, ims, imsCity, gNow) {
+  const [metRes, gDaysRes] = await Promise.allSettled([
+    fetch(`https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${target.lat.toFixed(4)}&lon=${target.lon.toFixed(4)}`, {
+      headers: { 'User-Agent': 'KavAI-Weather/5.1 (https://fon-lhp3.onrender.com)' },
+      signal: AbortSignal.timeout(9000)
+    }).then(r => (r.ok ? r.json() : null)),
+    mapsKey ? fetch(`https://weather.googleapis.com/v1/forecast/days:lookup?key=${encodeURIComponent(mapsKey)}&location.latitude=${target.lat}&location.longitude=${target.lon}&languageCode=he&days=10&pageSize=10`, {
+      signal: AbortSignal.timeout(8000)
+    }).then(r => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null)
+  ]);
+
+  const met = metRes.status === 'fulfilled' ? metRes.value : null;
+  const gDays = gDaysRes.status === 'fulfilled' && gDaysRes.value && Array.isArray(gDaysRes.value.forecastDays)
+    ? gDaysRes.value.forecastDays : [];
+
+  const ts = (met && met.properties && met.properties.timeseries) || [];
+  if (!ts.length && !gDays.length) return null;
+
+  const hourlyByDate = {};
+  for (const pt of ts) {
+    const dt = new Date(pt.time);
+    const { dateKey, hourNum } = isoDateInIsrael(dt);
+    const inst = (pt.data && pt.data.instant && pt.data.instant.details) || {};
+    const nxt1 = pt.data && pt.data.next_1_hours;
+    const nxt6 = pt.data && pt.data.next_6_hours;
+    const nxt12 = pt.data && pt.data.next_12_hours;
+    const sym = (nxt1 && nxt1.summary && nxt1.summary.symbol_code)
+      || (nxt6 && nxt6.summary && nxt6.summary.symbol_code)
+      || (nxt12 && nxt12.summary && nxt12.summary.symbol_code) || '';
+    const rainMm = (nxt1 && nxt1.details && typeof nxt1.details.precipitation_amount === 'number')
+      ? nxt1.details.precipitation_amount
+      : ((nxt6 && nxt6.details && typeof nxt6.details.precipitation_amount === 'number') ? nxt6.details.precipitation_amount / 6 : 0);
+    const wmo = metSymbolToWmo(sym);
+    if (!hourlyByDate[dateKey]) hourlyByDate[dateKey] = [];
+    hourlyByDate[dateKey].push({
+      hour: hourNum,
+      temp: typeof inst.air_temperature === 'number' ? inst.air_temperature : null,
+      feels: typeof inst.air_temperature === 'number' ? inst.air_temperature : null,
+      humidity: typeof inst.relative_humidity === 'number' ? inst.relative_humidity : null,
+      rainProb: rainMm >= 0.4 ? 65 : (wmo >= 50 ? 40 : 5),
+      rainMm,
+      code: wmo,
+      wind: typeof inst.wind_speed === 'number' ? Math.round(inst.wind_speed * 3.6) : 0,
+      windDirDeg: inst.wind_from_direction,
+      cloud: typeof inst.cloud_area_fraction === 'number' ? inst.cloud_area_fraction : 0
+    });
+  }
+
+  const nowInst = (ts[0] && ts[0].data && ts[0].data.instant && ts[0].data.instant.details) || {};
+  const nowSym = (ts[0] && ts[0].data && ts[0].data.next_1_hours && ts[0].data.next_1_hours.summary && ts[0].data.next_1_hours.summary.symbol_code) || '';
+  const current = {
+    tempC: (gNow && gNow.temperature && typeof gNow.temperature.degrees === 'number')
+      ? Math.round(gNow.temperature.degrees) : Math.round(nowInst.air_temperature ?? 18),
+    feelsLikeC: (gNow && gNow.feelsLikeTemperature && typeof gNow.feelsLikeTemperature.degrees === 'number')
+      ? Math.round(gNow.feelsLikeTemperature.degrees) : Math.round(nowInst.air_temperature ?? 18),
+    conditionHe: (gNow && gNow.weatherCondition && gNow.weatherCondition.description && gNow.weatherCondition.description.text)
+      || wmoToHe(metSymbolToWmo(nowSym)),
+    humidity: (gNow && gNow.relativeHumidity != null) ? Math.round(gNow.relativeHumidity) : Math.round(nowInst.relative_humidity ?? 55),
+    windKmh: (gNow && gNow.wind && gNow.wind.speed && gNow.wind.speed.value != null)
+      ? Math.round(gNow.wind.speed.value) : Math.round((nowInst.wind_speed || 0) * 3.6),
+    windGustsKmh: Math.round((nowInst.wind_speed || 0) * 3.6),
+    windDirHe: windDirToHe(nowInst.wind_from_direction),
+    cloudCover: Math.round(nowInst.cloud_area_fraction ?? 20),
+    precipNowMm: 0
+  };
+
+  const todayIso = isoDateInIsrael(new Date()).dateKey;
+  const gByDate = {};
+  for (const gd of gDays) {
+    if (gd.displayDate) {
+      const ds = `${gd.displayDate.year}-${String(gd.displayDate.month).padStart(2, '0')}-${String(gd.displayDate.day).padStart(2, '0')}`;
+      gByDate[ds] = gd;
+    }
+  }
+
+  const forecast = [];
+  for (let idx = 0; idx < reqDays; idx++) {
+    const dt = new Date(Date.parse(todayIso + 'T12:00:00Z') + idx * 86400000);
+    const dateStr = dt.toISOString().slice(0, 10);
+    const lbl = dateLabelParts(dateStr, idx);
+    const hours = hourlyByDate[dateStr] || [];
+    const gd = gByDate[dateStr] || null;
+    const imsCityDay = (imsCity && imsCity.days && imsCity.days[dateStr]) || null;
+
+    const temps = hours.map(x => x.temp).filter(Number.isFinite);
+    const hums = hours.map(x => x.humidity).filter(Number.isFinite);
+    const winds = hours.map(x => x.wind).filter(Number.isFinite);
+    const rainSum = Number(hours.reduce((s, x) => s + (x.rainMm || 0), 0).toFixed(1));
+
+    const prevAvgMax = forecast.length ? Math.round(forecast.slice(-3).reduce((s, x) => s + x.maxC, 0) / Math.min(3, forecast.length)) : current.tempC + 3;
+    const prevAvgMin = forecast.length ? Math.round(forecast.slice(-3).reduce((s, x) => s + x.minC, 0) / Math.min(3, forecast.length)) : current.tempC - 5;
+
+    const maxC = (gd && gd.maxTemperature && typeof gd.maxTemperature.degrees === 'number')
+      ? Math.round(gd.maxTemperature.degrees)
+      : (temps.length ? Math.round(Math.max(...temps)) : (imsCityDay && imsCityDay['Maximum temperature'] ? Math.round(Number(imsCityDay['Maximum temperature'])) : prevAvgMax));
+    const minC = (gd && gd.minTemperature && typeof gd.minTemperature.degrees === 'number')
+      ? Math.round(gd.minTemperature.degrees)
+      : (temps.length ? Math.round(Math.min(...temps)) : (imsCityDay && imsCityDay['Minimum temperature'] ? Math.round(Number(imsCityDay['Minimum temperature'])) : prevAvgMin));
+
+    const gdRain = (gd && gd.daytimeForecast && gd.daytimeForecast.precipitation && gd.daytimeForecast.precipitation.probability)
+      ? gd.daytimeForecast.precipitation.probability.percent : null;
+    const rainProb = gdRain != null ? Math.round(gdRain) : (rainSum >= 1 ? 65 : (hours.some(x => x.rainProb >= 40) ? 40 : 10));
+    const conditionHe = (gd && gd.daytimeForecast && gd.daytimeForecast.weatherCondition && gd.daytimeForecast.weatherCondition.description && gd.daytimeForecast.weatherCondition.description.text)
+      || (hours.length ? wmoToHe(hours.reduce((b, x) => (x.code > b ? x.code : b), 0)) : 'מעונן חלקית');
+
+    const windMaxKmh = winds.length ? Math.round(Math.max(...winds)) : (current.windKmh || 15);
+    const humidityAvg = hums.length ? Math.round(hums.reduce((a, b) => a + b, 0) / hums.length) : current.humidity;
+    const periods = hours.length ? {
+      morning: summarizePeriodHours(hours.filter(x => x.hour >= 6 && x.hour <= 11)),
+      noon: summarizePeriodHours(hours.filter(x => x.hour >= 12 && x.hour <= 16)),
+      evening: summarizePeriodHours(hours.filter(x => x.hour >= 17 && x.hour <= 21)),
+      night: summarizePeriodHours(hours.filter(x => x.hour >= 22 || x.hour <= 5))
+    } : null;
+
+    forecast.push({
+      index: idx,
+      date: dateStr,
+      ...lbl,
+      conditionHe,
+      maxC,
+      minC,
+      feelsMaxC: maxC,
+      feelsMinC: minC,
+      rainProb,
+      rainMm: rainSum,
+      rainHours: hours.filter(x => x.rainMm >= 0.2).length,
+      windMaxKmh,
+      windGustsKmh: windMaxKmh,
+      windDirHe: windDirToHe(hours[0] && hours[0].windDirDeg),
+      humidityAvg,
+      uvMax: 5,
+      sunrise: '',
+      sunset: '',
+      periods,
+      imsText: (ims && ims.countryDays && ims.countryDays[dateStr]) || '',
+      imsCityDay,
+      tipHe: clothingTip(minC, maxC, rainProb, rainSum, windMaxKmh)
+    });
+  }
+
+  return {
+    source: [
+      ims && Object.keys(ims.countryDays || {}).length ? 'השירות המטאורולוגי הישראלי' : '',
+      gDays.length ? 'Google Weather' : '',
+      ts.length ? 'Met.no' : ''
+    ].filter(Boolean).join(' ו-') || 'Met.no',
+    place: target.name || 'ישראל',
+    lat: target.lat,
+    lon: target.lon,
+    imsIssueTime: (ims && ims.issueTime) || '',
+    imsCityName: imsCity ? imsCity.nameHeb : '',
+    imsCountryDays: (ims && ims.countryDays) || {},
+    current,
+    forecast
+  };
+}
+
 async function fetchDetailedForecast(loc, { days = 14, mapsKey = '', deadline = 0 } = {}) {
   const target = loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lon) ? loc : DEFAULT_CITY;
   const reqDays = Math.min(14, Math.max(1, Number(days) || 14));
@@ -238,31 +473,27 @@ async function fetchDetailedForecast(loc, { days = 14, mapsKey = '', deadline = 
     return { ...cached.data, place: target.name || cached.data.place };
   }
 
-  const omUrl = `https://api.open-meteo.com/v1/forecast?latitude=${target.lat}&longitude=${target.lon}` +
-    `&timezone=Asia%2FJerusalem&forecast_days=${reqDays}` +
-    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max,precipitation_sum,rain_sum,precipitation_hours,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
-    `&hourly=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,cloud_cover`;
-
-  const timeoutMs = deadline ? Math.min(12000, Math.max(2000, deadline - Date.now())) : 12000;
+  const timeoutMs = deadline ? Math.min(12000, Math.max(2500, deadline - Date.now())) : 12000;
   const [omRes, imsRes, googleNow] = await Promise.allSettled([
-    fetch(omUrl, { signal: AbortSignal.timeout(timeoutMs) }).then(async r => {
-      if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
-      return await r.json();
-    }),
+    fetchOpenMeteoWithRelay(target, reqDays, timeoutMs),
     fetchImsCountryAndCities().catch(() => null),
     mapsKey ? fetch(`https://weather.googleapis.com/v1/currentConditions:lookup?key=${encodeURIComponent(mapsKey)}&location.latitude=${target.lat}&location.longitude=${target.lon}&languageCode=he`, {
       signal: AbortSignal.timeout(6000)
     }).then(r => r.ok ? r.json() : null).catch(() => null) : Promise.resolve(null)
   ]);
 
-  if (omRes.status !== 'fulfilled' || !omRes.value || !omRes.value.daily) {
-    throw new Error('לא הצלחתי לשלוף את נתוני התחזית כרגע');
-  }
-  const om = omRes.value;
+  const om = omRes.status === 'fulfilled' ? omRes.value : null;
   const ims = imsRes.status === 'fulfilled' ? imsRes.value : null;
   const gNow = googleNow.status === 'fulfilled' ? googleNow.value : null;
   const imsCity = nearestImsCity(ims, target.lat, target.lon);
+
+  if (!om || !om.daily) {
+    const fb = await fetchMetNoAndGoogleFallback(target, reqDays, mapsKey, ims, imsCity, gNow);
+    if (!fb) throw new Error('לא הצלחתי לשלוף את נתוני התחזית כרגע');
+    forecastCache.set(cacheKey, { at: Date.now(), data: fb });
+    while (forecastCache.size > 40) forecastCache.delete(forecastCache.keys().next().value);
+    return fb;
+  }
 
   const c = om.current || {};
   const current = {
