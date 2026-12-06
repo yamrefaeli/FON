@@ -15,16 +15,7 @@ set -e
   done
 ) &
 
-# Wait briefly for bgutil to come up before serving API requests
-i=0
-while [ "$i" -lt 22 ]; do
-  if curl -sf http://127.0.0.1:4416/ping >/dev/null 2>&1; then
-    echo "[bgutil] שרת PO-Token מוכן"
-    break
-  fi
-  i=$((i + 1))
-  sleep 1
-done
+# Let Node start immediately to bind $PORT (bgutil warms up concurrently on 127.0.0.1:4416)
 
 # 2. Start userspace Cloudflare WARP proxy only if explicitly enabled (Render blocks UDP 2408)
 if [ "${ENABLE_WARP:-false}" = "true" ]; then

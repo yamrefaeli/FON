@@ -901,19 +901,39 @@ async function resolveViaFonDownloader(youtubeUrl, { mode = 'audio', quality = '
   }
 }
 
-async function startFonDownloaderJob({ url, mode = 'audio', quality = '480', format = 'mp3', maxPartMb = 18, maxDurationSec = 0, title = '' }, timeoutMs = 25000) {
+async function startFonDownloaderJob({ url, mode = 'audio', quality = '480', format = 'mp3', maxPartMb = 18, maxDurationSec = 0, title = '' }, timeoutMs = 55000) {
   const base = getDownloaderBase();
   if (!base) throw new Error('שירות ההורדות הנפרד (FON_DOWNLOADER_URL) לא מוגדר');
-  const r = await safeFetch(`${base}/jobs`, {
-    method: 'POST',
-    timeoutMs,
-    headers: downloaderHeaders(true),
-    body: JSON.stringify({ url, mode, quality, format, maxPartMb, maxDurationSec, title })
-  });
-  const txt = await readTextLimited(r, 256 * 1024);
-  const j = JSON.parse(txt || '{}');
-  if (!r.ok || !j.ok || !j.jobId) throw new Error(j.error || `HTTP ${r.status}`);
-  return { ok: true, jobId: j.jobId };
+  const payload = JSON.stringify({ url, mode, quality, format, maxPartMb, maxDurationSec, title });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await safeFetch(`${base}/jobs`, {
+        method: 'POST',
+        timeoutMs,
+        headers: downloaderHeaders(true),
+        body: payload
+      });
+      if ((r.status === 502 || r.status === 503 || r.status === 504) && attempt === 0) {
+        await new Promise(res => setTimeout(res, 2500));
+        continue;
+      }
+      const txt = await readTextLimited(r, 256 * 1024);
+      const j = JSON.parse(txt || '{}');
+      if (!r.ok || !j.ok || !j.jobId) {
+        const err = new Error(j.errorHe || j.error || `HTTP ${r.status}`);
+        err.code = j.code || (r.status === 429 ? 'BUSY_OR_LIMIT' : '');
+        throw err;
+      }
+      return { ok: true, jobId: j.jobId };
+    } catch (e) {
+      const isTimeout = e && (e.name === 'TimeoutError' || e.name === 'AbortError' || /timeout|aborted|fetch failed/i.test(String(e.message || '')));
+      if (isTimeout && attempt === 0) {
+        await new Promise(res => setTimeout(res, 2500));
+        continue;
+      }
+      throw e;
+    }
+  }
 }
 
 async function pollFonDownloaderJob(jobId, timeoutMs = 12000) {

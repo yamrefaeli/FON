@@ -25,6 +25,7 @@ const PIP = '/opt/venv/bin/pip';
 const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_BIN || 'ffprobe';
 const MAX_CONCURRENT_JOBS = 2;
+const MAX_DAILY_DOWNLOADS = Math.max(1, Number(process.env.MAX_DAILY_DOWNLOADS) || 50);
 const JOB_TTL_MS = 20 * 60 * 1000;
 const JOB_STALL_TIMEOUT_MS = 6 * 60 * 1000;
 const JOB_MAX_LIFETIME_MS = 90 * 60 * 1000;
@@ -39,10 +40,77 @@ const PHASE_HE = {
   error: 'שגיאה'
 };
 
+function getIsraelDateKey(date = new Date()) {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(date);
+  } catch (e) {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+const dailyQuota = {
+  day: getIsraelDateKey(),
+  count: 0,
+  videoIds: new Set()
+};
+
+function syncDailyQuotaDay() {
+  const today = getIsraelDateKey();
+  if (dailyQuota.day !== today) {
+    dailyQuota.day = today;
+    dailyQuota.count = 0;
+    dailyQuota.videoIds.clear();
+  }
+  return dailyQuota;
+}
+
+function extractYtVideoId(url) {
+  const s = String(url || '').trim();
+  if (!isYouTubeUrl(s)) return '';
+  const m = /(?:v=|youtu\.be\/|\/embed\/|\/shorts\/|\/live\/)([a-zA-Z0-9_-]{11})/.exec(s);
+  return m ? m[1] : s.slice(0, 120);
+}
+
+function checkYouTubeDailyQuota(url) {
+  const q = syncDailyQuotaDay();
+  if (!isYouTubeUrl(url)) {
+    return { allowed: true, day: q.day, used: q.count, limit: MAX_DAILY_DOWNLOADS, remaining: Math.max(0, MAX_DAILY_DOWNLOADS - q.count) };
+  }
+  const vid = extractYtVideoId(url);
+  if (vid && q.videoIds.has(vid)) {
+    return { allowed: true, alreadyCounted: true, vid, day: q.day, used: q.count, limit: MAX_DAILY_DOWNLOADS, remaining: Math.max(0, MAX_DAILY_DOWNLOADS - q.count) };
+  }
+  const allowed = q.count < MAX_DAILY_DOWNLOADS;
+  return { allowed, alreadyCounted: false, vid, day: q.day, used: q.count, limit: MAX_DAILY_DOWNLOADS, remaining: Math.max(0, MAX_DAILY_DOWNLOADS - q.count) };
+}
+
+function recordYouTubeDownload(url) {
+  const q = syncDailyQuotaDay();
+  if (!isYouTubeUrl(url)) return q;
+  const vid = extractYtVideoId(url);
+  if (vid && q.videoIds.has(vid)) return q;
+  if (vid) q.videoIds.add(vid);
+  q.count++;
+  return q;
+}
+
+function getDailyQuotaSnapshot() {
+  const q = syncDailyQuotaDay();
+  return {
+    day: q.day,
+    used: q.count,
+    limit: MAX_DAILY_DOWNLOADS,
+    remaining: Math.max(0, MAX_DAILY_DOWNLOADS - q.count)
+  };
+}
+
 function translateYtDlpErrorHe(raw) {
   const s = String(raw || '');
+  if (/DAILY_LIMIT_REACHED|מגבלת\s*\d+\s*ההורדות\s*היומית/i.test(s)) {
+    return `הגעת למגבלת ${MAX_DAILY_DOWNLOADS} ההורדות היומית מיוטיוב לשמירה על החשבון מפני חסימה. ניתן להמשיך להוריד מחר.`;
+  }
   if (/sign in to confirm you.?re not a bot|login_required/i.test(s)) {
-    return 'יוטיוב דורש אימות לחיבור משרת ענן (יש להגדיר עוגיות יוטיוב ב-YTDLP_COOKIES_TXT או פרוקסי ב-YTDLP_PROXY)';
+    return 'יוטיוב דורש אימות לחיבור משרת ענן (יש לעדכן עוגיות יוטיוב בדף הניהול או להשתמש במקור חלופי)';
   }
   if (/sign in to confirm your age|age.?restricted/i.test(s)) {
     return 'הסרטון מוגבל בגיל ודורש חשבון יוטיוב מאומת';
@@ -66,43 +134,53 @@ function checkAuth(req, res, next) {
   next();
 }
 
+const AUTH_COOKIE_NAMES = new Set(['SID', 'HSID', 'SSID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', 'LOGIN_INFO']);
+
 function normalizeNetscapeCookies(raw) {
   let txt = String(raw || '').trim();
-  if (!txt) return { text: '', lines: 0 };
+  if (!txt) return { text: '', lines: 0, hasAuthCookies: false };
   if (!txt.includes('\n') && txt.includes('\\n')) txt = txt.replace(/\\n/g, '\n');
   txt = txt.replace(/\r\n/g, '\n');
   const rawLines = txt.split('\n');
-  const validCount = rawLines.filter(l => {
+  let validCount = 0;
+  let hasAuthCookies = false;
+  for (const l of rawLines) {
     const t = l.trim();
-    return t && (!t.startsWith('#') || t.startsWith('#HttpOnly_')) && t.split('\t').length >= 6;
-  }).length;
-  if (!validCount) return { text: '', lines: 0 };
+    if (!t || (t.startsWith('#') && !t.startsWith('#HttpOnly_'))) continue;
+    const cols = t.split('\t');
+    if (cols.length >= 6) {
+      validCount++;
+      const name = String(cols[5] || '').trim();
+      if (AUTH_COOKIE_NAMES.has(name)) hasAuthCookies = true;
+    }
+  }
+  if (!validCount) return { text: '', lines: 0, hasAuthCookies: false };
   if (!/^# Netscape HTTP Cookie File/i.test(txt)) {
     txt = '# Netscape HTTP Cookie File\n' + txt;
   }
-  return { text: txt + (txt.endsWith('\n') ? '' : '\n'), lines: validCount };
+  return { text: txt + (txt.endsWith('\n') ? '' : '\n'), lines: validCount, hasAuthCookies };
 }
 
 function getCookiesStatus() {
   if (fs.existsSync(LIVE_COOKIES_PATH)) {
     try {
       const parsed = normalizeNetscapeCookies(fs.readFileSync(LIVE_COOKIES_PATH, 'utf8'));
-      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'admin', text: parsed.text, path: LIVE_COOKIES_PATH };
+      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, hasAuthCookies: parsed.hasAuthCookies, source: 'admin', text: parsed.text, path: LIVE_COOKIES_PATH };
     } catch (e) {}
   }
   const envTxt = String(process.env.YTDLP_COOKIES_TXT || '').trim();
   if (envTxt) {
     const parsed = normalizeNetscapeCookies(envTxt);
-    if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'env_txt', text: parsed.text, path: ENV_COOKIES_PATH };
+    if (parsed.lines > 0) return { configured: true, lines: parsed.lines, hasAuthCookies: parsed.hasAuthCookies, source: 'env_txt', text: parsed.text, path: ENV_COOKIES_PATH };
   }
   const b64 = String(process.env.YTDLP_COOKIES_B64 || '').trim();
   if (b64) {
     try {
       const parsed = normalizeNetscapeCookies(Buffer.from(b64, 'base64').toString('utf8'));
-      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'env_b64', text: parsed.text, path: ENV_COOKIES_PATH };
+      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, hasAuthCookies: parsed.hasAuthCookies, source: 'env_b64', text: parsed.text, path: ENV_COOKIES_PATH };
     } catch (e) {}
   }
-  return { configured: false, lines: 0, source: 'none', text: '', path: '' };
+  return { configured: false, lines: 0, hasAuthCookies: false, source: 'none', text: '', path: '' };
 }
 
 let cookiesInvalidatedAt = 0;
@@ -175,7 +253,7 @@ function baseYtDlpArgs(extraClientArgs = null, useProxy = false, allowCookies = 
     args.push('--extractor-args', extraClientArgs);
   }
   if (cookiesArgs.length) {
-    args.push('--sleep-requests', '1');
+    args.push('--sleep-requests', '1.25');
   }
   if (useProxy && WARP_PROXY) {
     args.push('--proxy', WARP_PROXY);
@@ -208,6 +286,30 @@ async function pingPotServer() {
   }
 }
 
+async function ensurePotReady(maxWaitMs = 8000) {
+  if (healthState.pot_server_ok) return true;
+  if (process.uptime() >= 45) {
+    const ping = await pingPotServer();
+    if (ping.ok) {
+      healthState.pot_server_ok = true;
+      healthState.pot_version = ping.version || healthState.pot_version || '';
+      return true;
+    }
+    return false;
+  }
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const ping = await pingPotServer();
+    if (ping.ok) {
+      healthState.pot_server_ok = true;
+      healthState.pot_version = ping.version || healthState.pot_version || '';
+      return true;
+    }
+    await new Promise(r => setTimeout(r, 500));
+  }
+  return false;
+}
+
 const healthState = {
   ready: false,
   ytdlp_version: '',
@@ -219,6 +321,7 @@ const healthState = {
   warp_status: '',
   proxy_configured: !!USER_PROXY_URL,
   cookies_configured: false,
+  has_auth_cookies: false,
   cookies_valid: true,
   cookies_warning: '',
   cookies_lines: 0,
@@ -267,6 +370,7 @@ async function refreshHealthState() {
   }
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
+  healthState.has_auth_cookies = !!cStat.hasAuthCookies;
   healthState.cookies_lines = cStat.lines;
   healthState.cookies_valid = cStat.configured ? !cookiesInvalidatedAt : false;
   healthState.cookies_warning = cookiesWarning;
@@ -380,6 +484,7 @@ app.get('/health', (req, res) => {
   const activeJobs = [...jobs.values()].filter(j => j.status === 'running' || j.status === 'queued').length;
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
+  healthState.has_auth_cookies = !!cStat.hasAuthCookies;
   healthState.cookies_lines = cStat.lines;
   healthState.cookies_valid = cStat.configured ? !cookiesInvalidatedAt : false;
   healthState.cookies_warning = cookiesWarning;
@@ -388,6 +493,7 @@ app.get('/health', (req, res) => {
     ok: true,
     ...healthState,
     cookies_source: cStat.source,
+    daily_downloads: getDailyQuotaSnapshot(),
     active_jobs: activeJobs,
     uptime_s: Math.round(process.uptime())
   });
@@ -406,8 +512,18 @@ app.post('/admin/cookies', checkAuth, (req, res) => {
   fs.writeFileSync(LIVE_COOKIES_PATH, parsed.text, { mode: 0o600 });
   clearCookiesInvalid();
   healthState.cookies_configured = true;
+  healthState.has_auth_cookies = !!parsed.hasAuthCookies;
   healthState.cookies_lines = parsed.lines;
-  res.json({ ok: true, cookies_configured: true, cookies_valid: true, cookies_lines: parsed.lines, message: 'עוגיות יוטיוב עודכנו בהצלחה' });
+  res.json({
+    ok: true,
+    cookies_configured: true,
+    has_auth_cookies: !!parsed.hasAuthCookies,
+    cookies_valid: true,
+    cookies_lines: parsed.lines,
+    message: parsed.hasAuthCookies
+      ? 'עוגיות יוטיוב מאומתות עודכנו בהצלחה'
+      : 'קובץ העוגיות עודכן, אך לא נמצאו בו עוגיות התחברות (SID/SAPISID/LOGIN_INFO) — ייתכן שיוטיוב יבקש אימות'
+  });
 });
 
 app.delete('/admin/cookies', checkAuth, (req, res) => {
@@ -416,12 +532,140 @@ app.delete('/admin/cookies', checkAuth, (req, res) => {
   clearCookiesInvalid();
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
+  healthState.has_auth_cookies = !!cStat.hasAuthCookies;
   healthState.cookies_lines = cStat.lines;
-  res.json({ ok: true, cookies_configured: cStat.configured, cookies_lines: cStat.lines, message: 'עוגיות הפעילות הוסרו' });
+  res.json({ ok: true, cookies_configured: cStat.configured, has_auth_cookies: !!cStat.hasAuthCookies, cookies_lines: cStat.lines, message: 'עוגיות הפעילות הוסרו' });
+});
+
+app.post('/admin/quota/reset', checkAuth, (req, res) => {
+  const q = syncDailyQuotaDay();
+  const used = Number(req.body && req.body.used);
+  if (Number.isFinite(used) && used >= 0) {
+    q.count = Math.min(MAX_DAILY_DOWNLOADS, Math.round(used));
+  } else {
+    q.count = 0;
+    q.videoIds.clear();
+  }
+  res.json({ ok: true, daily_downloads: getDailyQuotaSnapshot(), message: 'מכסת ההורדות היומית עודכנה' });
+});
+
+app.get('/admin', (req, res) => {
+  const prefillSecret = String(req.query.secret || '').replace(/[<>"'&]/g, '');
+  res.type('text/html').send(`<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ניהול שרת ההורדות — FON Downloader</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;line-height:1.5}
+    .wrap{max-width:740px;margin:0 auto}
+    .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;margin-bottom:18px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+    h1{margin:0 0 6px;font-size:22px;color:#38bdf8}
+    h2{margin:0 0 12px;font-size:16px;color:#f8fafc}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+    .stat{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px 12px}
+    .stat .k{font-size:12px;color:#94a3b8}
+    .stat .v{font-size:15px;font-weight:700;margin-top:2px}
+    .ok{color:#4ade80}.warn{color:#fbbf24}.bad{color:#f87171}
+    input,textarea{width:100%;box-sizing:border-box;background:#0f172a;color:#f1f5f9;border:1px solid #475569;border-radius:10px;padding:10px;font-family:inherit;font-size:14px;margin-bottom:10px}
+    textarea{min-height:120px;font-family:monospace;font-size:12px;direction:ltr}
+    .drop{border:2px dashed #38bdf8;border-radius:12px;padding:22px;text-align:center;cursor:pointer;background:rgba(56,189,248,.06);margin-bottom:12px}
+    .drop.over{background:rgba(56,189,248,.16)}
+    button{background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;margin-left:8px;margin-bottom:6px}
+    button.sec{background:#475569}
+    button.danger{background:#b91c1c}
+    pre{background:#020617;border:1px solid #334155;border-radius:10px;padding:12px;overflow:auto;direction:ltr;text-align:left;font-size:12px;max-height:260px}
+    .msg{padding:10px 12px;border-radius:10px;margin-top:10px;display:none}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>ניהול שרת ההורדות (fon-downloader)</h1>
+    <div style="color:#94a3b8;font-size:13px">ניהול עוגיות יוטיוב, מגבלת 50 הורדות יומית ובדיקת תקינות</div>
+  </div>
+  <div class="card">
+    <h2>סטטוס חי</h2>
+    <div id="stats" class="grid">טוען נתונים...</div>
+  </div>
+  <div class="card">
+    <h2>מפתח גישה (DOWNLOADER_SECRET)</h2>
+    <input id="sec" type="password" placeholder="הדבק את DOWNLOADER_SECRET" value="${prefillSecret}" />
+    <div class="drop" id="drop" onclick="document.getElementById('fileIn').click()">
+      גרור ושחרר כאן קובץ <b>cookies.txt</b> או לחץ לבחירת קובץ
+      <input id="fileIn" type="file" accept=".txt,text/plain" style="display:none" />
+    </div>
+    <textarea id="txt" placeholder="# Netscape HTTP Cookie File&#10;או הדבק כאן את תוכן קובץ cookies.txt..."></textarea>
+    <div>
+      <button onclick="saveCookies()">שמור ועדכן עוגיות</button>
+      <button class="sec" onclick="loadHealth()">רענן סטטוס</button>
+      <button class="sec" onclick="resetQuota()">אפס מונה יומי</button>
+      <button class="danger" onclick="delCookies()">מחק עוגיות</button>
+    </div>
+    <div id="msg" class="msg"></div>
+  </div>
+  <div class="card">
+    <h2>בדיקת קישור יוטיוב (/diag)</h2>
+    <input id="testUrl" type="text" dir="ltr" value="https://www.youtube.com/watch?v=jNQXAC9IVRw" />
+    <button onclick="runDiag()">הרץ בדיקה</button>
+    <pre id="diagOut" style="display:none"></pre>
+  </div>
+</div>
+<script>
+const secEl = document.getElementById('sec');
+if (secEl.value) localStorage.setItem('dl_sec', secEl.value);
+else secEl.value = localStorage.getItem('dl_sec') || '';
+secEl.addEventListener('change', () => localStorage.setItem('dl_sec', secEl.value.trim()));
+function headers(json){ const h={}; if(json) h['Content-Type']='application/json'; if(secEl.value.trim()) h['x-downloader-secret']=secEl.value.trim(); return h; }
+function showMsg(text, ok){ const m=document.getElementById('msg'); m.style.display='block'; m.style.background=ok?'rgba(34,197,94,.16)':'rgba(239,68,68,.18)'; m.style.border='1px solid '+(ok?'#22c55e':'#ef4444'); m.textContent=text; }
+async function loadHealth(){
+  try{
+    const r = await fetch('/health'); const j = await r.json();
+    const d = j.daily_downloads || {};
+    document.getElementById('stats').innerHTML = [
+      ['מכסה יומית', (d.used||0)+' / '+(d.limit||50)+' ('+(d.day||'')+')', (d.remaining>5?'ok':'warn')],
+      ['PO-Token Server', j.pot_server_ok ? 'פעיל '+(j.pot_version||'') : 'לא זמין', j.pot_server_ok?'ok':'bad'],
+      ['עוגיות מוגדרות', j.cookies_configured ? (j.cookies_lines+' שורות ('+j.cookies_source+')') : 'לא', j.cookies_configured?'ok':'warn'],
+      ['עוגיות התחברות', j.has_auth_cookies ? 'קיימות (SID/LOGIN)' : 'חסרות', j.has_auth_cookies?'ok':'warn'],
+      ['תוקף עוגיות', j.cookies_valid ? 'תקין' : 'פג תוקף / נדחה', j.cookies_valid?'ok':'bad'],
+      ['גרסת yt-dlp', j.ytdlp_version || 'טוען...', 'ok']
+    ].map(([k,v,c])=>'<div class="stat"><div class="k">'+k+'</div><div class="v '+c+'">'+v+'</div></div>').join('');
+  }catch(e){ document.getElementById('stats').textContent='שגיאה בטעינת סטטוס: '+e.message; }
+}
+const drop = document.getElementById('drop');
+drop.addEventListener('dragover', e=>{e.preventDefault();drop.classList.add('over');});
+drop.addEventListener('dragleave', ()=>drop.classList.remove('over'));
+drop.addEventListener('drop', async e=>{e.preventDefault();drop.classList.remove('over'); if(e.dataTransfer.files[0]) document.getElementById('txt').value=await e.dataTransfer.files[0].text();});
+document.getElementById('fileIn').addEventListener('change', async e=>{ if(e.target.files[0]) document.getElementById('txt').value=await e.target.files[0].text(); });
+async function saveCookies(){
+  const txt = document.getElementById('txt').value;
+  if(!txt.trim()) return showMsg('יש לבחור קובץ או להדביק עוגיות קודם', false);
+  const r = await fetch('/admin/cookies', {method:'POST', headers:headers(true), body:JSON.stringify({cookies_txt:txt})});
+  const j = await r.json(); showMsg(j.message||j.error||'הושלם', !!j.ok); loadHealth();
+}
+async function delCookies(){
+  const r = await fetch('/admin/cookies', {method:'DELETE', headers:headers(false)});
+  const j = await r.json(); showMsg(j.message||j.error||'הוסר', !!j.ok); loadHealth();
+}
+async function resetQuota(){
+  const r = await fetch('/admin/quota/reset', {method:'POST', headers:headers(true), body:'{}'});
+  const j = await r.json(); showMsg(j.message||j.error||'אופס', !!j.ok); loadHealth();
+}
+async function runDiag(){
+  const u = document.getElementById('testUrl').value.trim();
+  const out = document.getElementById('diagOut'); out.style.display='block'; out.textContent='בודק...';
+  const r = await fetch('/diag?url='+encodeURIComponent(u), {headers:headers(false)});
+  const j = await r.json(); out.textContent = j.ytdlpVerbose || JSON.stringify(j,null,2); loadHealth();
+}
+loadHealth();
+</script>
+</body>
+</html>`);
 });
 
 app.get('/diag', checkAuth, async (req, res) => {
-  await refreshHealthState();
+  await Promise.all([refreshHealthState(), ensurePotReady(4000)]);
   const testUrl = String(req.query.url || '').trim();
   let ytdlpVerbose = '';
   if (testUrl && /^https?:\/\//i.test(testUrl)) {
@@ -437,10 +681,10 @@ app.get('/diag', checkAuth, async (req, res) => {
       ytdlpVerbose = String((e.stdout || '') + '\n' + (e.stderr || '') + '\n' + e.message).slice(0, 3500);
     }
   }
-  res.json({ ok: true, health: healthState, ytdlpVerbose });
+  res.json({ ok: true, health: healthState, daily_downloads: getDailyQuotaSnapshot(), ytdlpVerbose });
 });
 
-app.get('/', (req, res) => res.json({ service: 'fon-downloader', ok: true, warp_ok: healthState.warp_ok }));
+app.get('/', (req, res) => res.json({ service: 'fon-downloader', ok: true, warp_ok: healthState.warp_ok, daily_downloads: getDailyQuotaSnapshot() }));
 
 // Resolve direct stream URL + metadata via yt-dlp + bgutil + cookie-less & SoundCloud fallbacks
 app.post('/resolve', checkAuth, async (req, res) => {
@@ -453,6 +697,8 @@ app.post('/resolve', checkAuth, async (req, res) => {
   const reqTitle = String((req.body && req.body.title) || '').trim();
   const fmt = formatSelector(mode, quality);
   const sortArgs = sortArgsForMode(mode, quality);
+
+  if (isYouTubeUrl(url)) await ensurePotReady(8000);
 
   const tryResolve = async (targetUrl, att) => {
     const args = [
@@ -487,27 +733,33 @@ app.post('/resolve', checkAuth, async (req, res) => {
     };
   };
 
-  const attempts = await buildYtDlpAttempts(url);
+  const quota = checkYouTubeDailyQuota(url);
   const errs = [];
-  let skipCookies = false;
-  for (const att of attempts) {
-    if (skipCookies && att.allowCookies) continue;
-    try {
-      const result = await tryResolve(url, att);
-      if (att.allowCookies) clearCookiesInvalid();
-      return res.json(result);
-    } catch (e) {
-      const fullMsg = String(e.stderr || e.message || e);
-      const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 220);
-      errs.push(`${att.label}: ${msg}`);
-      if (att.allowCookies && isCookiesError(fullMsg)) {
-        markCookiesInvalid();
-        skipCookies = true;
+  if (quota.allowed) {
+    const attempts = await buildYtDlpAttempts(url);
+    let skipCookies = false;
+    for (const att of attempts) {
+      if (skipCookies && att.allowCookies) continue;
+      try {
+        const result = await tryResolve(url, att);
+        if (att.allowCookies) clearCookiesInvalid();
+        if (isYouTubeUrl(url)) recordYouTubeDownload(url);
+        return res.json(result);
+      } catch (e) {
+        const fullMsg = String(e.stderr || e.message || e);
+        const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 220);
+        errs.push(`${att.label}: ${msg}`);
+        if (att.allowCookies && isCookiesError(fullMsg)) {
+          markCookiesInvalid();
+          skipCookies = true;
+        }
       }
     }
+  } else {
+    errs.push(`DAILY_LIMIT_REACHED: ${quota.used}/${quota.limit}`);
   }
 
-  // Ironclad audio fallback: if YouTube blocked datacenter IP, resolve exact track on SoundCloud via oEmbed title
+  // Ironclad audio fallback: if YouTube blocked or hit daily limit, resolve exact track on SoundCloud via oEmbed title
   if (mode === 'audio' && isYouTubeUrl(url)) {
     const fallbackTitle = reqTitle || await fetchYouTubeOEmbedTitle(url);
     if (fallbackTitle && fallbackTitle.length >= 3) {
@@ -523,7 +775,8 @@ app.post('/resolve', checkAuth, async (req, res) => {
   const summary = errs.join(' | ').slice(0, 700);
   const errorHe = translateYtDlpErrorHe(summary);
   console.warn('[resolve failed]', summary);
-  return res.status(502).json({ ok: false, error: summary || 'resolve failed', errorHe, attempts: errs });
+  const code = !quota.allowed ? 'DAILY_LIMIT_REACHED' : undefined;
+  return res.status(code ? 429 : 502).json({ ok: false, ...(code ? { code } : {}), error: summary || 'resolve failed', errorHe, attempts: errs });
 });
 
 function parseEtaVal(raw) {
@@ -741,29 +994,36 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
   };
 
   return (async () => {
-    const attempts = await buildYtDlpAttempts(url);
+    if (isYouTubeUrl(url)) await ensurePotReady(8000);
+    const quota = checkYouTubeDailyQuota(url);
     const errs = [];
-    let skipCookies = false;
-    for (const att of attempts) {
-      if (skipCookies && att.allowCookies) continue;
-      try {
-        job.percent = 0;
-        job.etaSec = null;
-        job.phase = 'downloading';
-        job.downloadStartedAt = Date.now();
-        await attemptOne(att, url);
-        if (att.allowCookies) clearCookiesInvalid();
-        return;
-      } catch (e) {
-        const fullMsg = String(e.message || e);
-        const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 180);
-        errs.push(`${att.label}: ${msg}`);
-        if (att.allowCookies && isCookiesError(fullMsg)) {
-          markCookiesInvalid();
-          skipCookies = true;
+    if (quota.allowed) {
+      const attempts = await buildYtDlpAttempts(url);
+      let skipCookies = false;
+      for (const att of attempts) {
+        if (skipCookies && att.allowCookies) continue;
+        try {
+          job.percent = 0;
+          job.etaSec = null;
+          job.phase = 'downloading';
+          job.downloadStartedAt = Date.now();
+          await attemptOne(att, url);
+          if (att.allowCookies) clearCookiesInvalid();
+          if (isYouTubeUrl(url)) recordYouTubeDownload(url);
+          return;
+        } catch (e) {
+          const fullMsg = String(e.message || e);
+          const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 180);
+          errs.push(`${att.label}: ${msg}`);
+          if (att.allowCookies && isCookiesError(fullMsg)) {
+            markCookiesInvalid();
+            skipCookies = true;
+          }
+          cleanRaw();
         }
-        cleanRaw();
       }
+    } else {
+      errs.push(`DAILY_LIMIT_REACHED: ${quota.used}/${quota.limit}`);
     }
 
     // Ironclad audio fallback: download matching track from SoundCloud via YouTube oEmbed title
@@ -947,6 +1207,11 @@ app.post('/jobs', checkAuth, (req, res) => {
   }
 
   const mode = String(b.mode || 'audio').toLowerCase() === 'video' ? 'video' : 'audio';
+  const quota = checkYouTubeDailyQuota(url);
+  if (!quota.allowed && mode !== 'audio') {
+    const limitMsg = `הגעת למגבלת ${MAX_DAILY_DOWNLOADS} ההורדות היומית מיוטיוב לשמירה על החשבון מפני חסימה. ניתן להמשיך להוריד מחר.`;
+    return res.status(429).json({ ok: false, code: 'DAILY_LIMIT_REACHED', error: limitMsg, errorHe: limitMsg, daily_downloads: getDailyQuotaSnapshot() });
+  }
   const quality = String(b.quality || (mode === 'video' ? '480' : '128')).replace(/\D/g, '') || '480';
   const format = ['mp3', 'mp4', 'wav8k'].includes(String(b.format || '').toLowerCase())
     ? String(b.format).toLowerCase()
@@ -1007,6 +1272,7 @@ app.get('/jobs/:id', checkAuth, (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).json({ ok: false, error: 'המשימה לא נמצאה' });
   const errorHe = job.error ? translateYtDlpErrorHe(job.error) : '';
+  const code = /^DAILY_LIMIT_REACHED/i.test(job.error || '') ? 'DAILY_LIMIT_REACHED' : '';
   res.json({
     ok: true,
     id: job.id,
@@ -1032,7 +1298,8 @@ app.get('/jobs/:id', checkAuth, (req, res) => {
     partCountEst: job.partCountEst,
     parts: job.parts.map(({ index, filename, size, mimeType }) => ({ index, filename, size, mimeType })),
     error: job.error,
-    errorHe
+    errorHe,
+    ...(code ? { code } : {})
   });
 });
 
@@ -1240,9 +1507,9 @@ app.get('/radio/sample', checkAuth, async (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`fon-downloader מאזין בפורט ${PORT} (שרת POT: ${POT_BASE_URL})`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`fon-downloader מאזין בפורט ${PORT} (שרת POT: ${POT_BASE_URL}, מגבלה יומית: ${MAX_DAILY_DOWNLOADS})`);
   });
 }
 
-module.exports = { app, translateYtDlpErrorHe, getCookiesStatus };
+module.exports = { app, translateYtDlpErrorHe, getCookiesStatus, checkYouTubeDailyQuota, recordYouTubeDownload, MAX_DAILY_DOWNLOADS };

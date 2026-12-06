@@ -297,7 +297,11 @@ function isoDateInIsrael(dateObj) {
   }
 }
 
+let openMeteoCooldownUntil = 0;
+
 async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
+  if (Date.now() < openMeteoCooldownUntil) return null;
+
   const qs = `latitude=${target.lat}&longitude=${target.lon}` +
     `&timezone=Asia%2FJerusalem&forecast_days=${reqDays}` +
     `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
@@ -310,7 +314,7 @@ async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
     try {
       const rEdge = await fetch(`${edgeBase}/cache/open-meteo?${qs}`, {
         headers: edgeCacheHeaders(),
-        signal: AbortSignal.timeout(Math.min(12000, timeoutMs || 12000))
+        signal: AbortSignal.timeout(Math.min(10000, timeoutMs || 10000))
       });
       if (rEdge.ok) {
         const jEdge = await rEdge.json().catch(() => null);
@@ -325,6 +329,11 @@ async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
       signal: AbortSignal.timeout(timeoutMs)
     });
     if (!r.ok) {
+      if (r.status === 429) {
+        openMeteoCooldownUntil = Date.now() + 30 * 60 * 1000;
+        console.warn('Open-Meteo HTTP 429: entering 30m cooldown and using IMS + Google + Met.no');
+        return null;
+      }
       const txt = await r.text().catch(() => '');
       throw new Error(`Open-Meteo HTTP ${r.status} ${txt.slice(0, 100)}`);
     }
@@ -336,14 +345,14 @@ async function fetchOpenMeteoWithRelay(target, reqDays, timeoutMs) {
   }
 
   const dlBase = String(process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
-  if (dlBase) {
+  if (dlBase && dlBase !== edgeBase) {
     try {
       const dlSec = String(process.env.DOWNLOADER_SECRET || '').trim();
       const headers = { 'User-Agent': 'KavAI-Weather/5.1' };
       if (dlSec) headers['x-downloader-secret'] = dlSec;
       const r2 = await fetch(`${dlBase}/open-meteo?${qs}`, {
         headers,
-        signal: AbortSignal.timeout(14000)
+        signal: AbortSignal.timeout(12000)
       });
       if (r2.ok) {
         const j2 = await r2.json();

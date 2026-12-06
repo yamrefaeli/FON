@@ -184,6 +184,7 @@ const REC_SILENCE = String(intEnv('REC_SILENCE_SEC', 3, 2, 5));
 const KB_WAIT = intEnv('KBD_WAIT', 45, 10, 120);
 const WAIT_SEC = intEnv('INPUT_WAIT_SEC', 8, 3, 20);
 const DAILY_TURN_LIMIT = intEnv('DAILY_TURN_LIMIT', 200, 10, 100000);
+const DAILY_DOWNLOAD_LIMIT = intEnv('DAILY_DOWNLOAD_LIMIT', 50, 1, 500);
 const LIBRARY_SIZE = intEnv('LIBRARY_SIZE', 15, 3, 60);
 const MEDIA_MAX_SEC = intEnv('MEDIA_MAX_MINUTES', 180, 10, 360) * 60;
 const PART_SEC = intEnv('MEDIA_PART_MINUTES', 20, 1, 45) * 60;
@@ -3698,33 +3699,43 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
     || (/youtube\.com|youtu\.be/i.test(item.pageUrl || '') ? item.pageUrl : '')
     || (String(item.id || '').startsWith('yt_') ? `https://www.youtube.com/watch?v=${item.id.slice(3)}` : '');
   if (ytSource && process.env.FON_DOWNLOADER_URL) {
-    let dlJobId = '';
-    try {
-      const started = await startFonDownloaderJob({
-        url: ytSource,
-        mode: 'audio',
-        format: 'mp3',
-        maxDurationSec: item.maxDurationSec || 0,
-        title: item.title || 'audio'
-      }, 30000);
-      dlJobId = typeof started === 'string' ? started : (started && started.jobId);
-      if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
-      const st = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel: 'השמע', formatLabel: 'MP3' });
-      const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, st.parts[0].index), {
-        headers: downloaderHeaders(false),
-        timeoutMs: 300000
-      });
-      if (!rPart.ok) throw new Error(`שגיאה במשיכת השמע (${rPart.status})`);
-      const buf = Buffer.from(await rPart.arrayBuffer());
-      if (buf.length > maxBytes) throw new UserError('קובץ המדיה גדול מדי');
-      if (buf.length < 2048) throw new UserError('קובץ השמע שירד ריק');
-      fs.writeFileSync(file, buf);
-      return;
-    } catch (e) {
-      if (e.message === 'cancelled' || isBudget(e) || e instanceof UserError) throw e;
-      lastErr = e;
-    } finally {
-      if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
+    const quotaCheck = canUseYoutubeDownload(ytSource);
+    if (!quotaCheck.allowed) {
+      lastErr = Object.assign(
+        new Error(`הגעתם למגבלת ההורדות היומית מיוטיוב (${DAILY_DOWNLOAD_LIMIT} הורדות ביום)`),
+        { code: 'DAILY_LIMIT_REACHED' }
+      );
+    } else {
+      let dlJobId = '';
+      try {
+        await syncSavedCookiesToDownloader(false).catch(() => {});
+        const started = await startFonDownloaderJob({
+          url: ytSource,
+          mode: 'audio',
+          format: 'mp3',
+          maxDurationSec: item.maxDurationSec || 0,
+          title: item.title || 'audio'
+        }, 55000);
+        dlJobId = typeof started === 'string' ? started : (started && started.jobId);
+        if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
+        const st = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel: 'השמע', formatLabel: 'MP3' });
+        const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, st.parts[0].index), {
+          headers: downloaderHeaders(false),
+          timeoutMs: 300000
+        });
+        if (!rPart.ok) throw new Error(`שגיאה במשיכת השמע (${rPart.status})`);
+        const buf = Buffer.from(await rPart.arrayBuffer());
+        if (buf.length > maxBytes) throw new UserError('קובץ המדיה גדול מדי');
+        if (buf.length < 2048) throw new UserError('קובץ השמע שירד ריק');
+        fs.writeFileSync(file, buf);
+        if (st.fallbackSource !== 'soundcloud') markYoutubeDownloadUsed(ytSource);
+        return;
+      } catch (e) {
+        if (e.message === 'cancelled' || isBudget(e)) throw e;
+        lastErr = e;
+      } finally {
+        if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
+      }
     }
   }
 
@@ -3754,10 +3765,12 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
     }
   }
 
-  // ניסיון חלופי בעת דרישת אימות ביוטיוב: חיפוש גרסת אודיו ישירה ב-SoundCloud או אתרי המוזיקה
-  const isYtAuth = !!(lastErr && /bot|אימות|sign in|login_required/i.test(String(lastErr.message || lastErr)));
-  if (isYtAuth && item.title) {
-    pushJobProgress(job, sOrTurn, 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
+  // ניסיון חלופי בעת דרישת אימות או מיצוי מכסה ביוטיוב: חיפוש גרסת אודיו ישירה ב-SoundCloud או אתרי המוזיקה
+  const lastErrText = String((lastErr && (lastErr.message || lastErr)) || '');
+  const isYtAuth = !!(lastErr && /bot|אימות|sign in|login_required/i.test(lastErrText));
+  const isYtQuota = !!(lastErr && (lastErr.code === 'DAILY_LIMIT_REACHED' || /DAILY_LIMIT_REACHED|מגבלת ההורדות היומית/i.test(lastErrText)));
+  if ((isYtAuth || isYtQuota) && item.title) {
+    pushJobProgress(job, sOrTurn, isYtQuota ? 'מכסת יוטיוב היומית מלאה, מחפשת גרסה ישירה ממקור חלופי' : 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
     try {
       const altRes = await findFullSongs({ title: item.title, limit: 3 });
       const altSong = (altRes && altRes.songs || []).find(s => s && (s.audioUrl || s.hlsUrl) && !/youtube|youtu\.be/i.test(s.audioUrl || ''));
@@ -3766,12 +3779,17 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
   }
 
   // ניסיון אחרון: ריענון מלא מהמקור
-  const refreshed = await refreshMediaUrlIfNeeded(item);
-  if (refreshed && !tried.has(refreshed)) {
-    await tryOne(refreshed);
-    return;
+  if (!(isYtQuota && ytSource)) {
+    const refreshed = await refreshMediaUrlIfNeeded(item);
+    if (refreshed && !tried.has(refreshed)) {
+      await tryOne(refreshed);
+      return;
+    }
   }
 
+  if (isYtQuota) {
+    throw new UserError(`הגעתם למגבלת ההורדות היומית מיוטיוב (${DAILY_DOWNLOAD_LIMIT} הורדות ביום להגנה על החשבון מחסימה). המכסה מתאפסת בחצות.`);
+  }
   if (isYtAuth) {
     throw new UserError('יוטיוב חוסם כרגע הורדה משרת ענן ללא אימות, ולא נמצאה גרסה ישירה זמינה ממקור חלופי');
   }
@@ -4079,7 +4097,31 @@ async function runEmailMedia(args, sOrTurn, deadline) {
 
   // מסלול ייעודי ליוטיוב / וידאו דרך שירות fon-downloader
   const sourceUrl = ytUrl || (mediaType === 'video' ? (item.audioUrl || link) : '');
-  if (sourceUrl && process.env.FON_DOWNLOADER_URL) {
+  const isYtSource = Boolean(ytUrl && /youtube\.com|youtu\.be/i.test(ytUrl));
+  let bypassedYtToAlt = false;
+  if (isYtSource) {
+    const quotaCheck = canUseYoutubeDownload(ytUrl);
+    if (!quotaCheck.allowed) {
+      if (mediaType === 'video') {
+        return { error: `הגעתם למגבלת ההורדות היומית מיוטיוב (${DAILY_DOWNLOAD_LIMIT} הורדות ביום להגנה על החשבון מחסימה). המכסה מתאפסת בחצות.` };
+      }
+      if (item.title || query) {
+        pushJobProgress(job, sOrTurn, 'מכסת יוטיוב היומית מלאה, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
+        try {
+          const altRes = await findFullSongs({ title: item.title || query, limit: 3 });
+          const altSong = (altRes && altRes.songs || []).find(s => s && (s.audioUrl || s.hlsUrl) && !/youtube|youtu\.be/i.test(s.audioUrl || ''));
+          if (altSong) {
+            item = altSong;
+            bypassedYtToAlt = true;
+          }
+        } catch (e) {}
+      }
+      if (!bypassedYtToAlt) {
+        return { error: `הגעתם למגבלת ההורדות היומית מיוטיוב (${DAILY_DOWNLOAD_LIMIT} הורדות ביום להגנה על החשבון מחסימה). המכסה מתאפסת בחצות.` };
+      }
+    }
+  }
+  if (!bypassedYtToAlt && sourceUrl && process.env.FON_DOWNLOADER_URL) {
     const typeLabel = mediaType === 'video' ? `הווידאו באיכות ${quality}` : 'האודיו באיכות MP3';
     const formatLabel = mediaType === 'video' ? 'MP4' : 'MP3';
     pushJobProgress(job, sOrTurn, `מתחילה בהורדת ${typeLabel}`, { force: true, kind: 'phase' });
@@ -4087,6 +4129,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     let dlJobId = '';
     try {
       try {
+        if (isYtSource) await syncSavedCookiesToDownloader(false).catch(() => {});
         const started = await startFonDownloaderJob({
           url: sourceUrl,
           mode: mediaType,
@@ -4094,13 +4137,14 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           format: mediaType === 'video' ? 'mp4' : 'mp3',
           maxPartMb,
           title: item.title || 'media'
-        }, 30000);
+        }, 55000);
         dlJobId = typeof started === 'string' ? started : (started && started.jobId);
         if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
 
         const status = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel, formatLabel });
         const parts = Array.isArray(status.parts) ? status.parts : [];
         if (!parts.length) throw new Error('לא התקבלו קבצים מהורדת המדיה');
+        if (isYtSource && status.fallbackSource !== 'soundcloud') markYoutubeDownloadUsed(ytUrl);
         const finalTitle = clip(status.title || item.title || 'קובץ מדיה', 90);
         const totalParts = parts.length;
         let sentCount = 0;
@@ -4154,9 +4198,10 @@ async function runEmailMedia(args, sOrTurn, deadline) {
       if (dlErr.message === 'cancelled' || isBudget(dlErr) || dlErr instanceof UserError) throw dlErr;
       const errMsg = String(dlErr.message || dlErr);
       const isYtAuth = /bot|אימות|sign in|login_required/i.test(errMsg);
+      const isYtQuota = dlErr.code === 'DAILY_LIMIT_REACHED' || /DAILY_LIMIT_REACHED|מגבלת ההורדות היומית/i.test(errMsg);
       let switchedToAlt = false;
-      if (isYtAuth && mediaType === 'audio' && (item.title || query)) {
-        pushJobProgress(job, sOrTurn, 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
+      if ((isYtAuth || isYtQuota) && mediaType === 'audio' && (item.title || query)) {
+        pushJobProgress(job, sOrTurn, isYtQuota ? 'מכסת יוטיוב היומית מלאה, מחפשת גרסה ישירה ממקור חלופי' : 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
         try {
           const altRes = await findFullSongs({ title: item.title || query, limit: 3 });
           const altSong = (altRes && altRes.songs || []).find(s => s && (s.audioUrl || s.hlsUrl) && !/youtube|youtu\.be/i.test(s.audioUrl || ''));
@@ -4167,8 +4212,11 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         } catch (e) {}
       }
       if (!switchedToAlt) {
+        if (isYtQuota) {
+          return { error: `הגעתם למגבלת ההורדות היומית מיוטיוב (${DAILY_DOWNLOAD_LIMIT} הורדות ביום להגנה על החשבון).` };
+        }
         if (isYtAuth) {
-          return { error: 'יוטיוב חוסם כרגע הורדה משרת ענן ללא אימות. יש לעדכן עוגיות יוטיוב או פרוקסי בשרת ההורדות.' };
+          return { error: 'יוטיוב חוסם כרגע הורדה משרת ענן ללא אימות. יש לעדכן עוגיות יוטיוב בעמוד /cookies או בשרת ההורדות.' };
         }
         if (mediaType === 'video' || !item.audioUrl) {
           return { error: errMsg };
@@ -5163,6 +5211,7 @@ function deleteYemotPath(what) {
 // קבצי קול קבועים (נשמרים בימות לתמיד) וזמניים (נמחקים לפי תור)
 // ============================================================================
 const REGISTRY_PATH = HISTORY_EXT ? `ivr2:/${HISTORY_EXT}/audio_registry_v4.ini` : '';
+const COOKIES_VAULT_PATH = HISTORY_EXT ? `ivr2:/${HISTORY_EXT}/yt_cookies_vault.json` : '';
 const sysReady = {};     // key: "/5/sp1234567890" -> true
 const sysRegistry = {};  // key -> { name, dir, text, voice, semanticId }
 const sysInFlight = {};
@@ -5170,6 +5219,154 @@ const dynamicClips = new Map(); // key -> { name, dir }
 const MAX_DYNAMIC_CLIPS = 80;
 let registryDirty = false;
 let fallbackErrClipRef = '';
+
+let savedCookiesB64 = String(process.env.YTDLP_COOKIES_B64 || '').trim();
+let savedCookiesMeta = {
+  configured: Boolean(savedCookiesB64),
+  lines: 0,
+  hasAuth: false,
+  updatedAt: 0,
+  source: savedCookiesB64 ? 'env' : ''
+};
+let cookiesLoadedFromVault = false;
+let lastCookieSyncAt = 0;
+let vaultSyncedOnBoot = false;
+
+function getCookiesVaultMeta() {
+  return { ...savedCookiesMeta, configured: Boolean(savedCookiesB64) };
+}
+
+async function ensureSavedCookiesLoaded() {
+  if (cookiesLoadedFromVault) return savedCookiesB64;
+  cookiesLoadedFromVault = true;
+  if (COOKIES_VAULT_PATH && TOKEN) {
+    try {
+      const r = await readYemotText(COOKIES_VAULT_PATH);
+      if (r.status === 'ok' && r.contents) {
+        const j = JSON.parse(r.contents);
+        if (j && typeof j.cookiesB64 === 'string' && j.cookiesB64.trim()) {
+          savedCookiesB64 = j.cookiesB64.trim();
+          savedCookiesMeta = {
+            configured: true,
+            lines: Number(j.lines) || 0,
+            hasAuth: Boolean(j.hasAuth),
+            updatedAt: Number(j.updatedAt) || 0,
+            source: 'yemot_vault'
+          };
+          return savedCookiesB64;
+        }
+      }
+    } catch (e) {}
+  }
+  return savedCookiesB64;
+}
+
+async function saveCookiesToVault(cookiesB64, lines = 0, hasAuth = false) {
+  savedCookiesB64 = String(cookiesB64 || '').trim();
+  savedCookiesMeta = {
+    configured: Boolean(savedCookiesB64),
+    lines: Number(lines) || 0,
+    hasAuth: Boolean(hasAuth),
+    updatedAt: Date.now(),
+    source: 'yemot_vault'
+  };
+  cookiesLoadedFromVault = true;
+  if (!COOKIES_VAULT_PATH || !TOKEN || !savedCookiesB64) return false;
+  try {
+    return await writeYemotText(
+      COOKIES_VAULT_PATH,
+      JSON.stringify({
+        updatedAt: savedCookiesMeta.updatedAt,
+        lines: savedCookiesMeta.lines,
+        hasAuth: savedCookiesMeta.hasAuth,
+        cookiesB64: savedCookiesB64
+      }),
+      12000
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
+async function syncSavedCookiesToDownloader(force = false) {
+  const base = String(process.env.FON_DOWNLOADER_URL || '').trim().replace(/\/+$/, '');
+  if (!base) return { ok: false, error: 'FON_DOWNLOADER_URL לא מוגדר' };
+  const b64 = await ensureSavedCookiesLoaded();
+  if (!b64) return { ok: false, skipped: true, error: 'אין עוגיות שמורות בכספת הקו' };
+  if (!force && (vaultSyncedOnBoot || savedCookiesMeta.source !== 'yemot_vault') && Date.now() - lastCookieSyncAt < 4 * 60 * 1000) {
+    try {
+      const h = await checkFonDownloaderHealth(8000);
+      if (h && h.cookies_configured && (h.cookies_valid || savedCookiesMeta.source !== 'yemot_vault')) {
+        return { ok: true, alreadySynced: true, health: h };
+      }
+    } catch (e) {}
+  }
+  try {
+    const r = await safeFetch(`${base}/admin/cookies`, {
+      method: 'POST',
+      timeoutMs: 25000,
+      headers: downloaderHeaders(true),
+      body: JSON.stringify({ cookies_b64: b64 })
+    });
+    const j = JSON.parse(await readTextLimited(r, 64 * 1024));
+    if (r.ok && j && j.ok) {
+      lastCookieSyncAt = Date.now();
+      vaultSyncedOnBoot = true;
+    }
+    return j;
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+const ytDaily = { day: '', count: 0, ids: [] };
+
+function getYtDailyState() {
+  const p = nowIsraelInfo().parts;
+  const day = `${p.year}-${p.month}-${p.day}`;
+  if (ytDaily.day !== day) {
+    ytDaily.day = day;
+    ytDaily.count = 0;
+    ytDaily.ids = [];
+  }
+  return ytDaily;
+}
+
+function extractYtVid(urlOrId) {
+  const raw = String(urlOrId || '').trim();
+  if (!raw) return '';
+  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+  const m = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([a-zA-Z0-9_-]{11})/i.exec(raw);
+  return m ? m[1] : '';
+}
+
+function canUseYoutubeDownload(urlOrId = '') {
+  const st = getYtDailyState();
+  const vid = extractYtVid(urlOrId);
+  if (vid && st.ids.includes(vid)) {
+    return { allowed: true, deduplicated: true, used: st.count, limit: DAILY_DOWNLOAD_LIMIT, remaining: Math.max(0, DAILY_DOWNLOAD_LIMIT - st.count), day: st.day };
+  }
+  return { allowed: st.count < DAILY_DOWNLOAD_LIMIT, deduplicated: false, used: st.count, limit: DAILY_DOWNLOAD_LIMIT, remaining: Math.max(0, DAILY_DOWNLOAD_LIMIT - st.count), day: st.day };
+}
+
+function markYoutubeDownloadUsed(urlOrId = '') {
+  const st = getYtDailyState();
+  const vid = extractYtVid(urlOrId);
+  if (vid) {
+    if (!st.ids.includes(vid)) {
+      st.count++;
+      st.ids.push(vid);
+      if (st.ids.length > 200) st.ids.splice(0, st.ids.length - 200);
+      registryDirty = true;
+      persistAudioRegistry().catch(() => {});
+    }
+  } else {
+    st.count++;
+    registryDirty = true;
+    persistAudioRegistry().catch(() => {});
+  }
+  return st;
+}
 
 function clipHashName(voice, cleanText, prefix = 'sp') {
   return prefix + crypto.createHash('sha1').update(voice + '|' + cleanText).digest('hex').slice(0, 10);
@@ -5190,7 +5387,7 @@ async function persistAudioRegistry() {
   if (!REGISTRY_PATH || !TOKEN || !registryDirty) return;
   registryDirty = false;
   try {
-    await writeYemotText(REGISTRY_PATH, JSON.stringify({ version: VERSION, entries: sysRegistry, ttsMonth }));
+    await writeYemotText(REGISTRY_PATH, JSON.stringify({ version: VERSION, entries: sysRegistry, ttsMonth, ytDaily: getYtDailyState() }));
   } catch (e) {}
 }
 
@@ -6078,11 +6275,11 @@ async function handleRouteMenuKey(s, q) {
 async function enterShortcutsHub(s) {
   if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
   const sc = (s.callerMem && s.callerMem.shortcuts) || {};
-  const keys = Object.keys(sc).filter(k => /^[1-9]$/.test(k) && sc[k] && sc[k].prompt).sort();
+  const keys = Object.keys(sc).filter(k => /^[1-8]$/.test(k) && sc[k] && sc[k].prompt).sort();
   if (!keys.length) {
     return await speakAndReturn(
       s,
-      'עדיין אין לך קיצורי מקשים שמורים. להקלטת קיצור חדש בדיבור, למשל אמור קיצור 1 זמן אמת בתחנה 61518, הקש כוכבית או 1. לחזרה לתפריט הקש 0.',
+      'עדיין אין לך קיצורי מקשים שמורים. להקלטת קיצור חדש בדיבור, למשל אמור קיצור 1 זמן אמת בתחנה 61518, הקש 9 או 1. לחזרה לתפריט הקש 0, לתפריט הראשי הקש כוכבית.',
       Date.now() + 30000,
       'shortcuts',
       ''
@@ -6091,7 +6288,7 @@ async function enterShortcutsHub(s) {
   const itemsText = keys.map(k => `ל${sc[k].label || sc[k].prompt} הקש ${k}`).join(', ');
   return await speakAndReturn(
     s,
-    `קיצורי המקשים האישיים שלך: ${itemsText}. להוספה או שינוי קיצור בדיבור הקש כוכבית, לחזרה לתפריט הקש 0.`,
+    `קיצורי המקשים האישיים שלך: ${itemsText}. להוספה או שינוי קיצור בדיבור הקש 9, לחזרה לתפריט הקש 0, לתפריט הראשי הקש כוכבית.`,
     Date.now() + 35000,
     'shortcuts',
     ''
@@ -6103,19 +6300,19 @@ async function handleShortcutsKey(s, q) {
   if (d === '0') return await tapAny(s, MENU, null);
   if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
   const sc = (s.callerMem && s.callerMem.shortcuts) || {};
-  const hasAny = Object.keys(sc).some(k => /^[1-9]$/.test(k) && sc[k] && sc[k].prompt);
+  const hasAny = Object.keys(sc).some(k => /^[1-8]$/.test(k) && sc[k] && sc[k].prompt);
 
-  if (d === '*' || (!hasAny && d === '1')) {
-    return await askFor(s, 'אמור איזה מספר מקש מ-1 עד 9 תרצה להגדיר ומה הקיצור יבצע, למשל קיצור 1 זמן אמת בתחנה 61518');
+  if (d === '9' || (!hasAny && d === '1')) {
+    return await askFor(s, 'אמור איזה מספר מקש מ-1 עד 8 תרצה להגדיר ומה הקיצור יבצע, למשל קיצור 1 זמן אמת בתחנה 61518');
   }
-  if (/^[1-9]$/.test(d)) {
+  if (/^[1-8]$/.test(d)) {
     const picked = sc[d];
     if (picked && picked.prompt) {
       return await runTurn(s, q, picked.prompt);
     }
     return await speakAndReturn(
       s,
-      `במקש ${d} עדיין לא שמור קיצור. להוספת קיצור בדיבור הקש כוכבית, לחזרה הקש 0.`,
+      `במקש ${d} עדיין לא שמור קיצור. להוספת קיצור בדיבור הקש 9, לחזרה הקש 0.`,
       Date.now() + 25000,
       'shortcuts',
       ''
@@ -7000,6 +7197,7 @@ app.get('/status', (req, res) => {
       `- **שמירת מקום עצירה בנגן:** ${PLAYER_API_ENABLED ? 'פעילה' : 'כבויה (לא ידועה כתובת ציבורית)'}`,
       '## צריכה היום',
       `- **בקשות:** ${u.turns} | **תווי קול בענן החודש:** ${cloudCharsThisMonth()}`,
+      `- **הורדות מיוטיוב היום:** ${getYtDailyState().count} / ${DAILY_DOWNLOAD_LIMIT}`,
       ...u.lines,
       `- **הערכת עלות טקסט וקול Gemini לפי מחירון בתשלום:** כ-$${u.estimated_usd}`
     ].join('\n')
@@ -7373,6 +7571,206 @@ app.all('/history', safeRoute(handleHistory));
 app.all('/bookmarks', safeRoute(handleBookmarks));
 app.all(['/yemot', '/yemot/:e'], safeRoute(handleYemot));
 
+function isCookiesPageAuthorized(req) {
+  const dlSec = String(process.env.DOWNLOADER_SECRET || '').trim();
+  const given = String(
+    (req.query && (req.query.key || req.query.secret))
+    || (req.body && (req.body.key || req.body.secret))
+    || req.headers['x-downloader-secret']
+    || req.headers['x-api-key']
+    || ''
+  ).trim();
+  if (!API_SECRET && !dlSec) return true;
+  if (API_SECRET && given === API_SECRET) return true;
+  if (dlSec && given === dlSec) return true;
+  return false;
+}
+
+function parseAndValidateNetscapeCookies(raw) {
+  const lines = String(raw || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const kept = ['# Netscape HTTP Cookie File'];
+  let cookieCount = 0;
+  let hasAuthCookies = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#HttpOnly_')) {
+      const cols = trimmed.split('\t');
+      if (cols.length >= 7) {
+        kept.push(trimmed);
+        cookieCount++;
+        if (/^(SID|SAPISID|HSID|SSID|APISID|__Secure-1PSID|__Secure-3PSID|LOGIN_INFO)$/i.test(cols[5])) {
+          hasAuthCookies = true;
+        }
+      }
+      continue;
+    }
+    if (trimmed.startsWith('#')) continue;
+    const cols = trimmed.split('\t');
+    if (cols.length >= 7) {
+      kept.push(trimmed);
+      cookieCount++;
+      if (/^(SID|SAPISID|HSID|SSID|APISID|__Secure-1PSID|__Secure-3PSID|LOGIN_INFO)$/i.test(cols[5])) {
+        hasAuthCookies = true;
+      }
+    }
+  }
+  return {
+    lines: cookieCount,
+    hasAuthCookies,
+    text: kept.join('\n') + '\n'
+  };
+}
+
+app.get('/cookies/status', async (req, res) => {
+  if (!isCookiesPageAuthorized(req)) {
+    return res.status(403).json({ ok: false, error: 'נדרש מפתח גישה תקין (API_SECRET או DOWNLOADER_SECRET)' });
+  }
+  const yt = getYtDailyState();
+  const vault = getCookiesVaultMeta();
+  const dlHealth = await checkFonDownloaderHealth(15000).catch(e => ({ ok: false, error: e.message }));
+  return res.json({
+    ok: true,
+    dailyLimit: DAILY_DOWNLOAD_LIMIT,
+    ytDaily: { day: yt.day, count: yt.count, remaining: Math.max(0, DAILY_DOWNLOAD_LIMIT - yt.count) },
+    vault,
+    downloader: dlHealth
+  });
+});
+
+app.post('/cookies', async (req, res) => {
+  if (!isCookiesPageAuthorized(req)) {
+    return res.status(403).json({ ok: false, error: 'נדרש מפתח גישה תקין (API_SECRET או DOWNLOADER_SECRET)' });
+  }
+  try {
+    const b = req.body || {};
+    let raw = typeof b.cookies_txt === 'string' ? b.cookies_txt : '';
+    if (!raw && typeof b.cookies_b64 === 'string' && b.cookies_b64.trim()) {
+      try { raw = Buffer.from(b.cookies_b64.trim(), 'base64').toString('utf8'); } catch (e) {}
+    }
+    const parsed = parseAndValidateNetscapeCookies(raw);
+    if (!parsed.lines) {
+      return res.status(400).json({ ok: false, error: 'קובץ העוגיות אינו תקין או ריק — יש לייצא בפורמט Netscape cookies.txt' });
+    }
+    const b64 = Buffer.from(parsed.text, 'utf8').toString('base64');
+    const saved = await saveCookiesToVault(b64, parsed.lines, parsed.hasAuthCookies);
+    const synced = await syncSavedCookiesToDownloader(true);
+    return res.json({
+      ok: Boolean(synced && synced.ok),
+      lines: parsed.lines,
+      hasAuthCookies: parsed.hasAuthCookies,
+      vaultSaved: saved,
+      downloaderSynced: Boolean(synced && synced.ok),
+      downloaderMessage: (synced && (synced.message || synced.error)) || '',
+      message: synced && synced.ok
+        ? (parsed.hasAuthCookies
+            ? `נשמר וסונכרן בהצלחה! (${parsed.lines} עוגיות, כולל עוגיות התחברות מאומתות)`
+            : `נשמר וסונכרן (${parsed.lines} עוגיות), אך שים לב שלא זוהו עוגיות התחברות (SID/SAPISID/LOGIN_INFO)`)
+        : `נשמר בקו (${saved ? 'וימות המשיח' : 'זיכרון'}), אך הסנכרון לשרת ההורדות נכשל: ${(synced && synced.error) || 'לא זמין'}`
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
+app.get('/cookies', (req, res) => {
+  const needsKey = Boolean(API_SECRET || String(process.env.DOWNLOADER_SECRET || '').trim());
+  const prefillKey = String((req.query && (req.query.key || req.query.secret)) || '').replace(/[<>"'&]/g, '');
+  res.type('text/html').send(`<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>עדכון עוגיות יוטיוב — קו AI תהילה</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:22px;line-height:1.5}
+    .wrap{max-width:740px;margin:0 auto}
+    .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+    h1{margin:0 0 6px;font-size:22px;color:#38bdf8}
+    h2{margin:0 0 10px;font-size:16px;color:#f8fafc}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+    .stat{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px 12px}
+    .stat .k{font-size:12px;color:#94a3b8}
+    .stat .v{font-size:15px;font-weight:700;margin-top:2px}
+    .ok{color:#4ade80}.warn{color:#fbbf24}.bad{color:#f87171}
+    input,textarea{width:100%;box-sizing:border-box;background:#0f172a;color:#f1f5f9;border:1px solid #475569;border-radius:10px;padding:10px;font-family:inherit;font-size:14px;margin-bottom:10px}
+    textarea{min-height:130px;font-family:monospace;font-size:12px;direction:ltr}
+    .drop{border:2px dashed #38bdf8;border-radius:12px;padding:24px;text-align:center;cursor:pointer;background:rgba(56,189,248,.07);margin-bottom:12px}
+    .drop.over{background:rgba(56,189,248,.18)}
+    button{background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;margin-left:8px}
+    button.sec{background:#475569}
+    .msg{padding:10px 12px;border-radius:10px;margin-top:12px;display:none}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>ניהול עוגיות יוטיוב והגנת חסימה — קו AI</h1>
+    <div style="color:#94a3b8;font-size:13px">שמירה קבועה בכספת הקו וסנכרון אוטומטי לשרת ההורדות (מגבלה יומית: ${DAILY_DOWNLOAD_LIMIT} הורדות מיוטיוב)</div>
+  </div>
+  <div class="card">
+    <h2>סטטוס מערכת ומכסה יומית</h2>
+    <div id="stats" class="grid">טוען נתונים...</div>
+  </div>
+  <div class="card">
+    <h2>העלאת קובץ cookies.txt</h2>
+    ${needsKey ? `<input id="keyIn" type="password" placeholder="מפתח גישה (API_SECRET או DOWNLOADER_SECRET)" value="${prefillKey}" />` : ''}
+    <div class="drop" id="drop" onclick="document.getElementById('fileIn').click()">
+      גרור ושחרר לכאן את <b>cookies.txt</b> או לחץ לבחירת הקובץ מהמחשב
+      <input id="fileIn" type="file" accept=".txt,text/plain" style="display:none" />
+    </div>
+    <textarea id="txt" placeholder="# Netscape HTTP Cookie File&#10;או הדבק כאן את תוכן קובץ cookies.txt..."></textarea>
+    <div>
+      <button onclick="uploadCookies()">שמור וסנכרן עכשיו</button>
+      <button class="sec" onclick="refreshStatus()">רענן סטטוס</button>
+    </div>
+    <div id="msg" class="msg"></div>
+  </div>
+</div>
+<script>
+const keyEl = document.getElementById('keyIn');
+if (keyEl) {
+  if (keyEl.value) localStorage.setItem('fon_ck_key', keyEl.value);
+  else keyEl.value = localStorage.getItem('fon_ck_key') || '';
+  keyEl.addEventListener('change', () => localStorage.setItem('fon_ck_key', keyEl.value.trim()));
+}
+function getKey(){ return keyEl ? keyEl.value.trim() : ''; }
+function hdrs(json){ const h={}; if(json) h['Content-Type']='application/json'; const k=getKey(); if(k){ h['x-api-key']=k; h['x-downloader-secret']=k; } return h; }
+function showMsg(t, ok){ const m=document.getElementById('msg'); m.style.display='block'; m.style.background=ok?'rgba(34,197,94,.16)':'rgba(239,68,68,.18)'; m.style.border='1px solid '+(ok?'#22c55e':'#ef4444'); m.textContent=t; }
+async function refreshStatus(){
+  try{
+    const k=getKey();
+    const r = await fetch('/cookies/status'+(k?'?key='+encodeURIComponent(k):''), {headers:hdrs(false)});
+    const j = await r.json();
+    if(!r.ok){ document.getElementById('stats').innerHTML='<div class="bad">'+(j.error||'נדרש מפתח גישה')+'</div>'; return; }
+    const y = j.ytDaily || {};
+    const d = j.downloader || {};
+    const v = j.vault || {};
+    document.getElementById('stats').innerHTML = [
+      ['מכסת הורדות יוטיוב בקו', (y.count||0)+' / '+(j.dailyLimit||50)+' ('+(y.day||'')+')', (y.remaining>5?'ok':'warn')],
+      ['שמירה בכספת הקו', v.configured ? (v.lines+' שורות'+(v.hasAuth?' (מאומת)':'')) : 'טרם נשמר', v.configured?(v.hasAuth?'ok':'warn'):'warn'],
+      ['שרת ההורדות (PO-Token)', d.pot_server_ok ? 'פעיל' : (d.error||'בהתעוררות/כבוי'), d.pot_server_ok?'ok':'bad'],
+      ['עוגיות בשרת ההורדות', d.cookies_configured ? (d.cookies_valid ? 'תקין ('+(d.cookies_lines||0)+' שורות)' : 'פג תוקף') : 'לא מוגדר', (d.cookies_configured&&d.cookies_valid)?'ok':'bad']
+    ].map(([k,v,c])=>'<div class="stat"><div class="k">'+k+'</div><div class="v '+c+'">'+v+'</div></div>').join('');
+  }catch(e){ document.getElementById('stats').textContent='שגיאה בטעינה: '+e.message; }
+}
+const drop = document.getElementById('drop');
+drop.addEventListener('dragover', e=>{e.preventDefault();drop.classList.add('over');});
+drop.addEventListener('dragleave', ()=>drop.classList.remove('over'));
+drop.addEventListener('drop', async e=>{e.preventDefault();drop.classList.remove('over'); if(e.dataTransfer.files[0]) document.getElementById('txt').value=await e.dataTransfer.files[0].text();});
+document.getElementById('fileIn').addEventListener('change', async e=>{ if(e.target.files[0]) document.getElementById('txt').value=await e.target.files[0].text(); });
+async function uploadCookies(){
+  const txt = document.getElementById('txt').value;
+  if(!txt.trim()) return showMsg('יש לגרור קובץ cookies.txt או להדביק תוכן קודם', false);
+  const r = await fetch('/cookies', {method:'POST', headers:hdrs(true), body:JSON.stringify({cookies_txt:txt})});
+  const j = await r.json(); showMsg(j.message||j.error||'הושלם', !!j.ok); refreshStatus();
+}
+refreshStatus();
+</script>
+</body>
+</html>`);
+});
+
 app.use((err, req, res, next) => {
   console.error('express error:', err && err.message);
   if (!res.headersSent) res.type('text/plain').send(`go_to_folder=/${CHAT_EXT}`);
@@ -7511,18 +7909,18 @@ async function resolveMakoLiveUrl(attemptIdx = 0) {
 }
 
 const LIVE_RADIO_STATIONS = [
-  { sub: '1', category: 'radio', name: 'כאן רשת ב', url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions'], headers: { Referer: 'https://www.kan.org.il/', Origin: 'https://www.kan.org.il' } },
+  { sub: '1', category: 'radio', name: 'כאן רשת ב', url: 'https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_reshet_bet/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_BET.mp3'], headers: { Referer: 'https://www.kan.org.il/' } },
   { sub: '2', category: 'radio', name: 'רדיו 103 אף אם', url: 'https://cdn.cybercdn.live/103FM/Live/icecast.audio' },
   { sub: '3', category: 'radio', name: 'גלי צהל', url: 'https://glzwizzlv.bynetcdn.com/glz_mp3' },
   { sub: '4', category: 'radio', name: 'גלגלצ', url: 'https://glzwizzlv.bynetcdn.com/glglz_mp3' },
-  { sub: '5', category: 'radio', name: 'כאן גימל', url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/KAN_GIMMEL.mp3', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/radio/kan_gimel/live.livx/playlist.m3u8?renditions'], headers: { Referer: 'https://www.kan.org.il/', Origin: 'https://www.kan.org.il' } },
+  { sub: '5', category: 'radio', name: 'גלי ישראל', url: 'https://cdn.cybercdn.live/Galei_Israel/Live/icecast.audio' },
   { sub: '6', category: 'radio', name: 'קול חי מיוזיק', url: 'https://live.kcm.fm/livemusic' },
   { sub: '7', category: 'radio', name: 'רדיו קול חי', url: 'https://live.kcm.fm/live-new' },
   { sub: '8', category: 'radio', name: 'רדיו קול ברמה', url: 'http://kb.cdnwz.net/kol_barama' },
-  { sub: 'tv14', tvKey: '4', category: 'tv', name: 'ערוץ 14', isHls: true, url: 'https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8'], headers: { Referer: 'https://www.now14.co.il/', Origin: 'https://www.now14.co.il' } },
-  { sub: 'tv11', tvKey: '1', category: 'tv', name: 'כאן 11', isHls: true, url: 'https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions'], headers: { Referer: 'https://www.kan.org.il/', Origin: 'https://www.kan.org.il' } },
+  { sub: 'tv14', tvKey: '4', category: 'tv', name: 'ערוץ 14', isHls: true, url: 'https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/ch14/live/ch14/live.livx/playlist.m3u8'], headers: { Referer: 'https://www.now14.co.il/' } },
+  { sub: 'tv11', tvKey: '1', category: 'tv', name: 'כאן 11', isHls: true, url: 'https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions', fallbackUrls: ['https://r.il.cdn-redge.media/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8?renditions'], headers: { Referer: 'https://www.kan.org.il/' } },
   { sub: 'tv12', tvKey: '2', category: 'tv', name: 'ערוץ 12', isHls: true, resolveUrl: resolveMakoLiveUrl, maxUrlAttempts: 3 },
-  { sub: 'tv13', tvKey: '3', category: 'tv', name: 'ערוץ 13', isHls: true, url: 'https://d18b0e6mopany4.cloudfront.net/out/v1/2f2bc414a3db4698a8e94b89eaf2da2a/index.m3u8', fallbackUrls: ['https://d2xg1g9o5vns8m.cloudfront.net/out/v1/0855d703f7d5436fae6a9c7ce8ca5075/index.m3u8', 'https://dsk76kvc9kie6.cloudfront.net/media/87f59c77-03f6-4bad-a648-897e095e7360/mainManifest.m3u8'], headers: { Referer: 'https://13tv.co.il/live/', Origin: 'https://13tv.co.il' } }
+  { sub: 'tv13', tvKey: '3', category: 'tv', name: 'ערוץ 13', isHls: true, url: 'https://d18b0e6mopany4.cloudfront.net/out/v1/2f2bc414a3db4698a8e94b89eaf2da2a/index.m3u8', fallbackUrls: ['https://d2xg1g9o5vns8m.cloudfront.net/out/v1/0855d703f7d5436fae6a9c7ce8ca5075/index.m3u8', 'https://dsk76kvc9kie6.cloudfront.net/media/87f59c77-03f6-4bad-a648-897e095e7360/mainManifest.m3u8'], headers: { Referer: 'https://13tv.co.il/live/' } }
 ];
 
 const stationBestUrlIdx = {}; // sub -> last known working urlIndex
@@ -7542,7 +7940,7 @@ function resolveLiveStation(query) {
   if (/103/.test(q)) return bySub('2');
   if (/גלגלצ|גלגלץ/.test(q)) return bySub('4');
   if (/גלי\s*צהל|גלצ/.test(q)) return bySub('3');
-  if (/גימל|רשת\s*ג/.test(q)) return bySub('5');
+  if (/גלי\s*ישראל|רדיו\s*ישראל|94\s*fm|106\.5/.test(q)) return bySub('5');
   if (/קול\s*חי\s*מיוזיק/.test(q)) return bySub('6');
   if (/קול\s*חי/.test(q)) return bySub('7');
   if (/קול\s*ברמה/.test(q)) return bySub('8');
@@ -7552,11 +7950,17 @@ function resolveLiveStation(query) {
 const radioSessions = {};
 const stationStreamers = {}; // sub -> continuous streamer state
 
+const VOLATILE_HLS_PARAMS_RE = /^(hdnts|hdntl|token|auth|sig|signature|hmac|expires|exp|acl|policy|key-pair-id|awsaccesskeyid)$/i;
+
 function hlsCanonicalSegKey(segUrl) {
   try {
     const u = new URL(segUrl);
-    // Strip volatile auth query params (hdnts, token, exp, etc.) so rotating tokens NEVER cause duplicate segments
-    return u.pathname.split('/').slice(-2).join('/');
+    const cleanPath = u.pathname.replace(/\/hdntl=[^/]+/gi, '').split('/').filter(Boolean).slice(-2).join('/');
+    const kept = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!VOLATILE_HLS_PARAMS_RE.test(k)) kept.push(`${k}=${v}`);
+    }
+    return kept.length ? `${cleanPath}?${kept.join('&')}` : cleanPath;
   } catch (e) {
     return String(segUrl || '').split('?')[0];
   }
@@ -7579,7 +7983,7 @@ async function pipeUrlToFfmpeg(url, outputArgs, { timeoutMs = 15000, onSpawn = n
     });
     if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} from stream`);
 
-    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-fflags', '+discardcorrupt+genpts', '-err_detect', 'ignore_err', '-i', 'pipe:0', ...outputArgs], {
+    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-probesize', '65536', '-analyzeduration', '1000000', '-i', 'pipe:0', ...outputArgs], {
       stdio: ['pipe', 'ignore', 'pipe']
     });
     if (onSpawn) onSpawn(proc, ctrl);
@@ -7703,7 +8107,7 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
       mediaUrl = new URL(best.uri, mediaUrl).toString();
     }
 
-    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-fflags', '+discardcorrupt+genpts', '-err_detect', 'ignore_err', '-i', 'pipe:0', ...outputArgs], {
+    proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-probesize', '65536', '-analyzeduration', '1000000', '-i', 'pipe:0', ...outputArgs], {
       stdio: ['pipe', 'ignore', 'pipe']
     });
     if (onSpawn) onSpawn(proc, ctrl);
@@ -7757,7 +8161,7 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
 
     let pumpErr = null;
     const pump = (async () => {
-      // Share seenKeys & lastSeqNum across reconnects when hlsState is passed so audio NEVER repeats!
+      // Share seenKeys & seqByHost across reconnects when hlsState is passed so audio NEVER repeats!
       const seenKeys = (hlsState && hlsState.seenKeys) ? hlsState.seenKeys : new Set();
       let firstPoll = seenKeys.size === 0;
       let sentMap = false;
@@ -7802,25 +8206,37 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
                 return { url: fullUrl, key: hlsCanonicalSegKey(fullUrl), seq: baseSeq >= 0 ? baseSeq + idx : -1 };
               });
 
+            let seqHost = 'default';
+            try { seqHost = new URL(baseUrl).host || 'default'; } catch (e) {}
+            if (hlsState && !hlsState.seqByHost) hlsState.seqByHost = {};
+            const seqMap = (hlsState && hlsState.seqByHost) ? hlsState.seqByHost : null;
+            const prevSeq = (seqMap && seqMap[seqHost] !== undefined) ? seqMap[seqHost] : -1;
+
             // שומר על חלון 24 מקטעים אחרונים למניעת טעינה חוזרת ברשימות DVR ארוכות
             const recent = allSegs.slice(-24);
             let toFetch;
             if (firstPoll) {
-              toFetch = recent.slice(-2);
+              toFetch = recent.slice(-3);
               for (const seg of recent) {
                 seenKeys.add(seg.key);
-                if (hlsState && seg.seq > (hlsState.lastSeqNum ?? -1)) hlsState.lastSeqNum = seg.seq;
+                if (seqMap && seg.seq >= 0) {
+                  const cur = seqMap[seqHost] !== undefined ? seqMap[seqHost] : -1;
+                  if (cur < 0 || seg.seq > cur || (cur - seg.seq) >= 500) seqMap[seqHost] = seg.seq;
+                }
               }
               firstPoll = false;
             } else {
               toFetch = recent.filter(seg => {
                 if (seenKeys.has(seg.key)) return false;
-                if (hlsState && seg.seq >= 0 && (hlsState.lastSeqNum ?? -1) >= 0 && seg.seq <= hlsState.lastSeqNum) return false;
+                if (seg.seq >= 0 && prevSeq >= 0 && seg.seq <= prevSeq && (prevSeq - seg.seq) < 500) return false;
                 return true;
               });
               for (const seg of recent) {
                 seenKeys.add(seg.key);
-                if (hlsState && seg.seq > (hlsState.lastSeqNum ?? -1)) hlsState.lastSeqNum = seg.seq;
+                if (seqMap && seg.seq >= 0) {
+                  const cur = seqMap[seqHost] !== undefined ? seqMap[seqHost] : -1;
+                  if (cur < 0 || seg.seq > cur || (cur - seg.seq) >= 500) seqMap[seqHost] = seg.seq;
+                }
               }
               if (seenKeys.size > 160) {
                 for (const old of [...seenKeys].slice(0, seenKeys.size - 100)) seenKeys.delete(old);
@@ -7920,9 +8336,9 @@ function ensureStationStreamer(station) {
   }
   if (existing) stopStationStreamer(station.sub);
 
-  // מגביל ל-2 תחנות פעילות במקביל לשמירה על CPU וזיכרון
+  // מגביל ל-3 תחנות פעילות במקביל לשמירה על CPU וזיכרון
   const activeSubs = Object.keys(stationStreamers);
-  if (activeSubs.length >= 2) {
+  if (activeSubs.length >= 3) {
     const oldest = activeSubs.sort((a, b) => stationStreamers[a].lastActiveAt - stationStreamers[b].lastActiveAt)[0];
     if (oldest) stopStationStreamer(oldest);
   }
@@ -7947,7 +8363,7 @@ function ensureStationStreamer(station) {
     pollTimer: null,
     latest: null,
     segments: [], // 8-slot ordered ring buffer: [{ seq, wavName, uploadedAt, bytes }]
-    hlsState: { lastSeqNum: -1, seenKeys: new Set() },
+    hlsState: { seqByHost: {}, seenKeys: new Set() },
     nextSeqToRead: 0,
     lastKnownSize: {},
     lastSizeTime: {},
@@ -7962,7 +8378,7 @@ function ensureStationStreamer(station) {
   const staticUrls = [station.url, ...(station.fallbackUrls || []), ...(station.fallbackUrl ? [station.fallbackUrl] : [])].filter(Boolean);
   const maxAttempts = station.maxUrlAttempts || staticUrls.length || 1;
 
-  // הזרמה רציפה אחת במקטעים נקיים של 12 שניות (HLS דרך fetch -> pipe:0 או Icecast ישיר)
+  // הזרמה רציפה אחת במקטעים נקיים של 8 שניות (HLS דרך fetch -> pipe:0 או Icecast ישיר)
   const spawnContinuous = async () => {
     if (!FFMPEG || stationStreamers[station.sub] !== streamer) return;
     const attemptIdx = streamer.urlIndex % Math.max(1, maxAttempts);
@@ -7995,7 +8411,7 @@ function ensureStationStreamer(station) {
     const pattern = path.join(dir, `g${runGen}_seg_%04d.wav`);
     const segArgs = [
       '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le',
-      '-f', 'segment', '-segment_time', '12', '-segment_format', 'wav', pattern
+      '-f', 'segment', '-segment_time', '8', '-segment_format', 'wav', pattern
     ];
     const useHls = Boolean(station.isHls || /\.m3u8(\?|$)/i.test(streamUrl));
     const runner = useHls
@@ -8443,7 +8859,7 @@ function startLiveRecordingJob({ phone, station, minutes, delivery = 'save', ema
     let segNum = 0;
     let consecutiveFails = 0;
     // Persistent HLS sequence state across any stream reconnects — guarantees ZERO repeated audio!
-    const hlsState = { lastSeqNum: -1, seenKeys: new Set() };
+    const hlsState = { seqByHost: {}, seenKeys: new Set() };
     const maxWallDeadline = rec.startedAt + (targetSec + Math.max(180, Math.round(targetSec * 0.25))) * 1000;
 
     while (!rec.stopRequested && rec.accumulatedSec < targetSec - 1 && Date.now() < maxWallDeadline && consecutiveFails < 15) {
@@ -8558,7 +8974,7 @@ async function runRecordLiveStream(args, t) {
 
   const st = resolveLiveStation(args.station || '');
   if (!st) {
-    return { error: 'לא זיהיתי את תחנת הרדיו או ערוץ הטלוויזיה. אפשרויות: ערוץ 14, כאן 11, חדשות 12, חדשות 13, כאן רשת ב, 103FM, גלי צהל, גלגלצ, כאן גימל, קול חי מיוזיק, רדיו קול חי, קול ברמה.' };
+    return { error: 'לא זיהיתי את תחנת הרדיו או ערוץ הטלוויזיה. אפשרויות: ערוץ 14, כאן 11, חדשות 12, חדשות 13, כאן רשת ב, 103FM, גלי צהל, גלגלצ, גלי ישראל, קול חי מיוזיק, רדיו קול חי, קול ברמה.' };
   }
   const mins = Math.round(Number(args.minutes) || 0);
   if (!mins || mins < 1 || mins > 1000) {
@@ -8594,13 +9010,13 @@ async function runRecordLiveStream(args, t) {
   };
 }
 
-const RADIO_MENU_SPEECH = 'רדיו וערוצי חדשות בשידור חי. להקלטת שידור חי או למעבר לערוצי הטלוויזיה 14, 11, 12 ו-13 הקש 9. לתחנות הרדיו: לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. לחזרה לשיחה עם תהילה הקש 0, לתפריט הראשי של הקו הקש כוכבית סולמית.';
-const TV_NEWS_MENU_SPEECH = 'ערוצי החדשות בשידור חי. לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. להקלטת שידור חי או הקלטות שמורות הקש 5 או 9. לתחנות הרדיו הקש 8, לחזרה לשיחה עם תהילה הקש 0, לתפריט הראשי של הקו הקש כוכבית סולמית.';
+const RADIO_MENU_SPEECH = 'רדיו וערוצי חדשות בשידור חי. לערוצי החדשות 14, 11, 12 ו-13 הקש כוכבית. להקלטת שידור חי או הקלטות שמורות הקש 9. לתחנות הרדיו: לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לגלי ישראל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. לחזרה לשיחה עם תהילה הקש 0.';
+const TV_NEWS_MENU_SPEECH = 'ערוצי החדשות בשידור חי. לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. להקלטת שידור חי או הקלטות שמורות הקש 5 או 9. לתחנות הרדיו הקש כוכבית, ולחזרה לשיחה עם תהילה הקש 0.';
 
 async function radioMenuRef(radioDir, view) {
   const isTv = view === 'tv';
   try {
-    return await sysClip({ d: radioDir }, isTv ? TV_NEWS_MENU_SPEECH : RADIO_MENU_SPEECH, 14000, isTv ? 'rad_tv_menu_v3' : 'rad_menu_v4');
+    return await sysClip({ d: radioDir }, isTv ? TV_NEWS_MENU_SPEECH : RADIO_MENU_SPEECH, 14000, isTv ? 'rad_tv_menu_v4' : 'rad_menu_v5');
   } catch (e) {
     return `f-${radioDir}/M1003`;
   }
@@ -8628,7 +9044,7 @@ async function handleLiveRadio(req, res) {
       vc: (memInit && memInit.vc) || '',
       pace: (memInit && memInit.pace) || '',
       rFiles: [],
-      n: 0, p: '', station: '', view: 'radio', lastSeq: -1, connecting: false, waitCount: 0,
+      n: 0, p: '', station: '', view: 'radio', lastSeq: -1, connecting: false, announcedConnect: false, waitCount: 0,
       recState: '', recDraft: null, recName: '', manageMeta: null, pendingPrefixChain: '',
       t: Date.now(), e: crypto.randomBytes(3).toString('hex')
     };
@@ -8653,7 +9069,7 @@ async function handleLiveRadio(req, res) {
   const stationPickPrompt = async () => {
     const txt = rs.view === 'tv'
       ? 'בחר ערוץ להקלטה: לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. למעבר לרדיו הקש כוכבית, לביטול 0.'
-      : 'בחר תחנת רדיו להקלטה: לרשת ב הקש 1, 103 אף אם 2, גלי צהל 3, גלגלצ 4, כאן גימל 5, קול חי מיוזיק 6, קול חי 7, קול ברמה 8. לערוצי החדשות הקש כוכבית, לביטול 0.';
+      : 'בחר תחנת רדיו להקלטה: לרשת ב הקש 1, 103 אף אם 2, גלי צהל 3, גלגלצ 4, גלי ישראל 5, קול חי מיוזיק 6, קול חי 7, קול ברמה 8. לערוצי החדשות הקש כוכבית, לביטול 0.';
     return rsSay(txt, 'RMP', 10, 1);
   };
 
@@ -8697,6 +9113,7 @@ async function handleLiveRadio(req, res) {
     }
     if (rs.station) {
       rs.connecting = false;
+      rs.announcedConnect = true;
       rs.waitCount = 0;
       const stCur = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
       if (stCur) {
@@ -8733,7 +9150,7 @@ async function handleLiveRadio(req, res) {
   };
 
   const pressed = rs.p ? digitsOf(q[rs.p]) : '';
-  if (isRootMenuKey(pressed)) {
+  if (pressed === '*#' || (rs.recState && rs.recState !== 'pick_station' && isRootMenuKey(pressed))) {
     cleanupReplyFiles(rs);
     delete radioSessions[id];
     return res.send('go_to_folder=/');
@@ -8752,6 +9169,7 @@ async function handleLiveRadio(req, res) {
           rs.station = target.station;
           rs.lastSeq = -1;
           rs.connecting = false;
+          rs.announcedConnect = false;
           rs.waitCount = 0;
         }
       }
@@ -8764,19 +9182,8 @@ async function handleLiveRadio(req, res) {
     if (rs.recState === 'menu') {
       if (pressed === '1') { rs.recState = 'pick_station'; return await stationPickPrompt(); }
       if (pressed === '2') return await openManagePrompt();
-      if (pressed === '4') {
-        rs.recState = '';
-        rs.view = rs.view === 'tv' ? 'radio' : 'tv';
-        rs.station = '';
-        rs.lastSeq = -1;
-        rs.connecting = false;
-        rs.waitCount = 0;
-        const ex = await exitRecToStreamOrMenu();
-        if (ex && ex !== 'RESUME_STREAM') return ex;
-      } else {
-        const ex = await exitRecToStreamOrMenu();
-        if (ex && ex !== 'RESUME_STREAM') return ex;
-      }
+      const ex = await exitRecToStreamOrMenu();
+      if (ex && ex !== 'RESUME_STREAM') return ex;
     } else if (rs.recState === 'hub') {
       const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
       if (pressed === '1' && curSt) return await startMinutesPrompt(curSt);
@@ -8784,6 +9191,7 @@ async function handleLiveRadio(req, res) {
       if (pressed === '8') {
         rs.station = '';
         rs.lastSeq = -1;
+        rs.announcedConnect = false;
         const ex = await exitRecToStreamOrMenu();
         if (ex && ex !== 'RESUME_STREAM') return ex;
       } else {
@@ -8944,30 +9352,30 @@ async function handleLiveRadio(req, res) {
       delete radioSessions[id];
       return res.send(`go_to_folder=${chatDir}`);
     }
-    if (rs.view === 'tv' && pressed === '8') {
-      rs.view = 'radio';
+    if (pressed === '*') {
+      rs.view = rs.view === 'tv' ? 'radio' : 'tv';
       rs.station = '';
       rs.lastSeq = -1;
       rs.connecting = false;
+      rs.announcedConnect = false;
       rs.waitCount = 0;
     } else if (pressed === '9') {
       if (rs.station) {
         const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
         if (curSt) {
           rs.recState = 'hub';
-          return rsSay(`אפשרויות עבור ${curSt.name}: להקלטת השידור ברקע הקש 1, להקלטות פעילות ושמורות הקש 2, לבחירת תחנה אחרת הקש 8, להמשך האזנה הקש 0.`, 'RMH', 10, 1);
+          return rsSay(`אפשרויות עבור ${curSt.name}: להקלטת השידור ברקע הקש 1, להקלטות פעילות ושמורות הקש 2, לבחירת תחנה אחרת הקש 8, לתפריט הראשי של הקו הקש כוכבית, להמשך האזנה הקש 0.`, 'RMH', 10, 1);
         }
       }
       rs.recState = 'menu';
-      const switchOpt = rs.view === 'tv' ? 'למעבר לתחנות הרדיו הקש 4' : 'למעבר לערוצי הטלוויזיה 14, 11, 12 ו-13 הקש 4';
-      return rsSay(`הקלטת שידור חי ומעבר ערוצים. לבחירת תחנה להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, ${switchOpt}, לחזרה הקש 0.`, 'RMM', 10, 1);
+      return rsSay('הקלטת שידור חי ברקע. לבחירת תחנה או ערוץ להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, לתפריט הראשי של הקו הקש כוכבית, לחזרה לתפריט הקש 0.', 'RMM', 10, 1);
     } else if (rs.view === 'tv' && pressed === '5') {
       if (rs.station) {
         const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
         if (curSt) return await startMinutesPrompt(curSt);
       }
       rs.recState = 'menu';
-      return rsSay('הקלטת ערוץ חדשות ברקע. לבחירת ערוץ להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, למעבר לתחנות הרדיו הקש 4, לחזרה הקש 0.', 'RMM', 10, 1);
+      return rsSay('הקלטת ערוץ חדשות ברקע. לבחירת ערוץ להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, לתפריט הראשי של הקו הקש כוכבית, לחזרה הקש 0.', 'RMM', 10, 1);
     } else if (rs.view === 'tv' && /^[1-4]$/.test(pressed)) {
       const tvMap = { '1': 'tv11', '2': 'tv12', '3': 'tv13', '4': 'tv14' };
       const nextSub = tvMap[pressed];
@@ -8975,6 +9383,7 @@ async function handleLiveRadio(req, res) {
         rs.station = nextSub;
         rs.lastSeq = -1;
         rs.connecting = false;
+        rs.announcedConnect = false;
         rs.waitCount = 0;
       }
     } else if (rs.view !== 'tv' && /^[1-8]$/.test(pressed)) {
@@ -8982,6 +9391,7 @@ async function handleLiveRadio(req, res) {
         rs.station = pressed;
         rs.lastSeq = -1;
         rs.connecting = false;
+        rs.announcedConnect = false;
         rs.waitCount = 0;
       }
     }
@@ -8998,6 +9408,7 @@ async function handleLiveRadio(req, res) {
   const st = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
   if (!st || !FFMPEG) {
     rs.station = '';
+    rs.announcedConnect = false;
     rs.waitCount = 0;
     const menuRef = await radioMenuRef(radioDir, rs.view);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
@@ -9005,25 +9416,27 @@ async function handleLiveRadio(req, res) {
   }
 
   const streamer = ensureStationStreamer(st);
-  // בוחר את המקטע הבא ברצף המדויק מתוך מאגר 8 המקטעים (ללא דילוגים!)
-  const pickNextSegment = () => {
+  // בוחר עד 2 מקטעים רצופים מתוך מאגר 8 המקטעים להשמעה רציפה חלקה ללא דילוגים
+  const pickNextBatch = () => {
     const now = Date.now();
     const ring = (streamer.segments || []).filter(seg => seg && now - seg.uploadedAt < 95000);
     if (!ring.length) {
       return (streamer.latest && streamer.latest.seq > rs.lastSeq && now - streamer.latest.uploadedAt < 45000)
-        ? streamer.latest
+        ? [streamer.latest]
         : null;
     }
     if (rs.lastSeq < 0) {
-      // התחברות ראשונה: מתחיל מהמקטע הלפני-אחרון אם יש 2+, כך שהמקטע הבא כבר מוכן בלי הפסקות
-      return ring.length >= 2 ? ring[ring.length - 2] : ring[ring.length - 1];
+      return ring.length >= 2 ? ring.slice(-2) : [ring[ring.length - 1]];
     }
-    const exactNext = ring.find(seg => seg.seq === rs.lastSeq + 1);
-    if (exactNext) return exactNext;
+    const s1 = ring.find(seg => seg.seq === rs.lastSeq + 1);
+    if (s1) {
+      const s2 = ring.find(seg => seg.seq === rs.lastSeq + 2);
+      return s2 ? [s1, s2] : [s1];
+    }
     const newer = ring.filter(seg => seg.seq > rs.lastSeq);
     if (!newer.length) return null;
-    // אם המאזין פיגר ביותר מ-5 מקטעים, קופץ לקצה החי; אחרת לוקח את הקרוב ביותר ברצף
-    return newer.length > 5 ? newer[newer.length - 2] : newer[0];
+    if (newer.length > 5) return newer.slice(-2);
+    return (newer[1] && newer[1].seq === newer[0].seq + 1) ? [newer[0], newer[1]] : [newer[0]];
   };
   const withPrefix = ref => {
     if (!rs.pendingPrefixChain) return ref;
@@ -9032,8 +9445,9 @@ async function handleLiveRadio(req, res) {
     return combined;
   };
 
-  if (!pickNextSegment() && !rs.connecting && !streamer.failedError) {
+  if (!pickNextBatch() && !rs.announcedConnect && !streamer.failedError) {
     rs.connecting = true;
+    rs.announcedConnect = true;
     rs.waitCount = 0;
     const connText = st.category === 'tv'
       ? `מתחבר כעת לשידור של ${st.name}. להקלטת הערוץ הקש 5, לתפריט או הקלטות 9`
@@ -9043,21 +9457,22 @@ async function handleLiveRadio(req, res) {
     return res.send(`read=${withPrefix(connRef)}=${rs.p},no,1,1,5${TAP_EMPTY}`);
   }
 
-  if (!pickNextSegment() && !streamer.failedError) {
+  if (!pickNextBatch() && !streamer.failedError) {
     const waitEnd = Date.now() + 9000;
-    while (Date.now() < waitEnd && !pickNextSegment() && !streamer.failedError) {
+    while (Date.now() < waitEnd && !pickNextBatch() && !streamer.failedError) {
       await sleep(250);
     }
   }
 
-  let nextSeg = pickNextSegment();
-  if ((streamer.failedError && !nextSeg) || (!nextSeg && rs.waitCount >= 2)) {
+  const batch = pickNextBatch();
+  if ((streamer.failedError && !batch) || (!batch && rs.waitCount >= 2)) {
     const reason = streamer.failedError || `timeout after ${rs.waitCount} retries`;
     console.error('live radio stream error:', st.name, reason);
     stopStationStreamer(st.sub);
     rs.station = '';
     rs.lastSeq = -1;
     rs.connecting = false;
+    rs.announcedConnect = false;
     rs.waitCount = 0;
     const errRef = await sysClip({ d: radioDir }, `מצטערת, השידור של ${st.name} לא מגיב או נתקע כרגע. בחר תחנה אחרת`, 14000, `rad_err_${st.sub}`).catch(() => '');
     const menuRef = await radioMenuRef(radioDir, rs.view);
@@ -9065,18 +9480,20 @@ async function handleLiveRadio(req, res) {
     return res.send(`read=${withPrefix(errRef ? errRef + '.' + menuRef : menuRef)}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
-  if (!nextSeg) {
+  if (!batch) {
     rs.waitCount++;
     const waitRef = await sysClip({ d: radioDir }, 'עוד רגע', 8000, 'rad_wait_v2');
     rs.n++; rs.p = 'RW' + rs.e + rs.n;
     return res.send(`read=${withPrefix(waitRef)}=${rs.p},no,1,1,3${TAP_EMPTY}`);
   }
 
-  rs.lastSeq = nextSeg.seq;
+  const wavChain = batch.map(seg => `f-${radioDir}/${seg.wavName}`).join('.');
+  rs.lastSeq = batch[batch.length - 1].seq;
   rs.connecting = false;
+  rs.announcedConnect = true;
   rs.waitCount = 0;
   rs.n++; rs.p = 'RP' + rs.e + rs.n;
-  return res.send(`read=${withPrefix(`f-${radioDir}/${nextSeg.wavName}`)}=${rs.p},no,1,1,1${TAP_EMPTY}`);
+  return res.send(`read=${withPrefix(wavChain)}=${rs.p},no,1,1,1${TAP_EMPTY}`);
 }
 
 async function setupYemotExtensionsOnBoot() {
@@ -9089,11 +9506,11 @@ async function setupYemotExtensionsOnBoot() {
     try {
       await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו וערוצי חדשות חי\napi_link=${PUBLIC_URL}/radio${keyQ}`, 10000);
       if (TTS_KEYS.length || CLOUD_TTS_KEY) {
-        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v3').catch(() => {});
-        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v2').catch(() => {});
+        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v5').catch(() => {});
+        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v4').catch(() => {});
       }
       sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 12000, 'rad_conn').catch(() => {});
-      sysClip({ d: radioDir }, 'עוד רגע, השידור עולה', 12000, 'rad_wait').catch(() => {});
+      sysClip({ d: radioDir }, 'עוד רגע', 12000, 'rad_wait_v2').catch(() => {});
       console.log(`live radio & TV news relay configured on ${radioDir} -> ${PUBLIC_URL}/radio`);
     } catch (e) {
       console.error('live radio setup note:', e.message);
@@ -9147,6 +9564,7 @@ async function syncAudioRegistryAndCatalogOnBoot() {
   loadReminderIndex().catch(() => {});
   loadFollowIndex().catch(() => {});
   setupYemotExtensionsOnBoot().catch(() => {});
+  syncSavedCookiesToDownloader(false).catch(() => {});
   setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 30 * 60000).unref();
   setInterval(() => { if (!isShabbatIsrael()) checkReminders().catch(e => console.error('reminders:', e.message)); }, 60000).unref();
@@ -9156,7 +9574,10 @@ async function syncAudioRegistryAndCatalogOnBoot() {
   }, 60000).unref();
   if (PUBLIC_URL) {
     setInterval(() => {
-      if (needsKeepAlive()) fetch(PUBLIC_URL + '/', { signal: AbortSignal.timeout(10000) }).catch(() => {});
+      if (needsKeepAlive()) {
+        fetch(PUBLIC_URL + '/', { signal: AbortSignal.timeout(10000) }).catch(() => {});
+        syncSavedCookiesToDownloader(false).catch(() => {});
+      }
     }, 5 * 60000).unref();
   }
 
@@ -9168,6 +9589,10 @@ async function syncAudioRegistryAndCatalogOnBoot() {
     if (r.status === 'ok') { try { saved = JSON.parse(r.contents); } catch (e) {} }
   }
   if (saved.ttsMonth && saved.ttsMonth.month) Object.assign(ttsMonth, saved.ttsMonth);
+  if (saved.ytDaily && saved.ytDaily.day === getYtDailyState().day) {
+    ytDaily.count = Math.max(0, Number(saved.ytDaily.count) || 0);
+    ytDaily.ids = Array.isArray(saved.ytDaily.ids) ? saved.ytDaily.ids.slice(-200) : [];
+  }
   const entries = saved.entries || {};
 
   const dirs = uniqueList(['/' + CHAT_EXT, EXT_FIRST.d]);
@@ -9273,6 +9698,6 @@ module.exports = {
     activeLiveRecordings, recordingBitrateProfile, startLiveRecordingJob, stopLiveRecordingJob,
     runRecordLiveStream, handleLiveRadio, needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,
-    WAIT_PHRASES, KB_KEYS
+    WAIT_PHRASES, KB_KEYS, canUseYoutubeDownload, markYoutubeDownloadUsed, DAILY_DOWNLOAD_LIMIT, ytDaily
   }
 };
