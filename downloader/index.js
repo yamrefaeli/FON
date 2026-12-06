@@ -105,7 +105,51 @@ function getCookiesStatus() {
   return { configured: false, lines: 0, source: 'none', text: '', path: '' };
 }
 
-function getCookiesArgs() {
+let cookiesInvalidatedAt = 0;
+let cookiesWarning = '';
+
+function markCookiesInvalid(reason = '') {
+  cookiesInvalidatedAt = Date.now();
+  cookiesWarning = reason || 'עוגיות היוטיוב פגו תוקף או סובבו ע״י גוגל — עובר למצב ללא עוגיות + מקורות גיבוי';
+  healthState.cookies_valid = false;
+  healthState.cookies_warning = cookiesWarning;
+}
+
+function clearCookiesInvalid() {
+  cookiesInvalidatedAt = 0;
+  cookiesWarning = '';
+  healthState.cookies_valid = true;
+  healthState.cookies_warning = '';
+}
+
+function isCookiesError(msg) {
+  const s = String(msg || '');
+  return /cookies are no longer valid|rotated in the browser|sign in to confirm you.?re not a bot|login_required/i.test(s);
+}
+
+function isYouTubeUrl(url) {
+  return /(?:youtube\.com|youtu\.be|music\.youtube\.com)/i.test(String(url || ''));
+}
+
+async function fetchYouTubeOEmbedTitle(url) {
+  try {
+    const u = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    const r = await fetch(u, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return '';
+    const j = await r.json().catch(() => null);
+    if (!j || !j.title) return '';
+    const clean = String(j.title)
+      .replace(/\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics|hd|4k|קליפ\s*רשמי|הקליפ\s*הרשמי|מילים)[\)\]]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return clean;
+  } catch (e) {
+    return '';
+  }
+}
+
+function getCookiesArgs(allowCookies = true) {
+  if (!allowCookies) return [];
   const st = getCookiesStatus();
   if (!st.configured || !st.text) return [];
   try {
@@ -117,8 +161,8 @@ function getCookiesArgs() {
   return [];
 }
 
-function baseYtDlpArgs(extraClientArgs = null, useProxy = false) {
-  const cookiesArgs = getCookiesArgs();
+function baseYtDlpArgs(extraClientArgs = null, useProxy = false, allowCookies = true) {
+  const cookiesArgs = getCookiesArgs(allowCookies);
   const args = [
     '--no-playlist',
     '--no-warnings',
@@ -175,6 +219,8 @@ const healthState = {
   warp_status: '',
   proxy_configured: !!USER_PROXY_URL,
   cookies_configured: false,
+  cookies_valid: true,
+  cookies_warning: '',
   cookies_lines: 0,
   checked_at: 0
 };
@@ -222,6 +268,8 @@ async function refreshHealthState() {
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
   healthState.cookies_lines = cStat.lines;
+  healthState.cookies_valid = cStat.configured ? !cookiesInvalidatedAt : false;
+  healthState.cookies_warning = cookiesWarning;
   healthState.proxy_configured = !!USER_PROXY_URL;
   const [pot, warp] = await Promise.all([pingPotServer(), probeWarp()]);
   healthState.pot_server_ok = pot.ok;
@@ -238,7 +286,7 @@ if (require.main === module) {
   setInterval(() => refreshHealthState().catch(() => {}), 60000).unref();
 }
 
-async function buildYtDlpAttempts() {
+async function buildYtDlpAttempts(url = '') {
   if (WARP_PROXY && !healthState.warp_ok && Date.now() - healthState.checked_at > 5000) {
     await probeWarp();
   }
@@ -246,26 +294,37 @@ async function buildYtDlpAttempts() {
   healthState.cookies_configured = cStat.configured;
   healthState.cookies_lines = cStat.lines;
 
-  const hasCookies = cStat.configured;
+  // Retry cookies after 30 minutes in case YouTube rate-limit was transient
+  const cookiesUsable = cStat.configured && (!cookiesInvalidatedAt || (Date.now() - cookiesInvalidatedAt > 30 * 60 * 1000));
   const useProxyAvailable = Boolean(WARP_PROXY && (healthState.warp_ok || healthState.proxy_configured));
 
-  const clientSpecs = hasCookies
-    ? [
-        { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari' },
-        { label: 'cookies_web_mweb_tv', spec: 'youtube:player_client=web,mweb,tv' }
-      ]
-    : [
-        { label: 'tv_embed', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage' },
-        { label: 'mweb_safari', spec: 'youtube:player_client=mweb,web_safari' },
-        { label: 'android_vr_tv', spec: 'youtube:player_client=android_vr,tv' }
-      ];
+  // Non-YouTube URLs (SoundCloud, podcasts, direct media): simple clean attempt without YouTube client args
+  if (url && !isYouTubeUrl(url)) {
+    const simple = [{ label: 'direct:generic', spec: null, useProxy: false, allowCookies: false }];
+    if (useProxyAvailable) simple.unshift({ label: 'proxy:generic', spec: null, useProxy: true, allowCookies: false });
+    return simple;
+  }
+
+  const clientSpecs = [];
+  if (cookiesUsable) {
+    clientSpecs.push(
+      { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari', allowCookies: true },
+      { label: 'cookies_mweb_web', spec: 'youtube:player_client=mweb,web', allowCookies: true }
+    );
+  }
+  // Always include cookie-less PO-Token fallbacks so rotated/expired cookies NEVER block downloads
+  clientSpecs.push(
+    { label: 'pot_mweb_safari', spec: 'youtube:player_client=mweb,web_safari', allowCookies: false },
+    { label: 'pot_tv_embedded', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage', allowCookies: false },
+    { label: 'pot_android_vr', spec: 'youtube:player_client=android_vr,ios', allowCookies: false }
+  );
 
   const attempts = [];
   if (useProxyAvailable) {
-    for (const c of clientSpecs) attempts.push({ label: `proxy:${c.label}`, spec: c.spec, useProxy: true });
-    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
+    for (const c of clientSpecs) attempts.push({ label: `proxy:${c.label}`, spec: c.spec, useProxy: true, allowCookies: c.allowCookies });
+    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false, allowCookies: c.allowCookies });
   } else {
-    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
+    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false, allowCookies: c.allowCookies });
   }
   return attempts;
 }
@@ -313,23 +372,8 @@ function scheduleJobCleanup(jobId, delayMs = JOB_TTL_MS) {
   if (job.timer.unref) job.timer.unref();
 }
 
-// Background yt-dlp self-updater (non-blocking)
-async function updateYtDlpQuiet() {
-  try {
-    console.log('[updater] בודק עדכון yt-dlp...');
-    await execFileP(PIP, ['install', '--no-cache-dir', '-U', 'yt-dlp[default]'], { timeout: 120000 });
-    const { stdout } = await execFileP(YTDLP, ['--version'], { timeout: 10000 });
-    healthState.ytdlp_version = String(stdout).trim();
-    console.log('[updater] גרסת yt-dlp:', healthState.ytdlp_version);
-  } catch (e) {
-    console.warn('[updater] הערה:', e.message);
-  }
-}
-
-if (require.main === module) {
-  setTimeout(updateYtDlpQuiet, 5 * 60 * 1000).unref();
-  setInterval(updateYtDlpQuiet, 12 * 3600 * 1000).unref();
-}
+// Note: Do NOT run `pip install -U yt-dlp` at runtime, as pip temporarily unlinks /opt/venv/bin/yt-dlp
+// causing ENOENT crashes on active downloads. yt-dlp is kept fresh at Docker build time.
 
 // Instantaneous health check (<1ms, zero subprocesses so Render never kills busy downloads)
 app.get('/health', (req, res) => {
@@ -337,6 +381,8 @@ app.get('/health', (req, res) => {
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
   healthState.cookies_lines = cStat.lines;
+  healthState.cookies_valid = cStat.configured ? !cookiesInvalidatedAt : false;
+  healthState.cookies_warning = cookiesWarning;
   healthState.proxy_configured = !!USER_PROXY_URL;
   res.status(200).json({
     ok: true,
@@ -358,14 +404,16 @@ app.post('/admin/cookies', checkAuth, (req, res) => {
     return res.status(400).json({ ok: false, error: 'קובץ עוגיות לא תקין או ריק (נדרש פורמט Netscape cookies.txt)' });
   }
   fs.writeFileSync(LIVE_COOKIES_PATH, parsed.text, { mode: 0o600 });
+  clearCookiesInvalid();
   healthState.cookies_configured = true;
   healthState.cookies_lines = parsed.lines;
-  res.json({ ok: true, cookies_configured: true, cookies_lines: parsed.lines, message: 'עוגיות יוטיוב עודכנו בהצלחה' });
+  res.json({ ok: true, cookies_configured: true, cookies_valid: true, cookies_lines: parsed.lines, message: 'עוגיות יוטיוב עודכנו בהצלחה' });
 });
 
 app.delete('/admin/cookies', checkAuth, (req, res) => {
   fs.rmSync(LIVE_COOKIES_PATH, { force: true });
   fs.rmSync(ENV_COOKIES_PATH, { force: true });
+  clearCookiesInvalid();
   const cStat = getCookiesStatus();
   healthState.cookies_configured = cStat.configured;
   healthState.cookies_lines = cStat.lines;
@@ -377,11 +425,11 @@ app.get('/diag', checkAuth, async (req, res) => {
   const testUrl = String(req.query.url || '').trim();
   let ytdlpVerbose = '';
   if (testUrl && /^https?:\/\//i.test(testUrl)) {
-    const attempts = await buildYtDlpAttempts();
+    const attempts = await buildYtDlpAttempts(testUrl);
     const first = attempts[0];
     try {
       const { stdout, stderr } = await execFileP(YTDLP, [
-        ...baseYtDlpArgs(first.spec, first.useProxy),
+        ...baseYtDlpArgs(first.spec, first.useProxy, first.allowCookies),
         '-v', '--simulate', '--skip-download', testUrl
       ], { timeout: 25000, maxBuffer: 4 * 1024 * 1024, env: ytdlpEnv });
       ytdlpVerbose = (stdout + '\n' + stderr).slice(0, 3500);
@@ -394,7 +442,7 @@ app.get('/diag', checkAuth, async (req, res) => {
 
 app.get('/', (req, res) => res.json({ service: 'fon-downloader', ok: true, warp_ok: healthState.warp_ok }));
 
-// Resolve direct stream URL + metadata via yt-dlp + bgutil + WARP
+// Resolve direct stream URL + metadata via yt-dlp + bgutil + cookie-less & SoundCloud fallbacks
 app.post('/resolve', checkAuth, async (req, res) => {
   const url = String((req.body && req.body.url) || '').trim();
   if (!url || !/^https?:\/\//i.test(url)) {
@@ -402,47 +450,76 @@ app.post('/resolve', checkAuth, async (req, res) => {
   }
   const mode = String((req.body && req.body.mode) || 'audio').toLowerCase() === 'video' ? 'video' : 'audio';
   const quality = String((req.body && req.body.quality) || '480').replace(/\D/g, '') || '480';
+  const reqTitle = String((req.body && req.body.title) || '').trim();
   const fmt = formatSelector(mode, quality);
   const sortArgs = sortArgsForMode(mode, quality);
 
-  const attempts = await buildYtDlpAttempts();
+  const tryResolve = async (targetUrl, att) => {
+    const args = [
+      ...baseYtDlpArgs(att.spec, att.useProxy, att.allowCookies),
+      '--dump-single-json',
+      '--skip-download',
+      '-f', fmt,
+      ...sortArgs,
+      targetUrl
+    ];
+    const { stdout } = await execFileP(YTDLP, args, { timeout: 26000, maxBuffer: 8 * 1024 * 1024, env: ytdlpEnv });
+    const parsed = JSON.parse(stdout);
+    const info = (parsed && Array.isArray(parsed.entries) && parsed.entries[0]) ? parsed.entries[0] : parsed;
+    let streamUrl = info.url || '';
+    if (!streamUrl && Array.isArray(info.requested_formats) && info.requested_formats.length) {
+      streamUrl = info.requested_formats[0].url || '';
+    }
+    if (!streamUrl && Array.isArray(info.formats)) {
+      const audio = info.formats.filter(f => f.url && f.acodec && f.acodec !== 'none').sort((a, b) => (b.abr || 0) - (a.abr || 0))[0];
+      streamUrl = (audio && audio.url) || '';
+    }
+    if (!streamUrl) throw new Error('no stream url in metadata');
+    return {
+      ok: true,
+      strategy: att.label,
+      title: info.title || reqTitle || '',
+      durationSec: Math.round(Number(info.duration) || 0),
+      streamUrl,
+      ext: info.ext || (mode === 'video' ? 'mp4' : 'm4a'),
+      mimeType: mode === 'video' ? 'video/mp4' : 'audio/mp4',
+      webpageUrl: info.webpage_url || url
+    };
+  };
+
+  const attempts = await buildYtDlpAttempts(url);
   const errs = [];
+  let skipCookies = false;
   for (const att of attempts) {
+    if (skipCookies && att.allowCookies) continue;
     try {
-      const args = [
-        ...baseYtDlpArgs(att.spec, att.useProxy),
-        '--dump-single-json',
-        '--skip-download',
-        '-f', fmt,
-        ...sortArgs,
-        url
-      ];
-      const { stdout } = await execFileP(YTDLP, args, { timeout: 28000, maxBuffer: 8 * 1024 * 1024, env: ytdlpEnv });
-      const info = JSON.parse(stdout);
-      let streamUrl = info.url || '';
-      if (!streamUrl && Array.isArray(info.requested_formats) && info.requested_formats.length) {
-        streamUrl = info.requested_formats[0].url || '';
-      }
-      if (!streamUrl && Array.isArray(info.formats)) {
-        const audio = info.formats.filter(f => f.url && f.acodec && f.acodec !== 'none').sort((a, b) => (b.abr || 0) - (a.abr || 0))[0];
-        streamUrl = (audio && audio.url) || '';
-      }
-      if (!streamUrl) throw new Error('no stream url in metadata');
-      return res.json({
-        ok: true,
-        strategy: att.label,
-        title: info.title || '',
-        durationSec: Math.round(Number(info.duration) || 0),
-        streamUrl,
-        ext: info.ext || (mode === 'video' ? 'mp4' : 'm4a'),
-        mimeType: mode === 'video' ? 'video/mp4' : 'audio/mp4',
-        webpageUrl: info.webpage_url || url
-      });
+      const result = await tryResolve(url, att);
+      if (att.allowCookies) clearCookiesInvalid();
+      return res.json(result);
     } catch (e) {
-      const msg = String(e.stderr || e.message || e).split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 220);
+      const fullMsg = String(e.stderr || e.message || e);
+      const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 220);
       errs.push(`${att.label}: ${msg}`);
+      if (att.allowCookies && isCookiesError(fullMsg)) {
+        markCookiesInvalid();
+        skipCookies = true;
+      }
     }
   }
+
+  // Ironclad audio fallback: if YouTube blocked datacenter IP, resolve exact track on SoundCloud via oEmbed title
+  if (mode === 'audio' && isYouTubeUrl(url)) {
+    const fallbackTitle = reqTitle || await fetchYouTubeOEmbedTitle(url);
+    if (fallbackTitle && fallbackTitle.length >= 3) {
+      try {
+        const scRes = await tryResolve(`scsearch1:${fallbackTitle}`, { label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false });
+        return res.json({ ...scRes, fallbackSource: 'soundcloud', originalTitle: fallbackTitle });
+      } catch (e) {
+        errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+      }
+    }
+  }
+
   const summary = errs.join(' | ').slice(0, 700);
   const errorHe = translateYtDlpErrorHe(summary);
   console.warn('[resolve failed]', summary);
@@ -529,9 +606,9 @@ function runFfmpegWithProgress(ffmpegArgs, durationSec, job, stallMs = JOB_STALL
 }
 
 function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurationSec) {
-  const attemptOne = (att) => new Promise((resolve, reject) => {
+  const attemptOne = (att, targetUrl = url) => new Promise((resolve, reject) => {
     const args = [
-      ...baseYtDlpArgs(att.spec, att.useProxy),
+      ...baseYtDlpArgs(att.spec, att.useProxy, att.allowCookies),
       '--newline',
       '--progress',
       '--progress-delta', '1',
@@ -548,7 +625,7 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
     if (maxDurationSec > 0) {
       args.push('--download-sections', `*0-${maxDurationSec}`);
     }
-    args.push(url);
+    args.push(targetUrl);
 
     const proc = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'], env: ytdlpEnv });
     const startedAt = Date.now();
@@ -657,25 +734,57 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
     });
   });
 
+  const cleanRaw = () => {
+    for (const fn of fs.readdirSync(job.dir)) {
+      if (fn.startsWith('raw')) fs.rmSync(path.join(job.dir, fn), { force: true });
+    }
+  };
+
   return (async () => {
-    const attempts = await buildYtDlpAttempts();
+    const attempts = await buildYtDlpAttempts(url);
     const errs = [];
+    let skipCookies = false;
     for (const att of attempts) {
+      if (skipCookies && att.allowCookies) continue;
       try {
         job.percent = 0;
         job.etaSec = null;
         job.phase = 'downloading';
         job.downloadStartedAt = Date.now();
-        await attemptOne(att);
+        await attemptOne(att, url);
+        if (att.allowCookies) clearCookiesInvalid();
         return;
       } catch (e) {
-        const msg = String(e.message || e).split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 180);
+        const fullMsg = String(e.message || e);
+        const msg = fullMsg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 180);
         errs.push(`${att.label}: ${msg}`);
-        for (const fn of fs.readdirSync(job.dir)) {
-          if (fn.startsWith('raw')) fs.rmSync(path.join(job.dir, fn), { force: true });
+        if (att.allowCookies && isCookiesError(fullMsg)) {
+          markCookiesInvalid();
+          skipCookies = true;
+        }
+        cleanRaw();
+      }
+    }
+
+    // Ironclad audio fallback: download matching track from SoundCloud via YouTube oEmbed title
+    if (mode === 'audio' && isYouTubeUrl(url)) {
+      const fallbackTitle = (job.title && job.title !== 'media' ? job.title : '') || await fetchYouTubeOEmbedTitle(url);
+      if (fallbackTitle && fallbackTitle.length >= 3) {
+        try {
+          job.percent = 0;
+          job.etaSec = null;
+          job.phase = 'downloading';
+          job.phaseDetail = 'soundcloud_fallback';
+          job.downloadStartedAt = Date.now();
+          await attemptOne({ label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false }, `scsearch1:${fallbackTitle}`);
+          return;
+        } catch (e) {
+          errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+          cleanRaw();
         }
       }
     }
+
     throw new Error(errs.join(' | ').slice(0, 700) || 'yt-dlp download failed');
   })();
 }

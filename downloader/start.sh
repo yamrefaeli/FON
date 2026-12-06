@@ -17,7 +17,7 @@ set -e
 
 # Wait briefly for bgutil to come up before serving API requests
 i=0
-while [ "$i" -lt 10 ]; do
+while [ "$i" -lt 22 ]; do
   if curl -sf http://127.0.0.1:4416/ping >/dev/null 2>&1; then
     echo "[bgutil] שרת PO-Token מוכן"
     break
