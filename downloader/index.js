@@ -251,8 +251,8 @@ async function buildYtDlpAttempts() {
 
   const clientSpecs = hasCookies
     ? [
-        { label: 'cookies_web_mweb_tv', spec: 'youtube:player_client=web,mweb,tv' },
-        { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari' }
+        { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari' },
+        { label: 'cookies_web_mweb_tv', spec: 'youtube:player_client=web,mweb,tv' }
       ]
     : [
         { label: 'tv_embed', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage' },

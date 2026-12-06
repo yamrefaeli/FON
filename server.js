@@ -317,6 +317,7 @@ const calls = {};
 const activeCallsByPhone = {};
 const bgTasksByPhone = {};
 const bgPendingEmails = {};
+const activeLiveRecordings = new Map();
 
 function decodeHtmlEntities(str) {
   return String(str || '')
@@ -661,42 +662,195 @@ const historyFromConversation = conv => (conv.turns || []).flatMap(t => [
   { role: 'model', parts: [{ text: t.a }] }
 ]);
 
+let tzintukListsCache = { at: 0, lists: null };
+let yemotUnitsCache = { at: 0, units: null };
+
 // יצירת שלוחת הרשמה אישית לצנתוקים בחינם (type=tzintuk, list_tzintuk=u<phone>)
-async function ensurePersonalTzintukExt(phone) {
+async function ensurePersonalTzintukExt(phone, opts = {}) {
   const p = digitsOnly(phone);
   if (!p || !TOKEN) return '';
+  const endExt = cleanExt(opts.endExt, CHAT_EXT) || CHAT_EXT;
   const dirPath = `/${CHAT_EXT}/8/${p}`;
   const ini = [
     'type=tzintuk',
     'title=הרשמה אישית לצנתוקים',
     `list_tzintuk=u${p}`,
     'tzintuk_say_system_info_on_answer=yes',
-    `tzintuk_end_goto=/${CHAT_EXT}`
+    `tzintuk_end=/${endExt}`
   ].join('\n');
   const ok = await writeYemotText(`ivr2:${dirPath}/ext.ini`, ini, 10000);
+  if (ok) tzintukListsCache = { at: 0, lists: null };
   return ok ? dirPath : '';
 }
 
-// שליחת צנתוק (RunTzintuk) למתקשר — עדיפות לרשימת צנתוקים חינמית tzl: על יתרת 0 יחידות
-async function sendYemotTzintuk(phone) {
-  const p = digitsOnly(phone);
-  if (!p || !TOKEN) return false;
+async function fetchFreeTzintukLists(force = false) {
+  if (!TOKEN) return null;
+  if (!force && tzintukListsCache.lists && Date.now() - tzintukListsCache.at < 90000) {
+    return tzintukListsCache.lists;
+  }
   try {
-    for (const phonesParam of [`tzl:u${p}`, `tzl:${p}`, 'tzl:1', p]) {
-      const u = `${YM}RunTzintuk?token=${encodeURIComponent(TOKEN)}&phones=${encodeURIComponent(phonesParam)}&TzintukTimeOut=14&sayInfoOnAnswer=true`;
-      const r = await fetch(u, { headers: { 'User-Agent': CRAWLER_UA }, signal: AbortSignal.timeout(10000) });
-      const j = await r.json().catch(() => ({}));
-      if (r.ok && (j.responseStatus === 'OK' || j.callsCount > 0)) {
-        if (phonesParam.startsWith('tzl:')) {
-          updateCallerMemory(p, m => { m.tzintukRegistered = true; }).catch(() => {});
+    const r = await ymGet('TzintukimListManagement', { action: 'getlists' }, 8000);
+    if (r && r.responseStatus === 'OK' && Array.isArray(r.lists)) {
+      tzintukListsCache = { at: Date.now(), lists: r.lists };
+      return r.lists;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function getPhoneFreeTzintukList(phone, force = false) {
+  const p = digitsOnly(phone);
+  if (!p) return { registered: false, listName: '', active: 0, blocked: 0 };
+  const lists = await fetchFreeTzintukLists(force);
+  if (!lists) return { registered: null, listName: '', active: 0, blocked: 0 };
+
+  const candidates = [`u${p}`, p];
+  let matched = null;
+  for (const name of candidates) {
+    const l = lists.find(x => x && String(x.listName) === name);
+    if (l) {
+      matched = l;
+      const subs = Number(l.subscribers || 0);
+      const blk = Number(l.blocked || 0);
+      const act = l.active !== undefined ? Number(l.active || 0) : Math.max(0, subs - blk);
+      if (act > 0) {
+        let verified = true;
+        if (force) {
+          try {
+            const eRes = await ymGet('TzintukimListManagement', { action: 'getlistEnteres', TzintukimList: l.listName }, 8000);
+            if (eRes && eRes.responseStatus === 'OK' && Array.isArray(eRes.enteres)) {
+              verified = eRes.enteres.some(e => digitsOnly(e && e.phone) === p);
+            }
+          } catch (e) {}
         }
-        return true;
+        if (verified) {
+          const cached = callerCache[p];
+          if (!cached || !cached.data || !cached.data.tzintukRegistered) {
+            updateCallerMemory(p, m => { m.tzintukRegistered = true; }).catch(() => {});
+          }
+          return { registered: true, listName: String(l.listName), active: act, blocked: blk };
+        }
       }
     }
-  } catch (e) {
-    console.error('Tzintuk call note:', e.message);
   }
-  return false;
+
+  return {
+    registered: false,
+    listName: matched ? String(matched.listName) : '',
+    active: 0,
+    blocked: matched ? Number(matched.blocked || 0) : 0
+  };
+}
+
+async function getYemotUnits(force = false) {
+  if (!TOKEN) return 0;
+  if (!force && yemotUnitsCache.units !== null && Date.now() - yemotUnitsCache.at < 300000) {
+    return yemotUnitsCache.units;
+  }
+  try {
+    const sess = await ymGet('GetSession', {}, 8000);
+    if (sess && sess.responseStatus === 'OK') {
+      const units = Number(sess.units || 0) || 0;
+      yemotUnitsCache = { at: Date.now(), units };
+      return units;
+    }
+  } catch (e) {}
+  return yemotUnitsCache.units !== null ? yemotUnitsCache.units : 0;
+}
+
+async function isCallerActiveInYemot(phone) {
+  const p = digitsOnly(phone);
+  if (!p) return { inCall: false, inChat: false, path: '' };
+  if (TOKEN) {
+    try {
+      const r = await ymGet('GetIncomingCalls', {}, 5000);
+      if (r && r.responseStatus === 'OK' && Array.isArray(r.calls)) {
+        const mine = r.calls.find(c => digitsOnly(c && c.callerIdNum) === p);
+        if (mine) {
+          const rawPath = String(mine.path || '').trim();
+          const cleanPath = rawPath.split(/\s+/)[0].replace(/^\/+|\/+$/g, '');
+          const inChat = cleanPath === CHAT_EXT || cleanPath === EXT;
+          return { inCall: true, inChat, path: rawPath };
+        }
+        if (activeCallsByPhone[p]) delete activeCallsByPhone[p];
+        return { inCall: false, inChat: false, path: '' };
+      }
+    } catch (e) {}
+  }
+  const liveKey = activeCallsByPhone[p];
+  const liveCall = liveKey && calls[liveKey];
+  const aliveLocally = !!(liveCall && !liveCall.inOtherExt && (Date.now() - (liveCall.t || 0) < 75000));
+  return { inCall: aliveLocally, inChat: aliveLocally, path: aliveLocally ? CHAT_EXT : '' };
+}
+
+// שליחת צנתוק (RunTzintuk) למתקשר — אך ורק לרשימה האישית החינמית tzl:u<phone>, עם הפניה לשלוחת השיחה
+async function sendYemotTzintukDetailed(phone, opts = {}) {
+  const p = digitsOnly(phone);
+  if (!p || !TOKEN) return { ok: false, reason: 'missing_phone_or_token', callsCount: 0 };
+  const transferToFolder = cleanExt(opts.transferToFolder, CHAT_EXT) || CHAT_EXT;
+  const timeoutSec = Math.min(16, Math.max(5, Number(opts.timeoutSec) || 14));
+
+  const sub = await getPhoneFreeTzintukList(p, !!opts.forceCheck);
+  let targets = [];
+  if (sub.registered === true && sub.listName) {
+    targets = [`tzl:${sub.listName}`];
+  } else if (sub.registered === null) {
+    targets = [`tzl:u${p}`, `tzl:${p}`];
+  } else {
+    const units = await getYemotUnits(!!opts.forceCheck);
+    if (units >= 0.1) {
+      targets = [p];
+    } else {
+      console.log(`Tzintuk skipped: caller ***${p.slice(-4)} not registered in free tzl list and units=${units}`);
+      return { ok: false, reason: 'not_registered_zero_units', callsCount: 0 };
+    }
+  }
+
+  let lastReason = 'no_calls_sent';
+  let lastErrors = null;
+  for (const phonesParam of targets) {
+    try {
+      const qs = new URLSearchParams({
+        token: TOKEN,
+        phones: phonesParam,
+        TzintukTimeOut: String(timeoutSec),
+        sayInfoOnAnswer: 'true',
+        onAnswerTransferToFolder: transferToFolder
+      });
+      const r = await fetch(`${YM}RunTzintuk?${qs.toString()}`, {
+        headers: { 'User-Agent': CRAWLER_UA },
+        signal: AbortSignal.timeout(10000)
+      });
+      const j = await r.json().catch(() => ({}));
+      const count = Number(j.callsCount || 0);
+      if (r.ok && j.responseStatus === 'OK' && count > 0) {
+        if (phonesParam.startsWith('tzl:')) {
+          const cached = callerCache[p];
+          if (!cached || !cached.data || !cached.data.tzintukRegistered) {
+            updateCallerMemory(p, m => { m.tzintukRegistered = true; }).catch(() => {});
+          }
+        }
+        return {
+          ok: true,
+          mode: phonesParam.startsWith('tzl:') ? 'free_tzl' : 'paid_direct',
+          target: phonesParam,
+          callsCount: count,
+          callerId: j.callerId || ''
+        };
+      }
+      lastReason = j.message || `http_${r.status}_calls_${count}`;
+      if (j.errors) lastErrors = j.errors;
+    } catch (e) {
+      lastReason = e.message;
+    }
+  }
+  console.error('Tzintuk call failed:', lastReason);
+  return { ok: false, reason: lastReason, callsCount: 0, errors: lastErrors };
+}
+
+async function sendYemotTzintuk(phone, opts = {}) {
+  const res = await sendYemotTzintukDetailed(phone, opts);
+  return !!res.ok;
 }
 
 // ============================================================================
@@ -938,16 +1092,19 @@ async function resolveOrConfirmEmailRecipient(s, requestedRecipient, pendingMedi
     cleanMediaArgs = { ...pendingMediaArgs };
     delete cleanMediaArgs._confirmedByKey;
   }
+  const isRecording = !!(opts && opts.recordingArgs);
   const spelled = spellEmailForHebrewSpeech(target);
   if (s) {
-    s.pendingEmail = { to: target, spelled, mediaArgs: cleanMediaArgs };
+    s.pendingEmail = isRecording
+      ? { to: target, spelled, recordingArgs: opts.recordingArgs }
+      : { to: target, spelled, mediaArgs: cleanMediaArgs };
     s.awaitingEmailConfirm = true;
   }
   return {
     status: 'awaiting_user_email_confirmation',
     detected_email: target,
     spelled_for_speech: spelled,
-    instruction_to_model: `טרם הורדתי את הקובץ (חובה לקבל אישור בהקשה לפני ההורדה והשליחה). הקריאי בבירור את הכתובת המלאה: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
+    instruction_to_model: `${isRecording ? 'טרם התחלתי את ההקלטה (חובה לקבל אישור בהקשה לפני הקלטה ושליחה למייל)' : 'טרם הורדתי את הקובץ (חובה לקבל אישור בהקשה לפני ההורדה והשליחה)'}. הקריאי בבירור את הכתובת המלאה: "${spelled}" ובקשי: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
   };
 }
 
@@ -1023,8 +1180,9 @@ const GROUP_RULES = {
     '- "חדש" נקבע רק לפי תאריך הפרסום שחזר; אמרי את התאריך.',
     '- פודקאסט, שיעור או רדיו: browse_podcasts ואז play_media_item. "הפרק הבא" או "להמשיך": episode.',
     '- שידור חי של ערוצי החדשות (ערוץ 14 / עכשיו 14, כאן 11, חדשות 12 / קשת 12, חדשות 13 / רשת 13) או רדיו חי: קראי מיד ל-play_media_item עם live_radio=true ו-live_station="tv14" / "tv11" / "tv12" / "tv13" / "tv" (או "1"-"8" לתחנת רדיו). בשלוחת השידור החי (7) כוכבית עוברת בין הרדיו לערוצי החדשות, ובשלוחת החדשות (5) מקש 4 פותח ישירות את ערוץ 14.',
+    '- הקלטת שידור חי ברקע (1 עד 1000 דקות): אם המתקשר מבקש להקליט תחנת רדיו או ערוץ טלוויזיה ל-X דקות ולשמור להאזנה בקו או לשלוח למייל בסיום (או לבדוק/לעצור הקלטה), הפעילי record_live_stream. אפשר גם להפעיל ישירות משלוחת הרדיו והטלוויזיה במקש 9 (או במקש 5 בערוצי החדשות).',
     '- תחזית מזג אוויר: get_weather נותן תחזית רשמית מהשירות המטאורולוגי וכן תחזית מפורטת לשבוע או שבועיים (1 עד 14 יום, ברירת מחדל 7), וכן קיימת שלוחת מזג האוויר המלאה במקש 6.',
-    '- צנתוקים בחינם: אם המתקשר מבקש להירשם לצנתוקים או לקבל התרעה חינמית, הפעילי register_tzintuk או הפני לשלוחה 5 ואז 8.'
+    '- צנתוקים בחינם: אם המתקשר מבקש להירשם לצנתוקים, לבדוק אם הוא רשום או לשלוח צנתוק ניסיון, הפעילי register_tzintuk (עם action=register / status / test).'
   ].join('\n'),
   production: [
     'ייצור:',
@@ -3086,6 +3244,23 @@ const FOLLOW_ARTIST_DECL = {
   }
 };
 
+const RECORD_LIVE_STREAM_DECL = {
+  name: 'record_live_stream',
+  description: 'Record a live radio station (1-8) or live TV news channel (14, 11, 12, 13) in the background for a preset number of minutes (1 to 1000), saving to personal library and/or emailing MP3 when done. Can also check status or stop an active recording.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "מתחילה הקלטה ברקע של ערוץ 14"' },
+      action: { type: 'STRING', description: '"start" (default), "status", or "stop"' },
+      station: { type: 'STRING', description: 'Radio station or TV news channel: "tv14", "tv11", "tv12", "tv13", or radio "1"-"8" / station name (required for start)' },
+      minutes: { type: 'INTEGER', description: 'Preset recording duration in minutes, 1 to 1000 (required for start)' },
+      delivery: { type: 'STRING', description: '"save" (personal library, default), "email" (send MP3 when done), or "both"' },
+      recipient_email: { type: 'STRING', description: 'Only if caller specified a custom email address' }
+    },
+    required: ['action_announcement']
+  }
+};
+
 const foundItems = new Map();
 const showEpisodeCache = {};
 
@@ -3716,8 +3891,9 @@ async function prepareLibraryEntry(s, item, deadline) {
     let evicted = [];
     if (s.ph) {
       const saved = await updateCallerMemory(s.ph, m => {
-        const old = m.library.filter(e => e.audioUrl === entry.audioUrl);
-        let list = [entry, ...m.library.filter(e => e.audioUrl !== entry.audioUrl)];
+        const isSameEntry = e => (entry.id && e.id === entry.id) || (entry.audioUrl && e.audioUrl === entry.audioUrl);
+        const old = m.library.filter(isSameEntry);
+        let list = [entry, ...m.library.filter(e => !isSameEntry(e))];
         if (list.length > LIBRARY_SIZE) {
           const victims = list.slice(1).filter(e => !e.favorite)
             .sort((a, b) => (a.lastPlayedAt || a.addedAt) - (b.lastPlayedAt || b.addedAt))
@@ -4319,13 +4495,19 @@ async function completeBackgroundTask(phone, task, { silent = false, recorded = 
     }
   });
   if (silent) return;
+  const callState = await isCallerActiveInYemot(phone);
   const liveKey = activeCallsByPhone[phone];
-  if (liveKey && calls[liveKey]) {
+  if (callState.inChat && liveKey && calls[liveKey]) {
     calls[liveKey].pendingBgNotice = task.ok
       ? `דרך אגב, המשימה ברקע בנושא ${task.title} הסתיימה, ואפשר לשמוע אותה בשיחה הבאה.`
       : `דרך אגב, המשימה ברקע בנושא ${task.title} לא הושלמה.`;
-  } else {
-    await sendYemotTzintuk(phone);
+  } else if (!callState.inCall) {
+    const tz = await sendYemotTzintukDetailed(phone, { transferToFolder: CHAT_EXT });
+    task.tzintukSent = !!tz.ok;
+    await updateCallerMemory(phone, mem => {
+      const x = (mem.completedBgTasks || []).find(y => y.id === task.id);
+      if (x) x.tzintukSent = !!tz.ok;
+    }).catch(() => {});
   }
 }
 
@@ -4379,18 +4561,19 @@ const LOAD_TOOLS_DECL = {
 
 const REGISTER_TZINTUK_DECL = {
   name: 'register_tzintuk',
-  description: 'Transfer caller to free 1-click Yemot tzintuk registration extension (/5/8/<phone>) so background tasks, reminders, and artist alerts can ring them for free.',
+  description: 'Check free Yemot tzintuk registration status ("status"), send a test callback ring ("test"), or transfer caller to free 1-click Yemot tzintuk registration ("register", default).',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "מעבירה אותך להרשמה החינמית לצנתוקים"' }
+      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "בודקת את מצב הרישום לצנתוקים"' },
+      action: { type: 'STRING', description: '"register" (default), "status", or "test"' }
     }
   }
 };
 
 const GROUP_PATTERNS = {
   transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/,
-  media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|מועדפים|סימני|מעקב|תעקוב|יוטיוב|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי/,
+  media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|מועדפים|סימני|מעקב|תעקוב|יוטיוב|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי|הקלט|להקליט/,
   production: /מייל|דוא"?ל|תשלח|שלח|וורד|מסמך|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר אינטרנט|תמונ|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|חשב|תכתוב|כתוב לי|לכתוב|סכם|ברקע|צנתוק|תבנה|לבנות|יוטיוב/i
 };
 
@@ -4409,7 +4592,7 @@ function declsForGroups(groups, opts = {}) {
   }
   if (groups.has('media')) {
     decls.push(FIND_SONGS_DECL, BROWSE_PODCASTS_DECL, YOUTUBE_DECL);
-    if (!opts.isBackground) decls.push(PLAY_MEDIA_ITEM_DECL, MY_LIBRARY_DECL, FOLLOW_ARTIST_DECL);
+    if (!opts.isBackground) decls.push(PLAY_MEDIA_ITEM_DECL, MY_LIBRARY_DECL, FOLLOW_ARTIST_DECL, RECORD_LIVE_STREAM_DECL);
     if (GAS_MAIL_URL) decls.push(EMAIL_MEDIA_DECL);
   }
   if (groups.has('production')) {
@@ -4434,8 +4617,8 @@ const ACTION_LABELS = {
   send_email: 'שליחת המייל', create_and_email_files: 'יצירת הקבצים ושליחתם', generate_image: 'יצירת התמונה',
   search_and_email_images: 'חיפוש התמונות ושליחתן', email_media: 'שליחת הקובץ למייל', play_media_item: 'ההשמעה',
   save_caller_memory: 'השמירה', my_library: 'העדכון בספרייה', follow_artist: 'המעקב אחרי הזמר',
-  generate_audio: 'יצירת ההקלטה', start_background_task: 'משימת הרקע', register_tzintuk: 'ההרשמה לצנתוקים',
-  bus_stop_info: 'בדיקת התחנה'
+  generate_audio: 'יצירת ההקלטה', start_background_task: 'משימת הרקע', register_tzintuk: 'שירות הצנתוקים',
+  bus_stop_info: 'בדיקת התחנה', record_live_stream: 'הקלטת השידור החי'
 };
 
 // הודעה קבועה מהשרת על פעולה שנכשלה, כדי שלא תיאמר הצלחה בטעות
@@ -4467,9 +4650,43 @@ async function executeTool(fname, args, t, deadline) {
     case 'my_library': return runMyLibrary(args, t);
     case 'email_media': return runEmailMedia(args, t, deadline);
     case 'follow_artist': return runFollowArtist(args, t, deadline);
+    case 'record_live_stream': return runRecordLiveStream(args, t);
     case 'save_caller_memory': return runSaveCallerMemory(args, t);
     case 'register_tzintuk': {
-      if (!t.ph) return { error: 'הרשמה לצנתוקים זמינה רק למספר טלפון מזוהה' };
+      if (!t.ph) return { error: 'שירות הצנתוקים זמין רק למספר טלפון מזוהה' };
+      const tzAction = String(args.action || 'register').toLowerCase();
+      if (tzAction === 'status') {
+        const st = await getPhoneFreeTzintukList(t.ph, true);
+        return {
+          status: st.registered === true ? 'registered' : (st.registered === false ? 'not_registered' : 'unknown'),
+          registered: st.registered === true,
+          list_name: st.listName || '',
+          active: st.active || 0,
+          blocked: st.blocked || 0
+        };
+      }
+      if (tzAction === 'test') {
+        const res = await sendYemotTzintukDetailed(t.ph, { transferToFolder: CHAT_EXT, forceCheck: true });
+        if (!res.ok) {
+          return {
+            status: 'failed',
+            reason: res.reason,
+            instruction_to_model: res.reason === 'not_registered_zero_units'
+              ? 'המספר עדיין לא רשום ברשימת הצנתוקים החינמית ואין יחידות לשליחה בתשלום. הציעי להפעיל register_tzintuk עם action="register" כדי להירשם בקליק.'
+              : `שליחת צנתוק הניסיון נכשלה (${res.reason}). עדכני את המתקשר בכנות.`
+          };
+        }
+        return { status: 'tzintuk_sent', mode: res.mode, target: res.target, calls_count: res.callsCount };
+      }
+      const cur = await getPhoneFreeTzintukList(t.ph, true);
+      if (cur.registered === true) {
+        return {
+          status: 'already_registered',
+          list_name: cur.listName,
+          active: cur.active,
+          instruction_to_model: 'עדכני את המתקשר שהוא כבר רשום ופעיל לצנתוקים בחינם, והציעי לשלוח צנתוק ניסיון אם ירצה.'
+        };
+      }
       const regExt = await ensurePersonalTzintukExt(t.ph);
       if (!regExt) return { error: 'לא הצלחתי להכין כעת את שלוחת הרישום לצנתוקים' };
       t.transferToExt = regExt;
@@ -5289,6 +5506,7 @@ async function deliverJob(s, job) {
   if (r.transfer) {
     if (r.transfer.entry) applyPlayerTransfer(s, r.transfer);
     else { s.inPlayer = { live: true, at: Date.now() }; s.mode = 'player'; }
+    s.inOtherExt = true;
     return r.transfer.out;
   }
   return deliverReply(s, r.pending);
@@ -5307,13 +5525,19 @@ async function holdStep(s, q) {
   if (pressed === '2' && s.ph && !job.done) {
     s.job = null;
     finishDetached(s, job);
-    const needTzintukReg = !(s.callerMem && s.callerMem.tzintukRegistered);
+    const tzStatus = await getPhoneFreeTzintukList(s.ph, true);
+    const needTzintukReg = tzStatus.registered === false || (tzStatus.registered === null && !(s.callerMem && s.callerMem.tzintukRegistered));
     if (needTzintukReg) {
       const regExt = await ensurePersonalTzintukExt(s.ph);
       if (regExt) {
+        s.inOtherExt = true;
+        s.mode = 'menu';
+        s.p = '';
         const regClip = await sysClip(s, 'העברתי את המשימה לרקע. כדי שאוכל לצנתק לך בחינם בסיום, הקש כעת 1 לאישור ותחזור מיד לשיחה', 15000);
         return `id_list_message=${regClip}&go_to_folder=${regExt}`;
       }
+    } else if (tzStatus.registered === true && s.callerMem) {
+      s.callerMem.tzintukRegistered = true;
     }
     return await tapAny(s, BG_MOVED);
   }
@@ -5364,7 +5588,7 @@ async function holdStep(s, q) {
 const MAX_INLINE_AUDIO_BYTES = 720000;
 const TOOL_GROUP = {
   google_maps_route: 'transit', google_places_search: 'transit', bus_stop_info: 'transit',
-  find_songs: 'media', browse_podcasts: 'media', play_media_item: 'media', my_library: 'media', follow_artist: 'media', email_media: 'media', register_tzintuk: 'media',
+  find_songs: 'media', browse_podcasts: 'media', play_media_item: 'media', my_library: 'media', follow_artist: 'media', email_media: 'media', register_tzintuk: 'media', record_live_stream: 'media',
   deep_reasoning_expert: 'production', send_email: 'production', create_and_email_files: 'production', generate_image: 'production', search_and_email_images: 'production'
 };
 
@@ -5513,6 +5737,28 @@ async function handleEmailConfirmStep(s, q) {
         return { pending: await synthesizeReply(t, text, Date.now() + 30000, 'ans', ''), text };
       }, 'מאשרת את הכתובת ומתחילה להוריד ולשלוח למייל');
       return await holdStep(s, null);
+    }
+    if (pending.recordingArgs) {
+      const ra = pending.recordingArgs;
+      const st = LIVE_RADIO_STATIONS.find(x => x.sub === ra.stationSub) || resolveLiveStation(ra.stationName || ra.stationSub);
+      if (!st) return await tapAny(s, 'התחנה המבוקשת לא נמצאה');
+      const started = startLiveRecordingJob({
+        phone: s.ph,
+        station: st,
+        minutes: ra.minutes,
+        delivery: ra.delivery || 'email',
+        emailTo: pending.to
+      });
+      if (!started.ok) return await tapAny(s, started.error || 'לא הצלחתי להפעיל את ההקלטה כעת');
+      const tz = s.ph ? await getPhoneFreeTzintukList(s.ph).catch(() => ({ registered: null })) : { registered: false };
+      const tzNote = tz.registered === true
+        ? 'בסיום ההקלטה יישלח אליך צנתוק אישי.'
+        : 'אם תרצה התרעה אוטומטית בצנתוק בסיום, בקש ממני להירשם לצנתוקים בחינם.';
+      const actionDesc = ra.delivery === 'both'
+        ? `תישמר בספרייה האישית שלך ותישלח לכתובת ${pending.to}`
+        : `תישלח לכתובת ${pending.to}`;
+      const doneText = `מאשרת. ההקלטה של ${st.name} למשך ${ra.minutes} דקות החלה כעת ברקע, ובסיום ${actionDesc}. ${tzNote} ${KB_MORE}`;
+      return await speakAndReturn(s, doneText, Date.now() + 30000, 'ans', '');
     }
     try {
       let done;
@@ -5751,11 +5997,37 @@ async function greet(s) {
   return menuRead(s, opening + '.' + await sysClip(s, options.join(', ')));
 }
 
+async function offerCompletedBgOnReturn(s) {
+  if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
+  const task = s.callerMem && (s.callerMem.completedBgTasks || []).find(x => !x.heard);
+  if (task) {
+    s.pendingCompletedBg = task;
+    const failed = task.ok === false;
+    return await speakAndReturn(
+      s,
+      `חזרת אליי. ${failed ? 'המשימה ברקע בנושא ' + task.title + ' לא הושלמה במלואה' : 'סיימתי עבורך ברקע את המשימה בנושא ' + task.title}. לשמיעת ${failed ? 'הפרטים' : 'התוצאה'} או הפעלה הקש 1, להמשך רגיל הקש 2.`,
+      Date.now() + 35000, 'bg_resume', ''
+    );
+  }
+  return null;
+}
+
 async function returnFromPlayer(s) {
   const was = s.inPlayer || {};
   s.inPlayer = null;
-  if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
-  if (was.live) return await tapAny(s, 'חזרת אליי');
+  const bgPrompt = await offerCompletedBgOnReturn(s);
+  if (bgPrompt && (!was.entryId || was.entryId !== (s.pendingCompletedBg && s.pendingCompletedBg.itemId))) {
+    return bgPrompt;
+  }
+  s.pendingCompletedBg = null;
+  if (was.live) {
+    if (s.pendingBgNotice) {
+      const notice = s.pendingBgNotice;
+      s.pendingBgNotice = '';
+      return await speakAndReturn(s, `${notice}. ${MENU}`, Date.now() + 25000, 'ans', '');
+    }
+    return await tapAny(s, 'חזרת אליי');
+  }
   return menuRead(s, await sysClip(s, BACK_FROM_PLAYER));
 }
 
@@ -5973,11 +6245,12 @@ async function handleNewsHubKey(s, q) {
     const ch14 = LIVE_RADIO_STATIONS.find(x => x.sub === 'tv14');
     if (ch14) ensureStationStreamer(ch14);
     if (s.ph) pendingRadioTarget.set(s.ph, { station: 'tv14', view: 'tv', at: Date.now() });
+    s.inOtherExt = true;
     return `go_to_folder=/${LIVE_STREAM_EXT}`;
   }
   if (d === '5') return await enterNewsHub(s, true);
-  if (d === '6' && WEATHER_EXT) return `go_to_folder=/${WEATHER_EXT}`;
-  if (d === '7' && LIVE_STREAM_EXT) return `go_to_folder=/${LIVE_STREAM_EXT}`;
+  if (d === '6' && WEATHER_EXT) { s.inOtherExt = true; return `go_to_folder=/${WEATHER_EXT}`; }
+  if (d === '7' && LIVE_STREAM_EXT) { s.inOtherExt = true; return `go_to_folder=/${LIVE_STREAM_EXT}`; }
   s.mode = 'menu';
   return await tapAny(s, KB_MORE);
 }
@@ -6214,14 +6487,14 @@ async function handleMenuKey(s, q) {
     }
     const alert = mem && mem.alerts && mem.alerts[0];
     if (!alert) {
-      if (LIVE_STREAM_EXT) return `go_to_folder=/${LIVE_STREAM_EXT}`;
+      if (LIVE_STREAM_EXT) { s.inOtherExt = true; return `go_to_folder=/${LIVE_STREAM_EXT}`; }
       return await tapAny(s, MENU, null);
     }
     return await startDirectPlay(s, alert.item, null, () => updateCallerMemory(s.ph, m => { m.alerts = m.alerts.filter(a => a.item.id !== alert.item.id); }));
   }
   if (d === '8') return await enterShortcutsHub(s);
-  if (d === '9' && HISTORY_EXT) return `go_to_folder=/${HISTORY_EXT}`;
-  if (d === '6' && WEATHER_EXT) return `go_to_folder=/${WEATHER_EXT}`;
+  if (d === '9' && HISTORY_EXT) { s.inOtherExt = true; return `go_to_folder=/${HISTORY_EXT}`; }
+  if (d === '6' && WEATHER_EXT) { s.inOtherExt = true; return `go_to_folder=/${WEATHER_EXT}`; }
   return await tapAny(s, MENU, null);
 }
 
@@ -6533,7 +6806,7 @@ app.get('/status', (req, res) => {
       `- **חשיבה עמוקה:** \`${GROQ_REASONING_MODELS.join(', ')}\``,
       `- **שגיאת קול ענן אחרונה:** ${cloudLastError || 'אין'}`,
       `- **סינגלים במאגר:** ${musicStore.tracks.length}`,
-      `- **שיחות פעילות:** ${Object.keys(calls).length} | **משימות רקע:** ${Object.keys(bgTasksByPhone).length}`,
+      `- **שיחות פעילות:** ${Object.keys(calls).length} | **משימות רקע:** ${Object.keys(bgTasksByPhone).length} | **הקלטות שידור חי פעילות:** ${activeLiveRecordings.size}`,
       `- **שמירת מקום עצירה בנגן:** ${PLAYER_API_ENABLED ? 'פעילה' : 'כבויה (לא ידועה כתובת ציבורית)'}`,
       '## צריכה היום',
       `- **בקשות:** ${u.turns} | **תווי קול בענן החודש:** ${cloudCharsThisMonth()}`,
@@ -6727,12 +7000,25 @@ async function runSelftest() {
       return { place: w.place, source: w.source, days: w.forecast.length, ims_days: Object.keys(w.imsCountryDays || {}).length };
     }),
     check('tzintuk_setup', TOKEN, async () => {
-      const [sess, ext58] = await Promise.all([
+      const [sess, ext58, lists, incoming] = await Promise.all([
         ymGet('GetSession', {}),
-        readYemotText(`ivr2:/${CHAT_EXT}/8/ext.ini`)
+        readYemotText(`ivr2:/${CHAT_EXT}/8/ext.ini`),
+        fetchFreeTzintukLists(true),
+        ymGet('GetIncomingCalls', {}).catch(() => null)
       ]);
       must(sess.responseStatus === 'OK', sess.message || 'GetSession failed');
-      return { units: sess.units, free_tzintuk_ext_ready: ext58.status === 'ok' };
+      const tzintukEndOk = ext58.status === 'ok' && new RegExp(`tzintuk_end=/${CHAT_EXT}\\b`).test(ext58.contents || '') && !/tzintuk_end_goto=/.test(ext58.contents || '');
+      const activeSubs = Array.isArray(lists) ? lists.reduce((sum, l) => sum + Number((l && (l.active ?? l.subscribers)) || 0), 0) : 0;
+      must(tzintukEndOk, 'הגדרת tzintuk_end בשלוחת הצנתוקים אינה תקינה');
+      must(Array.isArray(lists), 'TzintukimListManagement לא החזיר רשימות');
+      return {
+        units: sess.units,
+        free_tzintuk_ext_ready: ext58.status === 'ok',
+        tzintuk_end_ok: tzintukEndOk,
+        lists_count: lists.length,
+        active_subscribers: activeSubs,
+        incoming_calls_api_ok: !!(incoming && incoming.responseStatus === 'OK')
+      };
     }),
     check('edge_cache', !!(process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL), async () => {
       const base = edgeCacheBase();
@@ -6828,6 +7114,8 @@ async function handleYemot(req, res) {
     }
     if (ph) activeCallsByPhone[ph] = callKey;
   }
+  const wasOtherExt = !!s.inOtherExt;
+  s.inOtherExt = false;
   s.t = Date.now();
   s.callKey = callKey;
   if (s.apiExt === undefined) s.apiExt = apiExt;
@@ -6841,6 +7129,17 @@ async function handleYemot(req, res) {
       return await startDirectPlay(s, item, position);
     }
     if (!s.mode) return await greet(s);
+    if (s.mode === 'player') return await returnFromPlayer(s);
+    if (wasOtherExt && !(s.p && q[s.p] !== undefined)) {
+      const bgPrompt = await offerCompletedBgOnReturn(s);
+      if (bgPrompt) return bgPrompt;
+      if (s.pendingBgNotice) {
+        const notice = s.pendingBgNotice;
+        s.pendingBgNotice = '';
+        return await speakAndReturn(s, `${notice}. ${MENU}`, Date.now() + 25000, 'ans', '');
+      }
+      return await tapAny(s, 'חזרת אליי');
+    }
     return await turnStep(s, q);
   };
   const next = (s.chain || Promise.resolve()).then(handle, handle);
@@ -6906,7 +7205,10 @@ function sweepSessions(now = Date.now()) {
     for (const [id, s] of Object.entries(store)) if (now - s.t > 3600000) dropSession(store, id);
   }
   for (const [id, rs] of Object.entries(radioSessions)) {
-    if (now - rs.t > 3600000) delete radioSessions[id];
+    if (now - rs.t > 3600000) {
+      cleanupReplyFiles(rs);
+      delete radioSessions[id];
+    }
   }
 }
 setInterval(() => {
@@ -6914,7 +7216,7 @@ setInterval(() => {
   persistAudioRegistry().catch(() => {}); // כולל מונה תווי הקול החודשי
 }, 600000).unref();
 
-function isSleepHoursIsrael(now = Date.now()) {
+function isShabbatIsrael(now = Date.now()) {
   try {
     const parts = new Intl.DateTimeFormat('en-US', {
       timeZone: 'Asia/Jerusalem',
@@ -6931,9 +7233,21 @@ function isSleepHoursIsrael(now = Date.now()) {
     // שבת: מיום שישי 16:00 ועד מוצאי שבת 19:30
     if (day === 'Sat' && (hour < 19 || (hour === 19 && minute < 30))) return true;
     if (day === 'Fri' && hour >= 16) return true;
-    // לילה: 01:00 עד 06:00 בבוקר
-    if (hour >= 1 && hour < 6) return true;
     return false;
+  } catch (e) { return false; }
+}
+
+function isSleepHoursIsrael(now = Date.now()) {
+  if (isShabbatIsrael(now)) return true;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Jerusalem',
+      hour: '2-digit',
+      hour12: false
+    }).formatToParts(new Date(now));
+    const hour = parseInt((parts.find(p => p.type === 'hour') || {}).value, 10) % 24;
+    // לילה: 01:00 עד 06:00 בבוקר
+    return hour >= 1 && hour < 6;
   } catch (e) { return false; }
 }
 
@@ -6945,18 +7259,32 @@ async function checkReminders() {
     if (!mem || mem.unsafe || !(mem.reminders || []).length) continue;
     const due = mem.reminders.filter(r => !r.fired && r.dueMs <= now);
     if (!due.length) continue;
+    const callState = await isCallerActiveInYemot(phone);
+    const liveKey = activeCallsByPhone[phone];
+    let tzSent = false;
+    if (callState.inChat && liveKey && calls[liveKey]) {
+      const txt = due.map(d => d.text).join(', ');
+      calls[liveKey].pendingBgNotice = `תזכורת שביקשת: ${txt}`;
+    } else if (!callState.inCall) {
+      const res = await sendYemotTzintukDetailed(phone, { transferToFolder: CHAT_EXT });
+      tzSent = !!res.ok;
+    }
     await updateCallerMemory(phone, m => {
       for (const d of due) {
         const x = (m.reminders || []).find(y => y.id === d.id);
-        if (x) x.fired = true;
+        if (x) {
+          x.fired = true;
+          x.tzintukSent = tzSent;
+          if (callState.inChat) x.heard = true;
+        }
       }
     });
-    await sendYemotTzintuk(phone);
   }
 }
 
 function needsKeepAlive(now = Date.now()) {
   if (process.env.KEEP_ALIVE === '0') return false;
+  if (activeLiveRecordings.size > 0) return true;
   if (isSleepHoursIsrael(now)) return false;
   if (process.env.KEEP_ALIVE === 'always') return true;
   return Object.values(calls).some(s => now - s.t < 3 * 3600000) ||
@@ -7541,13 +7869,497 @@ function ensureStationStreamer(station) {
   return streamer;
 }
 
-const RADIO_MENU_SPEECH = 'רדיו וערוצי חדשות בשידור חי. לערוצי החדשות 14, 11, 12 ו-13 הקש כוכבית. לתחנות הרדיו: לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. לתפריט הקש 9, ולחזרה לשיחה עם תהילה הקש 0.';
-const TV_NEWS_MENU_SPEECH = 'ערוצי החדשות בשידור חי. לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. לתחנות הרדיו הקש כוכבית, לתפריט הקש 9, ולחזרה לשיחה עם תהילה הקש 0.';
+// ============================================================================
+// מנוע הקלטת רדיו וטלוויזיה חי ברקע (1 עד 1000 דקות) + שמירה בקו ושליחה למייל
+// ============================================================================
+function recordingBitrateProfile(minutes) {
+  const m = Math.max(1, Number(minutes) || 1);
+  if (m <= 30) return { bitrate: '64k', sampleRate: '32000', kbPerMin: 480 };
+  if (m <= 90) return { bitrate: '48k', sampleRate: '24000', kbPerMin: 360 };
+  if (m <= 360) return { bitrate: '32k', sampleRate: '22050', kbPerMin: 240 };
+  return { bitrate: '24k', sampleRate: '22050', kbPerMin: 180 };
+}
+
+function elapsedRecordingSec(rec) {
+  if (!rec) return 0;
+  const activeDelta = (rec.state === 'recording' && rec.currentSegStartedAt)
+    ? Math.max(0, Math.round((Date.now() - rec.currentSegStartedAt) / 1000))
+    : 0;
+  return Math.min(rec.targetSec || 0, Math.round((rec.accumulatedSec || 0) + activeDelta));
+}
+
+function formatMinutesOrSecHe(sec) {
+  const s = Math.max(1, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} שניות`;
+  const m = Math.max(1, Math.round(s / 60));
+  return m === 1 ? 'דקה אחת' : `${m} דקות`;
+}
+
+function stopLiveRecordingJob(recId) {
+  const rec = activeLiveRecordings.get(recId);
+  if (!rec) return false;
+  if (rec.stopRequested) return true;
+  rec.stopRequested = true;
+  if (rec.abortCtrl) {
+    try { rec.abortCtrl.abort(); } catch (e) {}
+  }
+  const proc = rec.proc;
+  if (proc && proc.exitCode === null) {
+    setTimeout(() => {
+      if (proc.exitCode === null) {
+        try { proc.kill('SIGTERM'); } catch (e) {}
+        setTimeout(() => {
+          if (proc.exitCode === null) {
+            try { proc.kill('SIGKILL'); } catch (e) {}
+          }
+        }, 1200).unref();
+      }
+    }, 3000).unref();
+  }
+  return true;
+}
+
+async function saveLiveRecordingToLibrary(rec, fullMp3Path, actualSec, title) {
+  if (!FFMPEG) throw new Error('ffmpeg לא זמין להעלאה לספרייה');
+  if (!TOKEN) throw new Error('החיבור לימות המשיח לא מוגדר');
+  const p = rec.phone;
+  const mem = p ? await loadCallerMemory(p) : null;
+  let slot = Math.floor(Date.now() / 1000) % 1000000;
+  if (mem && !mem.unsafe && p) {
+    slot = (await updateCallerMemory(p, m => { m.nextSlot += 1; return m.nextSlot; })).result;
+  }
+  const root = playerRootFor({ ph: p || rec.id });
+  const dir = `${root}/${slot}`;
+  if (!(await writeYemotText(`ivr2:${root}/ext.ini`, `type=playfile\nplayfile_end_goto=/${CHAT_EXT}\nplayfile_error_goto=/${CHAT_EXT}`))) {
+    throw new Error('לא ניתן היה להגדיר את תיקיית הנגן בימות המשיח');
+  }
+  if (!(await writeYemotText(`ivr2:${dir}/ext.ini`, playerIni(title)))) {
+    throw new Error('לא ניתן היה להגדיר את שלוחת ההקלטה בימות המשיח');
+  }
+
+  const totalPartsWav = Math.max(1, Math.ceil(Math.max(1, actualSec) / PART_SEC));
+  for (let i = 0; i < totalPartsWav; i++) {
+    const segDur = Math.min(PART_SEC, Math.max(15, actualSec - i * PART_SEC));
+    const tmpWav = path.join(rec.dir, `up_${String(i).padStart(3, '0')}.wav`);
+    try {
+      await execFileP(FFMPEG, [
+        '-y', '-v', 'error',
+        ...(i ? ['-ss', String(i * PART_SEC)] : []),
+        '-t', String(segDur),
+        '-i', fullMp3Path,
+        '-vn', '-af', 'volume=1.15', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', tmpWav
+      ], { timeout: 300000 });
+      const buf = fs.readFileSync(tmpWav);
+      await upload(String(i).padStart(3, '0'), buf, Date.now() + 240000, dir, 70000);
+    } finally {
+      fs.rmSync(tmpWav, { force: true });
+    }
+  }
+
+  const entry = {
+    id: rec.id,
+    dir,
+    slot,
+    type: 'recording',
+    title,
+    stationSub: rec.station.sub,
+    stationName: rec.station.name,
+    audioUrl: `recording://${rec.id}`,
+    pageUrl: '',
+    source: `שידור חי • ${rec.station.name}`,
+    publishedHe: rec.startStampHe,
+    downloadAllowed: false,
+    durationSec: actualSec,
+    parts: totalPartsWav,
+    truncatedAtSec: 0,
+    addedAt: Date.now(),
+    lastPlayedAt: 0,
+    favorite: true,
+    resume: null,
+    bookmark: null
+  };
+
+  if (p) {
+    await updateCallerMemory(p, m => {
+      let list = [entry, ...(m.library || []).filter(e => e.id !== entry.id)];
+      if (list.length > LIBRARY_SIZE) {
+        const victims = list.slice(1).filter(e => !e.favorite)
+          .sort((a, b) => (a.lastPlayedAt || a.addedAt) - (b.lastPlayedAt || b.addedAt))
+          .slice(0, list.length - LIBRARY_SIZE);
+        list = list.filter(e => !victims.includes(e));
+        for (const v of victims) if (v.dir && v.dir !== dir) deleteYemotPath(v.dir);
+      }
+      m.library = list;
+    });
+  }
+  return entry;
+}
+
+async function emailLiveRecordingMp3(rec, fullMp3Path, actualSec, title, endStampHe) {
+  const to = String(rec.emailTo || '').trim();
+  if (!to || !GAS_MAIL_URL) throw new Error('חסרה כתובת מייל או הגדרת שירות מייל');
+  const fullSize = fs.statSync(fullMp3Path).size;
+  const partMaxBytes = Math.min(17, Math.max(5, Math.floor(MAIL_MAX_BYTES / (1024 * 1024)) - 1)) * 1024 * 1024;
+  let partPaths = [fullMp3Path];
+  const emailSplitDir = path.join(rec.dir, 'mail_parts');
+
+  if (fullSize > partMaxBytes && FFMPEG) {
+    fs.mkdirSync(emailSplitDir, { recursive: true });
+    const segSec = Math.max(30, Math.floor(Math.max(60, actualSec) * ((partMaxBytes * 0.82) / fullSize)));
+    await execFileP(FFMPEG, [
+      '-y', '-v', 'error', '-i', fullMp3Path, '-c', 'copy',
+      '-f', 'segment', '-segment_time', String(segSec), '-reset_timestamps', '1',
+      path.join(emailSplitDir, 'part_%02d.mp3')
+    ], { timeout: 300000 });
+    const created = fs.readdirSync(emailSplitDir).filter(f => f.startsWith('part_')).sort().map(f => path.join(emailSplitDir, f));
+    if (created.length) partPaths = created;
+  }
+
+  const totalParts = partPaths.length;
+  const cleanName = safeFileName(`${rec.station.name}_${rec.startStampHe.replace(/[:/\s]+/g, '_')}`);
+  let sentCount = 0;
+  for (let i = 0; i < totalParts; i++) {
+    const pBuf = fs.readFileSync(partPaths[i]);
+    const fn = totalParts > 1 ? `${cleanName}_part_${i + 1}_of_${totalParts}.mp3` : `${cleanName}.mp3`;
+    const subj = totalParts > 1 ? `${title} (חלק ${i + 1} מתוך ${totalParts})` : title;
+    const body = [
+      `מצורפת הקלטת השידור החי **${rec.station.name}**${totalParts > 1 ? ` — חלק **${i + 1}** מתוך **${totalParts}**` : ''}.`,
+      `- תחילת הקלטה: ${rec.startStampHe}`,
+      `- סיום הקלטה: ${endStampHe}${rec.stopRequested ? ' (נעצר מוקדם לפי בקשתך)' : ''}`,
+      `- משך ההקלטה בפועל: ${formatMinutesOrSecHe(actualSec)}`,
+      `- איכות קידוד: MP3 ${rec.profile.bitrate} mono`
+    ].join('\n');
+
+    await sendViaGasEmail({
+      to,
+      subject: subj.slice(0, 160),
+      body,
+      badgeText: totalParts > 1 ? `הקלטת שידור חי • חלק ${i + 1} מתוך ${totalParts}` : 'הקלטת שידור חי',
+      files: [{ filename: fn, base64: pBuf.toString('base64'), mimeType: 'audio/mpeg' }]
+    }, Date.now() + 240000);
+    sentCount++;
+  }
+  return sentCount;
+}
+
+async function finalizeLiveRecording(rec) {
+  rec.state = 'finalizing';
+  let fullMp3Size = 0;
+  let actualSec = 0;
+  let savedEntry = null;
+  let emailedParts = 0;
+  const errs = [];
+  let title = `הקלטת ${rec.station.name}`;
+
+  try {
+    const validSegs = rec.segments.filter(p => fs.existsSync(p) && fs.statSync(p).size > 2048);
+    if (!validSegs.length) {
+      const failSpeech = `לא הצלחתי להקליט שמע מ${rec.station.name}. השידור לא הגיב או נתקע.`;
+      if (rec.onComplete) await rec.onComplete({ ok: false, fullMp3Size: 0, actualSec: 0, savedEntry: null, emailedParts: 0, errors: [failSpeech], title });
+      if (rec.phone) {
+        await completeBackgroundTask(rec.phone, {
+          id: rec.id, title, ok: false, resultSpeech: failSpeech, itemId: '', completedAt: nowIsraelInfo().shortStamp
+        });
+      }
+      return;
+    }
+
+    let fullMp3 = validSegs[0];
+    if (validSegs.length > 1) {
+      const concatTxt = path.join(rec.dir, 'concat.txt');
+      fs.writeFileSync(concatTxt, validSegs.map(p => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'));
+      const joined = path.join(rec.dir, 'full_joined.mp3');
+      try {
+        await execFileP(FFMPEG, ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', concatTxt, '-c', 'copy', joined], { timeout: 300000 });
+        if (fs.existsSync(joined) && fs.statSync(joined).size > 2048) fullMp3 = joined;
+      } catch (e) {
+        console.error('live rec concat fallback:', e.message);
+      }
+    }
+
+    fullMp3Size = fs.statSync(fullMp3).size;
+    actualSec = Math.round(await ffmpegDuration(fullMp3)) || Math.round(rec.accumulatedSec) || Math.max(1, Math.round((Date.now() - rec.startedAt) / 1000));
+    const endStampHe = nowIsraelInfo().shortStamp;
+    const durLabel = formatMinutesOrSecHe(actualSec);
+    title = `הקלטת ${rec.station.name} (${rec.startStampHe}, ${durLabel})`;
+
+    if (rec.delivery === 'save' || rec.delivery === 'both') {
+      try {
+        savedEntry = await saveLiveRecordingToLibrary(rec, fullMp3, actualSec, title);
+      } catch (e) {
+        console.error('live rec save error:', e.message);
+        errs.push(`שמירה בספרייה נכשלה: ${e.message}`);
+      }
+    }
+    if (rec.delivery === 'email' || rec.delivery === 'both') {
+      try {
+        emailedParts = await emailLiveRecordingMp3(rec, fullMp3, actualSec, title, endStampHe);
+      } catch (e) {
+        console.error('live rec email error:', e.message);
+        errs.push(`השליחה למייל נכשלה: ${e.message}`);
+      }
+    }
+
+    const ok = errs.length === 0 && (
+      (rec.delivery === 'save' && !!savedEntry) ||
+      (rec.delivery === 'email' && emailedParts > 0) ||
+      (rec.delivery === 'both' && (!!savedEntry || emailedParts > 0))
+    );
+    const doneParts = [];
+    if (savedEntry) doneParts.push('נשמרה בספרייה האישית שלך');
+    if (emailedParts > 0) doneParts.push(emailedParts > 1 ? `נשלחה למייל ${rec.emailTo} ב-${emailedParts} חלקים` : `נשלחה למייל ${rec.emailTo}`);
+    const resultSpeech = [
+      doneParts.length ? `${title} הושלמה ו${doneParts.join(' ו')}.` : `${title} לא הושלמה.`,
+      ...errs
+    ].join(' ');
+
+    if (rec.onComplete) {
+      await rec.onComplete({ ok, fullMp3Size, actualSec, savedEntry, emailedParts, errors: errs, title, fullMp3 });
+    }
+    if (rec.phone && !rec.skipBgComplete) {
+      await completeBackgroundTask(rec.phone, {
+        id: rec.id,
+        title,
+        ok,
+        resultSpeech: clip(resultSpeech, 2500),
+        itemId: savedEntry ? savedEntry.id : '',
+        completedAt: endStampHe
+      });
+    }
+  } catch (e) {
+    console.error('finalizeLiveRecording fatal:', e.message);
+    if (rec.phone && !rec.skipBgComplete) {
+      await completeBackgroundTask(rec.phone, {
+        id: rec.id,
+        title,
+        ok: false,
+        resultSpeech: `אירעה שגיאה בעיבוד ההקלטה: ${e.message}`,
+        itemId: '',
+        completedAt: nowIsraelInfo().shortStamp
+      }).catch(() => {});
+    }
+  } finally {
+    activeLiveRecordings.delete(rec.id);
+    fs.rm(rec.dir, { recursive: true, force: true }, () => {});
+  }
+}
+
+function startLiveRecordingJob({ phone, station, minutes, delivery = 'save', emailTo = '', targetSecOverride = 0, onComplete = null, skipBgComplete = false }) {
+  if (!FFMPEG) return { ok: false, error: 'רכיב ההקלטה אינו זמין כעת בשרת' };
+  if (!station) return { ok: false, error: 'לא נבחרה תחנה או ערוץ תקינים' };
+  const cleanMin = Math.min(1000, Math.max(1, Math.round(Number(minutes) || 0)));
+  if (!cleanMin || cleanMin < 1 || cleanMin > 1000) {
+    return { ok: false, error: 'יש לבחור משך הקלטה בין 1 ל-1000 דקות' };
+  }
+  const deliv = /^(email|both|save)$/i.test(String(delivery || 'save')) ? String(delivery || 'save').toLowerCase() : 'save';
+  const p = digitsOnly(phone);
+  if ((deliv === 'save' || deliv === 'both') && !p) {
+    return { ok: false, error: 'שמירה בספרייה האישית זמינה רק למספר טלפון מזוהה' };
+  }
+  if ((deliv === 'email' || deliv === 'both') && (!GAS_MAIL_URL || !String(emailTo || '').trim())) {
+    return { ok: false, error: 'חסרה כתובת מייל מאושרת או הגדרת שליחת מייל' };
+  }
+  if (activeLiveRecordings.size >= 4) {
+    return { ok: false, error: 'פועלות כעת 4 הקלטות במקביל בשרת. נסה שוב בעוד מספר דקות.' };
+  }
+  if (p && [...activeLiveRecordings.values()].filter(r => r.phone === p).length >= 2) {
+    return { ok: false, error: 'יש לך כבר שתי הקלטות פעילות במקביל. המתן לסיומן או עצור אחת מתפריט ההקלטות.' };
+  }
+
+  const targetSec = targetSecOverride > 0 ? Math.max(2, Number(targetSecOverride)) : cleanMin * 60;
+  const recId = newId('lr');
+  const dir = path.join(os.tmpdir(), 'lrec_' + crypto.randomBytes(4).toString('hex'));
+  fs.mkdirSync(dir, { recursive: true });
+  const prof = recordingBitrateProfile(cleanMin);
+  const startInfo = nowIsraelInfo();
+
+  const rec = {
+    id: recId,
+    phone: p,
+    station,
+    minutes: cleanMin,
+    targetSec,
+    delivery: deliv,
+    emailTo: String(emailTo || '').trim(),
+    dir,
+    profile: prof,
+    startedAt: Date.now(),
+    startStampHe: startInfo.shortStamp,
+    state: 'recording',
+    stopRequested: false,
+    accumulatedSec: 0,
+    currentSegStartedAt: 0,
+    currentSegPath: '',
+    proc: null,
+    abortCtrl: null,
+    segments: [],
+    onComplete,
+    skipBgComplete,
+    promise: null
+  };
+  activeLiveRecordings.set(recId, rec);
+
+  rec.promise = (async () => {
+    const staticUrls = [station.url, ...(station.fallbackUrls || []), ...(station.fallbackUrl ? [station.fallbackUrl] : [])].filter(Boolean);
+    const maxAttempts = station.maxUrlAttempts || staticUrls.length || 1;
+    let urlIndex = 0;
+    let segNum = 0;
+    let consecutiveFails = 0;
+    const maxWallDeadline = rec.startedAt + (targetSec + Math.max(180, Math.round(targetSec * 0.25))) * 1000;
+
+    while (!rec.stopRequested && rec.accumulatedSec < targetSec - 1 && Date.now() < maxWallDeadline && consecutiveFails < 15) {
+      const remainSec = Math.max(2, Math.ceil(targetSec - rec.accumulatedSec));
+      const attemptIdx = urlIndex % Math.max(1, maxAttempts);
+      let streamUrl = staticUrls[attemptIdx] || staticUrls[0] || '';
+      if (typeof station.resolveUrl === 'function') {
+        try { streamUrl = await station.resolveUrl(attemptIdx); }
+        catch (e) { streamUrl = ''; }
+      }
+      if (!streamUrl) {
+        consecutiveFails++;
+        urlIndex++;
+        if (!rec.stopRequested && consecutiveFails < 15) await sleep(2000);
+        continue;
+      }
+
+      const segPath = path.join(dir, `seg_${String(++segNum).padStart(4, '0')}.mp3`);
+      rec.currentSegPath = segPath;
+      rec.currentSegStartedAt = Date.now();
+      const segArgs = [
+        '-y', '-t', String(remainSec), '-vn', '-af', 'volume=1.15',
+        '-ar', prof.sampleRate, '-ac', '1', '-c:a', 'libmp3lame', '-b:a', prof.bitrate,
+        segPath
+      ];
+      const useHls = Boolean(station.isHls || /\.m3u8(\?|$)/i.test(streamUrl));
+      try {
+        if (useHls) {
+          await pipeHlsToFfmpeg(streamUrl, segArgs, {
+            timeoutMs: (remainSec + 90) * 1000,
+            headers: station.headers,
+            onSpawn: (proc, ctrl) => { rec.proc = proc; rec.abortCtrl = ctrl; }
+          });
+        } else {
+          await pipeUrlToFfmpeg(streamUrl, segArgs, {
+            timeoutMs: (remainSec + 90) * 1000,
+            headers: station.headers,
+            onSpawn: (proc, ctrl) => { rec.proc = proc; rec.abortCtrl = ctrl; }
+          });
+        }
+      } catch (e) {
+        if (!rec.stopRequested) console.warn('live rec segment:', station.name, e.message);
+      } finally {
+        rec.proc = null;
+        rec.abortCtrl = null;
+      }
+
+      const wallDeltaSec = Math.max(0, Math.round((Date.now() - rec.currentSegStartedAt) / 1000));
+      rec.currentSegStartedAt = 0;
+      rec.currentSegPath = '';
+      const sz = fs.existsSync(segPath) ? fs.statSync(segPath).size : 0;
+      if (sz > 2048) {
+        rec.segments.push(segPath);
+        const dur = await ffmpegDuration(segPath);
+        rec.accumulatedSec += dur > 0 ? dur : Math.max(1, wallDeltaSec);
+        consecutiveFails = 0;
+      } else {
+        fs.rm(segPath, { force: true }, () => {});
+        consecutiveFails++;
+        urlIndex++;
+        if (!rec.stopRequested && consecutiveFails < 15) await sleep(2000);
+      }
+    }
+
+    await finalizeLiveRecording(rec);
+  })().catch(e => {
+    console.error('startLiveRecordingJob fatal:', e.message);
+    activeLiveRecordings.delete(recId);
+    fs.rm(dir, { recursive: true, force: true }, () => {});
+  });
+
+  return { ok: true, id: recId, station: station.name, minutes: cleanMin, delivery: deliv };
+}
+
+async function runRecordLiveStream(args, t) {
+  if (!t || !t.ph) return { error: 'הקלטת שידור חי ברקע זמינה רק למספר טלפון מזוהה' };
+  const act = String(args.action || 'start').toLowerCase();
+  const mine = [...activeLiveRecordings.values()].filter(r => r.phone === t.ph);
+
+  if (act === 'status') {
+    const mem = await loadCallerMemory(t.ph);
+    const savedRecs = ((mem && mem.library) || []).filter(e => e.type === 'recording').slice(0, 5)
+      .map(e => ({ item_id: e.id, title: e.title, duration_sec: e.durationSec, added_at: e.publishedHe }));
+    return {
+      status: 'ok',
+      active_recordings: mine.map(r => ({
+        recording_id: r.id,
+        station: r.station.name,
+        elapsed_seconds: elapsedRecordingSec(r),
+        target_minutes: r.minutes,
+        delivery: r.delivery
+      })),
+      saved_recordings: savedRecs
+    };
+  }
+
+  if (act === 'stop') {
+    const reqSt = args.station ? resolveLiveStation(args.station) : null;
+    const target = (reqSt && mine.find(r => r.station.sub === reqSt.sub)) || mine[0];
+    if (!target) return { error: 'לא נמצאה הקלטה פעילה לעצירה' };
+    stopLiveRecordingJob(target.id);
+    return {
+      status: 'stopping',
+      recording_id: target.id,
+      station: target.station.name,
+      elapsed_seconds: elapsedRecordingSec(target),
+      message: 'ההקלטה נעצרת כעת ותישמר או תישלח בסיום העיבוד'
+    };
+  }
+
+  const st = resolveLiveStation(args.station || '');
+  if (!st) {
+    return { error: 'לא זיהיתי את תחנת הרדיו או ערוץ הטלוויזיה. אפשרויות: ערוץ 14, כאן 11, חדשות 12, חדשות 13, כאן רשת ב, 103FM, גלי צהל, גלגלצ, כאן גימל, קול חי מיוזיק, רדיו קול חי, קול ברמה.' };
+  }
+  const mins = Math.round(Number(args.minutes) || 0);
+  if (!mins || mins < 1 || mins > 1000) {
+    return { error: 'יש לציין משך הקלטה בין 1 ל-1000 דקות' };
+  }
+  const delivRaw = String(args.delivery || 'save').toLowerCase();
+  const delivery = /both|שניהם|גם/.test(delivRaw) ? 'both' : (/email|mail|מייל/.test(delivRaw) ? 'email' : 'save');
+
+  let emailTo = '';
+  if (delivery === 'email' || delivery === 'both') {
+    const recip = await resolveOrConfirmEmailRecipient(t, args.recipient_email, null, {
+      _confirmedByKey: !!args._confirmedByKey,
+      recordingArgs: { stationSub: st.sub, stationName: st.name, minutes: mins, delivery }
+    });
+    if (recip.status !== 'ok') return recip;
+    emailTo = recip.to;
+  }
+
+  const started = startLiveRecordingJob({ phone: t.ph, station: st, minutes: mins, delivery, emailTo });
+  if (!started.ok) return { error: started.error };
+  const tz = await getPhoneFreeTzintukList(t.ph).catch(() => ({ registered: null }));
+  return {
+    status: 'recording_started',
+    recording_id: started.id,
+    station: st.name,
+    minutes: mins,
+    delivery,
+    ...(emailTo ? { email_to: emailTo } : {}),
+    tzintuk_registered: tz.registered === true,
+    instruction_to_model: tz.registered === true
+      ? `אשרי בקצרה שהקלטת ${st.name} למשך ${mins} דקות החלה ברקע ושיישלח צנתוק בסיום.`
+      : `אשרי בקצרה שהקלטת ${st.name} למשך ${mins} דקות החלה ברקע. הציעי להירשם לצנתוקים בחינם (register_tzintuk) כדי לקבל צלצול התרעה בסיום ההקלטה.`
+  };
+}
+
+const RADIO_MENU_SPEECH = 'רדיו וערוצי חדשות בשידור חי. לערוצי החדשות 14, 11, 12 ו-13 הקש כוכבית. להקלטת שידור חי או הקלטות שמורות הקש 9. לתחנות הרדיו: לכאן רשת ב הקש 1, לרדיו 103 אף אם הקש 2, לגלי צהל הקש 3, לגלגלצ הקש 4, לכאן גימל הקש 5, לקול חי מיוזיק הקש 6, לרדיו קול חי הקש 7, לקול ברמה הקש 8. לחזרה לשיחה עם תהילה הקש 0.';
+const TV_NEWS_MENU_SPEECH = 'ערוצי החדשות בשידור חי. לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. להקלטת שידור חי או הקלטות שמורות הקש 5 או 9. לתחנות הרדיו הקש כוכבית, ולחזרה לשיחה עם תהילה הקש 0.';
 
 async function radioMenuRef(radioDir, view) {
   const isTv = view === 'tv';
   try {
-    return await sysClip({ d: radioDir }, isTv ? TV_NEWS_MENU_SPEECH : RADIO_MENU_SPEECH, 14000, isTv ? 'rad_tv_menu_v1' : 'rad_menu_v2');
+    return await sysClip({ d: radioDir }, isTv ? TV_NEWS_MENU_SPEECH : RADIO_MENU_SPEECH, 14000, isTv ? 'rad_tv_menu_v2' : 'rad_menu_v3');
   } catch (e) {
     return `f-${radioDir}/M1003`;
   }
@@ -7561,22 +8373,126 @@ async function handleLiveRadio(req, res) {
   const chatDir = '/' + CHAT_EXT;
   res.type('text/plain');
 
+  let rs = radioSessions[id];
   if (q.hangup === 'yes') {
+    if (rs) cleanupReplyFiles(rs);
     delete radioSessions[id];
     return res.send('noop=bye');
   }
 
-  let rs = radioSessions[id];
   if (!rs) {
+    const memInit = ph ? await loadCallerMemory(ph).catch(() => null) : null;
     rs = radioSessions[id] = {
+      d: radioDir,
+      vc: (memInit && memInit.vc) || '',
+      pace: (memInit && memInit.pace) || '',
+      rFiles: [],
       n: 0, p: '', station: '', view: 'radio', lastSeq: -1, connecting: false, waitCount: 0,
+      recState: '', recDraft: null, recName: '', manageMeta: null, pendingPrefixChain: '',
       t: Date.now(), e: crypto.randomBytes(3).toString('hex')
     };
   }
   rs.t = Date.now();
 
+  const rsSay = async (text, prefix, wait = 10, maxDigits = 1) => {
+    cleanupReplyFiles(rs);
+    rs.n++; rs.p = prefix + rs.e + rs.n;
+    const built = await ttsUploadChain(rs, text, Date.now() + 35000, { voice: VOICE_BY[rs.vc], pace: rs.pace }, prefix.toLowerCase() + rs.e + rs.n);
+    rs.rFiles = (built && built.files) ? built.files : [];
+    const chain = (built && built.chain) ? built.chain : await sysClip({ d: radioDir }, text, 15000);
+    return res.send(`read=${chain}=${rs.p},no,${maxDigits},1,${wait}${TAP_EMPTY}`);
+  };
+
+  const startMinutesPrompt = async targetSt => {
+    rs.recState = 'minutes';
+    rs.recDraft = { stationSub: targetSt.sub };
+    return rsSay(`הקש את מספר הדקות להקלטה של ${targetSt.name}, בין 1 ל-1000 דקות, ובסיום הקש סולמית. לביטול הקש 0.`, 'RMN', 15, 4);
+  };
+
+  const stationPickPrompt = async () => {
+    const txt = rs.view === 'tv'
+      ? 'בחר ערוץ להקלטה: לערוץ 14 הקש 4, לכאן 11 הקש 1, לחדשות 12 הקש 2, לחדשות 13 הקש 3. למעבר לרדיו הקש כוכבית, לביטול 0.'
+      : 'בחר תחנת רדיו להקלטה: לרשת ב הקש 1, 103 אף אם 2, גלי צהל 3, גלגלצ 4, כאן גימל 5, קול חי מיוזיק 6, קול חי 7, קול ברמה 8. לערוצי החדשות הקש כוכבית, לביטול 0.';
+    return rsSay(txt, 'RMP', 10, 1);
+  };
+
+  const startRecordEmailPrompt = async () => {
+    cleanupReplyFiles(rs);
+    rs.recState = 'email_record';
+    rs.n++; rs.p = 'RMR' + rs.e + rs.n;
+    rs.recName = 'rmr' + rs.e + 'n' + rs.n;
+    const ref = await sysClip(rs, 'אמור כעת לאט ובבירור באנגלית את כתובת המייל המלאה ובסיום הקש סולמית', 15000);
+    return res.send(`read=${ref}=${rs.p},no,record,${radioDir},${rs.recName},no,,,3,45`);
+  };
+
+  const openManagePrompt = async () => {
+    const activeList = [...activeLiveRecordings.values()].filter(r => !ph || r.phone === ph);
+    const activeRec = activeList[0] || null;
+    const mem = ph ? await loadCallerMemory(ph) : null;
+    const savedRecs = ((mem && mem.library) || []).filter(e => e.type === 'recording').sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    const latestSaved = savedRecs[0] || null;
+    rs.recState = 'manage';
+    rs.manageMeta = { activeId: activeRec ? activeRec.id : '', savedItem: latestSaved };
+    const parts = [];
+    if (activeRec) {
+      const elMin = Math.max(0, Math.round(elapsedRecordingSec(activeRec) / 60));
+      parts.push(`הקלטה פעילה: ${activeRec.station.name}, עברו כ-${elMin} דקות מתוך ${activeRec.minutes}. לעצירה מוקדמת ושמירה כעת הקש 1`);
+    }
+    if (latestSaved) {
+      parts.push(`הקלטה שמורה אחרונה: ${latestSaved.title}. להאזנה הקש ${activeRec ? 2 : 1}`);
+    }
+    if (!parts.length) parts.push('אין לך כרגע הקלטות פעילות או שמורות');
+    parts.push('להתחלת הקלטה חדשה הקש 3, לחזרה הקש 0.');
+    return rsSay(parts.join('. '), 'RMG', 10, 1);
+  };
+
+  const exitRecToStreamOrMenu = async (prefixNotice = '') => {
+    rs.recState = '';
+    rs.recDraft = null;
+    rs.manageMeta = null;
+    if (prefixNotice) {
+      const nRef = await sysClip({ d: radioDir }, prefixNotice, 12000).catch(() => '');
+      if (nRef) rs.pendingPrefixChain = nRef;
+    }
+    if (rs.station) {
+      rs.connecting = false;
+      rs.waitCount = 0;
+      const stCur = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
+      if (stCur) {
+        const strCur = ensureStationStreamer(stCur);
+        if (strCur.latest) rs.lastSeq = Math.max(-1, strCur.latest.seq - 1);
+      }
+      return null;
+    }
+    const menuRef = await radioMenuRef(radioDir, rs.view);
+    rs.n++; rs.p = 'RM' + rs.e + rs.n;
+    const chain = rs.pendingPrefixChain ? `${rs.pendingPrefixChain}.${menuRef}` : menuRef;
+    rs.pendingPrefixChain = '';
+    return res.send(`read=${chain}=${rs.p},no,1,1,9${TAP_EMPTY}`);
+  };
+
+  const launchRecordingAndPrompt = async (targetSt, mins, delivery, emailTo) => {
+    const started = startLiveRecordingJob({ phone: ph, station: targetSt, minutes: mins, delivery, emailTo });
+    rs.recDraft = null;
+    if (!started.ok) {
+      rs.recState = '';
+      return rsSay(started.error + '. להמשך הקש 0.', 'RME', 8, 1);
+    }
+    const actionDesc = delivery === 'save'
+      ? 'תישמר בספרייה האישית שלך להאזנה בקו'
+      : (delivery === 'email' ? `תישלח למייל ${emailTo}` : `תישמר בקו ותישלח למייל ${emailTo}`);
+    const tz = ph ? await getPhoneFreeTzintukList(ph).catch(() => ({ registered: null })) : { registered: false };
+    if (tz.registered === true) {
+      const doneRes = await exitRecToStreamOrMenu(`ההקלטה של ${targetSt.name} למשך ${mins} דקות החלה ברקע, ובסיום ${actionDesc} ויישלח אליך צנתוק אישי.`);
+      if (doneRes) return doneRes;
+      return 'RESUME_STREAM';
+    }
+    rs.recState = 'tzintuk_offer';
+    return rsSay(`ההקלטה של ${targetSt.name} למשך ${mins} דקות החלה ברקע, ובסיום ${actionDesc}. לקבלת צנתוק חינמי כשהקלטה תסתיים הקש 1 להרשמה מהירה, להמשך הקש 2.`, 'RZT', 10, 1);
+  };
+
   const pressed = rs.p ? digitsOf(q[rs.p]) : '';
-  if (!rs.station && !pressed && ph && pendingRadioTarget.size) {
+  if (!rs.station && !rs.recState && !pressed && ph && pendingRadioTarget.size) {
     const now = Date.now();
     for (const [k, v] of pendingRadioTarget) {
       if (now - v.at > 60000) pendingRadioTarget.delete(k);
@@ -7596,43 +8512,229 @@ async function handleLiveRadio(req, res) {
     }
   }
 
-  if (pressed === '0') {
-    delete radioSessions[id];
-    return res.send(`go_to_folder=${chatDir}`);
-  }
-  if (pressed === '*') {
-    rs.view = rs.view === 'tv' ? 'radio' : 'tv';
-    rs.station = '';
-    rs.lastSeq = -1;
-    rs.connecting = false;
-    rs.waitCount = 0;
-  } else if (pressed === '9') {
-    rs.station = '';
-    rs.lastSeq = -1;
-    rs.connecting = false;
-    rs.waitCount = 0;
-  } else if (rs.view === 'tv' && /^[1-4]$/.test(pressed)) {
-    const tvMap = { '1': 'tv11', '2': 'tv12', '3': 'tv13', '4': 'tv14' };
-    const nextSub = tvMap[pressed];
-    if (rs.station !== nextSub) {
-      rs.station = nextSub;
-      rs.lastSeq = -1;
-      rs.connecting = false;
-      rs.waitCount = 0;
+  // ---- ניהול תפריטי ומצבי ההקלטה בתוך שלוחת השידור החי ----
+  if (rs.recState) {
+    const draftSt = (rs.recDraft && LIVE_RADIO_STATIONS.find(x => x.sub === rs.recDraft.stationSub)) || null;
+    if (rs.recState === 'menu') {
+      if (pressed === '1') { rs.recState = 'pick_station'; return await stationPickPrompt(); }
+      if (pressed === '2') return await openManagePrompt();
+      const ex = await exitRecToStreamOrMenu();
+      if (ex && ex !== 'RESUME_STREAM') return ex;
+    } else if (rs.recState === 'hub') {
+      const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
+      if (pressed === '1' && curSt) return await startMinutesPrompt(curSt);
+      if (pressed === '2') return await openManagePrompt();
+      if (pressed === '8') {
+        rs.station = '';
+        rs.lastSeq = -1;
+        const ex = await exitRecToStreamOrMenu();
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      } else {
+        const ex = await exitRecToStreamOrMenu();
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      }
+    } else if (rs.recState === 'pick_station') {
+      if (pressed === '0') {
+        const ex = await exitRecToStreamOrMenu();
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      } else if (pressed === '*') {
+        rs.view = rs.view === 'tv' ? 'radio' : 'tv';
+        return await stationPickPrompt();
+      } else if (rs.view === 'tv' && /^[1-4]$/.test(pressed)) {
+        const tvMap = { '1': 'tv11', '2': 'tv12', '3': 'tv13', '4': 'tv14' };
+        const picked = LIVE_RADIO_STATIONS.find(x => x.sub === tvMap[pressed]);
+        if (picked) return await startMinutesPrompt(picked);
+        return await stationPickPrompt();
+      } else if (rs.view !== 'tv' && /^[1-8]$/.test(pressed)) {
+        const picked = LIVE_RADIO_STATIONS.find(x => x.sub === pressed);
+        if (picked) return await startMinutesPrompt(picked);
+        return await stationPickPrompt();
+      } else {
+        return await stationPickPrompt();
+      }
+    } else if (rs.recState === 'minutes') {
+      if (!pressed || pressed === '0' || !draftSt) {
+        const ex = await exitRecToStreamOrMenu('ההקלטה בוטלה.');
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      } else {
+        const minStr = pressed.replace(/\D/g, '');
+        const mins = parseInt(minStr, 10);
+        if (!minStr || !Number.isFinite(mins) || mins < 1 || mins > 1000) {
+          return rsSay('מספר הדקות חייב להיות בין 1 ל-1000. הקש את מספר הדקות להקלטה, ובסיום הקש סולמית. לביטול הקש 0.', 'RMN', 15, 4);
+        }
+        rs.recDraft.minutes = mins;
+        rs.recState = 'action';
+        return rsSay(`נבחרו ${mins} דקות להקלטת ${draftSt.name}. לשמירה בספרייה האישית שלך להאזנה בקו הקש 1, לשליחה למייל בסיום הקש 2, גם לשמירה בקו וגם לשליחה למייל הקש 3, לביטול הקש 0.`, 'RMA', 12, 1);
+      }
+    } else if (rs.recState === 'action') {
+      if (pressed === '0' || !draftSt) {
+        const ex = await exitRecToStreamOrMenu('ההקלטה בוטלה.');
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      } else if (pressed === '1') {
+        if (!ph) return rsSay('שמירה בספרייה האישית זמינה רק למספר מזוהה. לשליחה למייל הקש 2, לביטול הקש 0.', 'RMA', 10, 1);
+        const lRes = await launchRecordingAndPrompt(draftSt, rs.recDraft.minutes, 'save', '');
+        if (lRes && lRes !== 'RESUME_STREAM') return lRes;
+      } else if (pressed === '2' || pressed === '3') {
+        if (pressed === '3' && !ph) {
+          return rsSay('שמירה בקו זמינה רק למספר מזוהה. לשליחה למייל בלבד הקש 2, לביטול הקש 0.', 'RMA', 10, 1);
+        }
+        rs.recDraft.delivery = pressed === '2' ? 'email' : 'both';
+        const mem = ph ? await loadCallerMemory(ph) : null;
+        const toMail = defaultRecipient({ ph, callerMem: mem });
+        if (!toMail) {
+          rs.recState = 'email_missing';
+          const saveOpt = ph ? ', לשמירת ההקלטה בקו בלבד הקש 2' : '';
+          return rsSay(`עדיין לא שמורה לך כתובת מייל אישית. להקלטת כתובת המייל שלך באנגלית כעת הקש 1${saveOpt}, לביטול הקש 0.`, 'RME', 12, 1);
+        }
+        rs.recDraft.emailTo = toMail;
+        rs.recDraft.spelled = spellEmailForHebrewSpeech(toMail);
+        rs.recState = 'email_confirm';
+        return rsSay(`ההקלטה של ${draftSt.name} למשך ${rs.recDraft.minutes} דקות תישלח בסיום לכתובת: ${rs.recDraft.spelled}. לאישור והתחלת ההקלטה הקש 1, להחלפת כתובת המייל הקש 2, לביטול הקש 0.`, 'RMC', 12, 1);
+      } else {
+        return rsSay(`לשמירה בספרייה הקש 1, לשליחה למייל 2, לשניהם 3, לביטול 0.`, 'RMA', 10, 1);
+      }
+    } else if (rs.recState === 'email_missing') {
+      if (pressed === '1' && draftSt) {
+        return await startRecordEmailPrompt();
+      } else if (pressed === '2' && draftSt && ph) {
+        const lRes = await launchRecordingAndPrompt(draftSt, rs.recDraft.minutes, 'save', '');
+        if (lRes && lRes !== 'RESUME_STREAM') return lRes;
+      } else {
+        const ex = await exitRecToStreamOrMenu('ההקלטה בוטלה.');
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      }
+    } else if (rs.recState === 'email_confirm') {
+      if (pressed === '1' && draftSt && rs.recDraft.emailTo) {
+        const lRes = await launchRecordingAndPrompt(draftSt, rs.recDraft.minutes, rs.recDraft.delivery || 'email', rs.recDraft.emailTo);
+        if (lRes && lRes !== 'RESUME_STREAM') return lRes;
+      } else if (pressed === '2' && draftSt) {
+        return await startRecordEmailPrompt();
+      } else {
+        const ex = await exitRecToStreamOrMenu('ההקלטה בוטלה.');
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      }
+    } else if (rs.recState === 'email_record') {
+      const recVal = digitsOf(q[rs.p]);
+      const recName = rs.recName;
+      rs.recName = '';
+      let extracted = '';
+      try {
+        if (recName && draftSt) {
+          const dl = Date.now() + 30000;
+          const audio = await download(recName, dl, radioDir, recVal, normApiExt(q) || radioDir);
+          const whisperTxt = await transcribeHebrewWhisper(audio, dl);
+          let rawExtract = whisperTxt;
+          if (KEYS.length) {
+            const r = await textGen({
+              contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } }, { text: `חלץ אך ורק את כתובת המייל באנגלית מתוך ההקלטה (תמלול עזר: "${whisperTxt}"). החזר רק user@domain.com, ואם לא ברור החזר none.` }] }]
+            }, dl, 'minimal');
+            rawExtract = responseText(r);
+          }
+          extracted = normalizeSpokenEmailInput(rawExtract) || normalizeSpokenEmailInput(whisperTxt);
+        }
+      } catch (e) {
+        console.error('radio email record:', e.message);
+      } finally {
+        if (recName) del(recName, radioDir);
+      }
+      if (!extracted || !draftSt) {
+        rs.recState = 'email_missing';
+        const saveOpt = ph ? ', לשמירה בקו בלבד הקש 2' : '';
+        return rsSay(`לא הצלחתי לזהות כתובת מייל תקינה. להקלטה חוזרת הקש 1${saveOpt}, לביטול הקש 0.`, 'RME', 12, 1);
+      }
+      rs.recDraft.emailTo = extracted;
+      rs.recDraft.spelled = spellEmailForHebrewSpeech(extracted);
+      rs.recState = 'email_confirm';
+      return rsSay(`קלטתי את הכתובת: ${rs.recDraft.spelled}. לאישור והתחלת ההקלטה הקש 1, להקלטה חוזרת הקש 2, לביטול הקש 0.`, 'RMC', 12, 1);
+    } else if (rs.recState === 'tzintuk_offer') {
+      if (pressed === '1' && ph) {
+        rs.recState = '';
+        const regExt = await ensurePersonalTzintukExt(ph, { endExt: LIVE_STREAM_EXT || CHAT_EXT });
+        if (regExt) {
+          cleanupReplyFiles(rs);
+          return res.send(`go_to_folder=${regExt}`);
+        }
+      }
+      const ex = await exitRecToStreamOrMenu();
+      if (ex && ex !== 'RESUME_STREAM') return ex;
+    } else if (rs.recState === 'manage') {
+      const mm = rs.manageMeta || {};
+      rs.manageMeta = null;
+      if (pressed === '1' && mm.activeId) {
+        stopLiveRecordingJob(mm.activeId);
+        const ex = await exitRecToStreamOrMenu('עוצר את ההקלטה כעת. הקובץ יישמר ויישלח בסיום העיבוד.');
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      } else if ((pressed === '2' || (!mm.activeId && pressed === '1')) && mm.savedItem && ph) {
+        rs.recState = '';
+        const mem = await loadCallerMemory(ph);
+        cleanupReplyFiles(rs);
+        queuePlayInChat((ph + '_') + idOf(q), ph, mem, mm.savedItem, mm.savedItem.resume || null);
+        return res.send(`go_to_folder=${chatDir}`);
+      } else if (pressed === '3') {
+        const curSt = rs.station ? LIVE_RADIO_STATIONS.find(x => x.sub === rs.station) : null;
+        if (curSt) return await startMinutesPrompt(curSt);
+        rs.recState = 'pick_station';
+        return await stationPickPrompt();
+      } else {
+        const ex = await exitRecToStreamOrMenu();
+        if (ex && ex !== 'RESUME_STREAM') return ex;
+      }
     }
-  } else if (rs.view !== 'tv' && /^[1-8]$/.test(pressed)) {
-    if (rs.station !== pressed) {
-      rs.station = pressed;
+  } else {
+    // ---- ניווט רגיל בשלוחת הרדיו וערוצי החדשות ----
+    if (pressed === '0') {
+      cleanupReplyFiles(rs);
+      delete radioSessions[id];
+      return res.send(`go_to_folder=${chatDir}`);
+    }
+    if (pressed === '*') {
+      rs.view = rs.view === 'tv' ? 'radio' : 'tv';
+      rs.station = '';
       rs.lastSeq = -1;
       rs.connecting = false;
       rs.waitCount = 0;
+    } else if (pressed === '9') {
+      if (rs.station) {
+        const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
+        if (curSt) {
+          rs.recState = 'hub';
+          return rsSay(`אפשרויות עבור ${curSt.name}: להקלטת השידור ברקע הקש 1, להקלטות פעילות ושמורות הקש 2, לבחירת תחנה אחרת הקש 8, להמשך האזנה הקש 0.`, 'RMH', 10, 1);
+        }
+      }
+      rs.recState = 'menu';
+      return rsSay('הקלטת שידור חי ברקע. לבחירת תחנה או ערוץ להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, לחזרה לתפריט הקש 0.', 'RMM', 10, 1);
+    } else if (rs.view === 'tv' && pressed === '5') {
+      if (rs.station) {
+        const curSt = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
+        if (curSt) return await startMinutesPrompt(curSt);
+      }
+      rs.recState = 'menu';
+      return rsSay('הקלטת ערוץ חדשות ברקע. לבחירת ערוץ להקלטה הקש 1, להקלטות פעילות ושמורות הקש 2, לחזרה לתפריט הקש 0.', 'RMM', 10, 1);
+    } else if (rs.view === 'tv' && /^[1-4]$/.test(pressed)) {
+      const tvMap = { '1': 'tv11', '2': 'tv12', '3': 'tv13', '4': 'tv14' };
+      const nextSub = tvMap[pressed];
+      if (rs.station !== nextSub) {
+        rs.station = nextSub;
+        rs.lastSeq = -1;
+        rs.connecting = false;
+        rs.waitCount = 0;
+      }
+    } else if (rs.view !== 'tv' && /^[1-8]$/.test(pressed)) {
+      if (rs.station !== pressed) {
+        rs.station = pressed;
+        rs.lastSeq = -1;
+        rs.connecting = false;
+        rs.waitCount = 0;
+      }
     }
   }
 
   if (!rs.station) {
     const menuRef = await radioMenuRef(radioDir, rs.view);
+    const chain = rs.pendingPrefixChain ? `${rs.pendingPrefixChain}.${menuRef}` : menuRef;
+    rs.pendingPrefixChain = '';
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
-    return res.send(`read=${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
+    return res.send(`read=${chain}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   const st = LIVE_RADIO_STATIONS.find(x => x.sub === rs.station);
@@ -7646,13 +8748,22 @@ async function handleLiveRadio(req, res) {
 
   const streamer = ensureStationStreamer(st);
   const hasFreshSegment = () => streamer.latest && streamer.latest.seq > rs.lastSeq && (Date.now() - streamer.latest.uploadedAt < 35000);
+  const withPrefix = ref => {
+    if (!rs.pendingPrefixChain) return ref;
+    const combined = `${rs.pendingPrefixChain}.${ref}`;
+    rs.pendingPrefixChain = '';
+    return combined;
+  };
 
   if (!hasFreshSegment() && !rs.connecting && !streamer.failedError) {
     rs.connecting = true;
     rs.waitCount = 0;
-    const connRef = await sysClip({ d: radioDir }, `מתחבר כעת לשידור של ${st.name}, רק רגע`, 10000, `rad_conn_${st.sub}`);
+    const connText = st.category === 'tv'
+      ? `מתחבר כעת לשידור של ${st.name}. להקלטת הערוץ הקש 5, לתפריט או הקלטות 9`
+      : `מתחבר כעת לשידור של ${st.name}. להקלטת השידור או תפריט הקש 9`;
+    const connRef = await sysClip({ d: radioDir }, connText, 12000, `rad_conn_${st.sub}_v2`);
     rs.n++; rs.p = 'RC' + rs.e + rs.n;
-    return res.send(`read=${connRef}=${rs.p},no,1,1,5${TAP_EMPTY}`);
+    return res.send(`read=${withPrefix(connRef)}=${rs.p},no,1,1,5${TAP_EMPTY}`);
   }
 
   if (!hasFreshSegment() && !streamer.failedError) {
@@ -7673,21 +8784,21 @@ async function handleLiveRadio(req, res) {
     const errRef = await sysClip({ d: radioDir }, `מצטערת, השידור של ${st.name} לא מגיב או נתקע כרגע. בחר תחנה אחרת`, 14000, `rad_err_${st.sub}`).catch(() => '');
     const menuRef = await radioMenuRef(radioDir, rs.view);
     rs.n++; rs.p = 'RM' + rs.e + rs.n;
-    return res.send(`read=${errRef ? errRef + '.' : ''}${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
+    return res.send(`read=${withPrefix(errRef ? errRef + '.' + menuRef : menuRef)}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
   if (!hasFreshSegment()) {
     rs.waitCount++;
     const waitRef = await sysClip({ d: radioDir }, 'עוד רגע, השידור עולה', 8000, 'rad_wait');
     rs.n++; rs.p = 'RW' + rs.e + rs.n;
-    return res.send(`read=${waitRef}=${rs.p},no,1,1,3${TAP_EMPTY}`);
+    return res.send(`read=${withPrefix(waitRef)}=${rs.p},no,1,1,3${TAP_EMPTY}`);
   }
 
   rs.lastSeq = streamer.latest.seq;
   rs.connecting = false;
   rs.waitCount = 0;
   rs.n++; rs.p = 'RP' + rs.e + rs.n;
-  return res.send(`read=f-${radioDir}/${streamer.latest.wavName}=${rs.p},no,1,1,1${TAP_EMPTY}`);
+  return res.send(`read=${withPrefix(`f-${radioDir}/${streamer.latest.wavName}`)}=${rs.p},no,1,1,1${TAP_EMPTY}`);
 }
 
 async function setupYemotExtensionsOnBoot() {
@@ -7700,8 +8811,8 @@ async function setupYemotExtensionsOnBoot() {
     try {
       await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו וערוצי חדשות חי\napi_link=${PUBLIC_URL}/radio${keyQ}`, 10000);
       if (TTS_KEYS.length || CLOUD_TTS_KEY) {
-        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v2').catch(() => {});
-        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v1').catch(() => {});
+        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v3').catch(() => {});
+        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v2').catch(() => {});
       }
       sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 12000, 'rad_conn').catch(() => {});
       sysClip({ d: radioDir }, 'עוד רגע, השידור עולה', 12000, 'rad_wait').catch(() => {});
@@ -7722,13 +8833,21 @@ async function setupYemotExtensionsOnBoot() {
     }
   }
 
-  // 3. שלוחת רישום לצנתוקים בחינם (/5/8)
+  // 3. שלוחת רישום לצנתוקים בחינם (/5/8) ותיקון כל שלוחות הטלפון האישיות הקיימות (tzintuk_end=/5)
   try {
     await writeYemotText(
       `ivr2:/${CHAT_EXT}/8/ext.ini`,
-      `type=tzintuk\ntitle=הרשמה לצנתוקים בחינם\nlist_tzintuk=1\ntzintuk_say_system_info_on_answer=yes\ntzintuk_end_goto=/${CHAT_EXT}`,
+      `type=tzintuk\ntitle=הרשמה לצנתוקים בחינם\nlist_tzintuk=1\ntzintuk_say_system_info_on_answer=yes\ntzintuk_end=/${CHAT_EXT}`,
       10000
     );
+    const sub58 = await ymGet('GetIVR2Dir', { path: `ivr2:/${CHAT_EXT}/8` }, 10000).catch(() => null);
+    if (sub58 && Array.isArray(sub58.dirs)) {
+      for (const d of sub58.dirs) {
+        if (d && /^\d{7,15}$/.test(d.name)) {
+          await ensurePersonalTzintukExt(d.name).catch(() => {});
+        }
+      }
+    }
   } catch (e) {
     console.error('tzintuk ext setup note:', e.message);
   }
@@ -7747,15 +8866,20 @@ async function setupYemotExtensionsOnBoot() {
 // ============================================================================
 async function syncAudioRegistryAndCatalogOnBoot() {
   getMusicCatalog(true).catch(() => {});
+  loadReminderIndex().catch(() => {});
+  loadFollowIndex().catch(() => {});
   setupYemotExtensionsOnBoot().catch(() => {});
   setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) checkFollows().catch(e => console.error('follows:', e.message)); }, 30 * 60000).unref();
-  setInterval(() => { if (!isSleepHoursIsrael()) checkReminders().catch(e => console.error('reminders:', e.message)); }, 60000).unref();
-  setTimeout(() => { if (!isSleepHoursIsrael()) { checkFollows().catch(() => {}); checkReminders().catch(() => {}); } }, 60000).unref();
+  setInterval(() => { if (!isShabbatIsrael()) checkReminders().catch(e => console.error('reminders:', e.message)); }, 60000).unref();
+  setTimeout(() => {
+    if (!isSleepHoursIsrael()) checkFollows().catch(() => {});
+    if (!isShabbatIsrael()) checkReminders().catch(() => {});
+  }, 60000).unref();
   if (PUBLIC_URL) {
     setInterval(() => {
       if (needsKeepAlive()) fetch(PUBLIC_URL + '/', { signal: AbortSignal.timeout(10000) }).catch(() => {});
-    }, 10 * 60000).unref();
+    }, 5 * 60000).unref();
   }
 
   if (!TOKEN) return;
@@ -7852,7 +8976,7 @@ module.exports = {
   extractUrlsFromGroqMessage,
   // לבדיקות
   _internals: {
-    calls, callerCache, usage, ttsMonth, sysReady, bgPendingEmails,
+    calls, callerCache, usage, ttsMonth, sysReady, bgPendingEmails, activeCallsByPhone,
     parseGasReply, sendViaGasEmail, fitAndBatchAttachments, loadCallerMemory, updateCallerMemory,
     buildHistoryForModel, routeGroups, declsForGroups, failedActionNotes, parseArtifactFiles,
     relevantPassages, playerIni, ensureInLibrary, newSession, createTurn, runDeepReasoningExpert,
@@ -7862,6 +8986,11 @@ module.exports = {
     pipeHlsToFfmpeg, pipeUrlToFfmpeg, LIVE_RADIO_STATIONS,
     enterShortcutsHub, handleShortcutsKey, dispatchOrRequireEmailConfirmation,
     resolveOrConfirmEmailRecipient, formatEtaHe, pushJobProgress, runSaveCallerMemory,
-    edgeCacheBase, resolveLiveStation, resolveMakoLiveUrl, pendingRadioTarget
+    edgeCacheBase, resolveLiveStation, resolveMakoLiveUrl, pendingRadioTarget,
+    ensurePersonalTzintukExt, fetchFreeTzintukLists, getPhoneFreeTzintukList,
+    isCallerActiveInYemot, sendYemotTzintukDetailed, sendYemotTzintuk, completeBackgroundTask,
+    activeLiveRecordings, recordingBitrateProfile, startLiveRecordingJob, stopLiveRecordingJob,
+    runRecordLiveStream, handleLiveRadio, needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
+    radioSessions
   }
 };
