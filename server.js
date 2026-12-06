@@ -3440,7 +3440,7 @@ async function trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel = '
     }
 
     if (st.status === 'ready') return st;
-    if (st.status === 'error') throw new Error(st.error || 'הורדת המדיה נכשלה');
+    if (st.status === 'error') throw new Error(st.errorHe || st.error || 'הורדת המדיה נכשלה');
 
     if (st.phase === 'downloading') {
       const pct = Number(st.percent) || 0;
@@ -3577,6 +3577,17 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
     }
   }
 
+  // ניסיון חלופי בעת דרישת אימות ביוטיוב: חיפוש גרסת אודיו ישירה ב-SoundCloud או אתרי המוזיקה
+  const isYtAuth = !!(lastErr && /bot|אימות|sign in|login_required/i.test(String(lastErr.message || lastErr)));
+  if (isYtAuth && item.title) {
+    pushJobProgress(job, sOrTurn, 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
+    try {
+      const altRes = await findFullSongs({ title: item.title, limit: 3 });
+      const altSong = (altRes && altRes.songs || []).find(s => s && (s.audioUrl || s.hlsUrl) && !/youtube|youtu\.be/i.test(s.audioUrl || ''));
+      if (altSong && await tryOne(altSong.audioUrl || altSong.hlsUrl)) return;
+    } catch (e) {}
+  }
+
   // ניסיון אחרון: ריענון מלא מהמקור
   const refreshed = await refreshMediaUrlIfNeeded(item);
   if (refreshed && !tried.has(refreshed)) {
@@ -3584,6 +3595,9 @@ async function downloadMediaSmart(item, file, deadline, maxBytes = 200 * 1024 * 
     return;
   }
 
+  if (isYtAuth) {
+    throw new UserError('יוטיוב חוסם כרגע הורדה משרת ענן ללא אימות, ולא נמצאה גרסה ישירה זמינה ממקור חלופי');
+  }
   throw lastErr || new UserError('לא ניתן היה להוריד את קובץ השמע מאף שרת מקור');
 }
 
@@ -3894,68 +3908,94 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     const maxPartMb = Math.min(18, Math.max(5, Math.floor(MAIL_MAX_BYTES / (1024 * 1024))));
     let dlJobId = '';
     try {
-      const started = await startFonDownloaderJob({
-        url: sourceUrl,
-        mode: mediaType,
-        quality,
-        format: mediaType === 'video' ? 'mp4' : 'mp3',
-        maxPartMb,
-        title: item.title || 'media'
-      }, 30000);
-      dlJobId = typeof started === 'string' ? started : (started && started.jobId);
-      if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
+      try {
+        const started = await startFonDownloaderJob({
+          url: sourceUrl,
+          mode: mediaType,
+          quality,
+          format: mediaType === 'video' ? 'mp4' : 'mp3',
+          maxPartMb,
+          title: item.title || 'media'
+        }, 30000);
+        dlJobId = typeof started === 'string' ? started : (started && started.jobId);
+        if (!dlJobId) throw new Error('לא התקבל מזהה הורדה משירות ההורדות');
 
-      const status = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel, formatLabel });
-      const parts = Array.isArray(status.parts) ? status.parts : [];
-      if (!parts.length) throw new Error('לא התקבלו קבצים מהורדת המדיה');
-      const finalTitle = clip(status.title || item.title || 'קובץ מדיה', 90);
-      const totalParts = parts.length;
-      let sentCount = 0;
+        const status = await trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel, formatLabel });
+        const parts = Array.isArray(status.parts) ? status.parts : [];
+        if (!parts.length) throw new Error('לא התקבלו קבצים מהורדת המדיה');
+        const finalTitle = clip(status.title || item.title || 'קובץ מדיה', 90);
+        const totalParts = parts.length;
+        let sentCount = 0;
 
-      for (let i = 0; i < totalParts; i++) {
-        if (job && job.cancelled) throw new Error('cancelled');
-        const p = parts[i];
-        pushJobProgress(
-          job,
-          sOrTurn,
-          totalParts > 1 ? `שולחת למייל חלק ${i + 1} מתוך ${totalParts}` : 'שולחת את הקובץ למייל שלך',
-          { force: i === 0, kind: 'phase' }
-        );
-        const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, p.index), {
-          headers: downloaderHeaders(false),
-          timeoutMs: 300000
-        });
-        if (!rPart.ok) throw new Error(`שגיאה בקריאת חלק ${i + 1} משירות ההורדות (${rPart.status})`);
-        const partBuf = Buffer.from(await rPart.arrayBuffer());
-        const subj = totalParts > 1 ? `${finalTitle} (חלק ${i + 1} מתוך ${totalParts})` : finalTitle;
-        const bodyLines = [
-          `מצורף הקובץ **${finalTitle}**${totalParts > 1 ? ` — חלק **${i + 1}** מתוך **${totalParts}**` : ''}.`,
-          `- סוג ואיכות: ${mediaType === 'video' ? `וידאו MP4 (${quality}p)` : 'שמע MP3 (128kbps)'}`,
-          `- מקור: ${item.source || 'YouTube'}`,
-          link ? `- קישור מקורי: ${link}` : ''
-        ].filter(Boolean).join('\n');
+        for (let i = 0; i < totalParts; i++) {
+          if (job && job.cancelled) throw new Error('cancelled');
+          const p = parts[i];
+          pushJobProgress(
+            job,
+            sOrTurn,
+            totalParts > 1 ? `שולחת למייל חלק ${i + 1} מתוך ${totalParts}` : 'שולחת את הקובץ למייל שלך',
+            { force: i === 0, kind: 'phase' }
+          );
+          const rPart = await safeFetch(getFonDownloaderPartUrl(dlJobId, p.index), {
+            headers: downloaderHeaders(false),
+            timeoutMs: 300000
+          });
+          if (!rPart.ok) throw new Error(`שגיאה בקריאת חלק ${i + 1} משירות ההורדות (${rPart.status})`);
+          const partBuf = Buffer.from(await rPart.arrayBuffer());
+          const subj = totalParts > 1 ? `${finalTitle} (חלק ${i + 1} מתוך ${totalParts})` : finalTitle;
+          const bodyLines = [
+            `מצורף הקובץ **${finalTitle}**${totalParts > 1 ? ` — חלק **${i + 1}** מתוך **${totalParts}**` : ''}.`,
+            `- סוג ואיכות: ${mediaType === 'video' ? `וידאו MP4 (${quality}p)` : 'שמע MP3 (128kbps)'}`,
+            `- מקור: ${item.source || 'YouTube'}`,
+            link ? `- קישור מקורי: ${link}` : ''
+          ].filter(Boolean).join('\n');
 
-        await sendViaGasEmail({
-          to: recip.to,
-          subject: subj.slice(0, 160),
-          body: bodyLines,
-          badgeText: totalParts > 1 ? `מדיה מיוטיוב • חלק ${i + 1} מתוך ${totalParts}` : 'מדיה מיוטיוב',
-          files: [{ filename: p.filename, base64: partBuf.toString('base64'), mimeType: p.mimeType }]
-        }, Date.now() + 180000);
-        sentCount++;
+          await sendViaGasEmail({
+            to: recip.to,
+            subject: subj.slice(0, 160),
+            body: bodyLines,
+            badgeText: totalParts > 1 ? `מדיה מיוטיוב • חלק ${i + 1} מתוך ${totalParts}` : 'מדיה מיוטיוב',
+            files: [{ filename: p.filename, base64: partBuf.toString('base64'), mimeType: p.mimeType }]
+          }, Date.now() + 180000);
+          sentCount++;
+        }
+
+        return {
+          status: 'sent',
+          sent_to: recip.to,
+          title: finalTitle,
+          media_type: mediaType,
+          quality: mediaType === 'video' ? `${quality}p` : 'mp3',
+          parts_count: sentCount,
+          duration_sec: status.durationSec || 0
+        };
+      } finally {
+        if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
       }
-
-      return {
-        status: 'sent',
-        sent_to: recip.to,
-        title: finalTitle,
-        media_type: mediaType,
-        quality: mediaType === 'video' ? `${quality}p` : 'mp3',
-        parts_count: sentCount,
-        duration_sec: status.durationSec || 0
-      };
-    } finally {
-      if (dlJobId) Promise.resolve(deleteFonDownloaderJob(dlJobId)).catch(() => {});
+    } catch (dlErr) {
+      if (dlErr.message === 'cancelled' || isBudget(dlErr) || dlErr instanceof UserError) throw dlErr;
+      const errMsg = String(dlErr.message || dlErr);
+      const isYtAuth = /bot|אימות|sign in|login_required/i.test(errMsg);
+      let switchedToAlt = false;
+      if (isYtAuth && mediaType === 'audio' && (item.title || query)) {
+        pushJobProgress(job, sOrTurn, 'יוטיוב מבקש אימות כרגע, מחפשת גרסה ישירה ממקור חלופי', { force: true, kind: 'phase' });
+        try {
+          const altRes = await findFullSongs({ title: item.title || query, limit: 3 });
+          const altSong = (altRes && altRes.songs || []).find(s => s && (s.audioUrl || s.hlsUrl) && !/youtube|youtu\.be/i.test(s.audioUrl || ''));
+          if (altSong) {
+            item = altSong;
+            switchedToAlt = true;
+          }
+        } catch (e) {}
+      }
+      if (!switchedToAlt) {
+        if (isYtAuth) {
+          return { error: 'יוטיוב חוסם כרגע הורדה משרת ענן ללא אימות. יש לעדכן עוגיות יוטיוב או פרוקסי בשרת ההורדות.' };
+        }
+        if (mediaType === 'video' || !item.audioUrl) {
+          return { error: errMsg };
+        }
+      }
     }
   }
 
@@ -6659,7 +6699,14 @@ async function runSelftest() {
       const h = await checkFonDownloaderHealth(20000);
       must(h && h.ok, 'שירות fon-downloader לא זמין');
       const res = await resolveViaFonDownloader('https://www.youtube.com/watch?v=jNQXAC9IVRw', { mode: 'audio', timeoutMs: 28000 });
-      return { ytdlp_version: h.ytdlp_version, pot_server_ok: !!h.pot_server_ok, resolve_ok: !!(res && res.streamUrl) };
+      return {
+        ytdlp_version: h.ytdlp_version,
+        pot_server_ok: !!h.pot_server_ok,
+        cookies_configured: !!h.cookies_configured,
+        proxy_configured: !!h.proxy_configured,
+        warp_ok: !!h.warp_ok,
+        resolve_ok: !!(res && res.streamUrl)
+      };
     }),
     check('news_hub', true, async () => {
       const [articles, kan, glz] = await Promise.all([

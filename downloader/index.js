@@ -12,8 +12,12 @@ app.use(express.json({ limit: '1mb' }));
 const PORT = Number(process.env.PORT) || 10000;
 const SECRET = String(process.env.DOWNLOADER_SECRET || '').trim();
 const POT_BASE_URL = String(process.env.POT_BASE_URL || 'http://127.0.0.1:4416').trim().replace(/\/+$/, '');
-const WARP_PROXY = String(process.env.YTDLP_PROXY || 'http://127.0.0.1:8118').trim();
+const ENABLE_WARP = String(process.env.ENABLE_WARP || '').toLowerCase() === 'true';
+const USER_PROXY_URL = String(process.env.YTDLP_PROXY || '').trim();
+const WARP_PROXY = USER_PROXY_URL || (ENABLE_WARP ? 'http://127.0.0.1:8118' : '');
 const JOBS_ROOT = path.join(os.tmpdir(), 'fon_jobs');
+const LIVE_COOKIES_PATH = path.join(os.tmpdir(), 'yt_cookies_live.txt');
+const ENV_COOKIES_PATH = path.join(os.tmpdir(), 'yt_cookies.txt');
 fs.mkdirSync(JOBS_ROOT, { recursive: true });
 
 const YTDLP = process.env.YTDLP_BIN || '/opt/venv/bin/yt-dlp';
@@ -26,31 +30,95 @@ const JOB_STALL_TIMEOUT_MS = 6 * 60 * 1000;
 const JOB_MAX_LIFETIME_MS = 90 * 60 * 1000;
 const ytdlpEnv = { ...process.env, PYTHONUNBUFFERED: '1', YT_DLP_POT_PROVIDER_URL: POT_BASE_URL };
 
+const PHASE_HE = {
+  starting: 'מתחיל הורדה',
+  downloading: 'מוריד קובץ',
+  converting: 'ממיר קובץ',
+  splitting: 'מפצל לחלקים',
+  ready: 'מוכן',
+  error: 'שגיאה'
+};
+
+function translateYtDlpErrorHe(raw) {
+  const s = String(raw || '');
+  if (/sign in to confirm you.?re not a bot|login_required/i.test(s)) {
+    return 'יוטיוב דורש אימות לחיבור משרת ענן (יש להגדיר עוגיות יוטיוב ב-YTDLP_COOKIES_TXT או פרוקסי ב-YTDLP_PROXY)';
+  }
+  if (/sign in to confirm your age|age.?restricted/i.test(s)) {
+    return 'הסרטון מוגבל בגיל ודורש חשבון יוטיוב מאומת';
+  }
+  if (/private video/i.test(s)) {
+    return 'הסרטון פרטי ואינו זמין להורדה';
+  }
+  if (/video unavailable|this video is not available/i.test(s)) {
+    return 'הסרטון אינו זמין ביוטיוב';
+  }
+  return 'ההורדה נכשלה מהשרת המקורי';
+}
+
 const jobs = new Map();
 const safeFilename = name => (String(name || 'media').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90) || 'media');
 
 function checkAuth(req, res, next) {
   if (!SECRET) return next();
   const provided = String(req.get('x-downloader-secret') || req.query.secret || '').trim();
-  if (provided !== SECRET) return res.status(403).json({ ok: false, error: 'forbidden' });
+  if (provided !== SECRET) return res.status(403).json({ ok: false, error: 'אין הרשאה' });
   next();
 }
 
-function getCookiesArgs() {
+function normalizeNetscapeCookies(raw) {
+  let txt = String(raw || '').trim();
+  if (!txt) return { text: '', lines: 0 };
+  if (!txt.includes('\n') && txt.includes('\\n')) txt = txt.replace(/\\n/g, '\n');
+  txt = txt.replace(/\r\n/g, '\n');
+  const rawLines = txt.split('\n');
+  const validCount = rawLines.filter(l => {
+    const t = l.trim();
+    return t && (!t.startsWith('#') || t.startsWith('#HttpOnly_')) && t.split('\t').length >= 6;
+  }).length;
+  if (!validCount) return { text: '', lines: 0 };
+  if (!/^# Netscape HTTP Cookie File/i.test(txt)) {
+    txt = '# Netscape HTTP Cookie File\n' + txt;
+  }
+  return { text: txt + (txt.endsWith('\n') ? '' : '\n'), lines: validCount };
+}
+
+function getCookiesStatus() {
+  if (fs.existsSync(LIVE_COOKIES_PATH)) {
+    try {
+      const parsed = normalizeNetscapeCookies(fs.readFileSync(LIVE_COOKIES_PATH, 'utf8'));
+      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'admin', text: parsed.text, path: LIVE_COOKIES_PATH };
+    } catch (e) {}
+  }
+  const envTxt = String(process.env.YTDLP_COOKIES_TXT || '').trim();
+  if (envTxt) {
+    const parsed = normalizeNetscapeCookies(envTxt);
+    if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'env_txt', text: parsed.text, path: ENV_COOKIES_PATH };
+  }
   const b64 = String(process.env.YTDLP_COOKIES_B64 || '').trim();
-  if (!b64) return [];
-  const p = path.join(os.tmpdir(), 'yt_cookies.txt');
+  if (b64) {
+    try {
+      const parsed = normalizeNetscapeCookies(Buffer.from(b64, 'base64').toString('utf8'));
+      if (parsed.lines > 0) return { configured: true, lines: parsed.lines, source: 'env_b64', text: parsed.text, path: ENV_COOKIES_PATH };
+    } catch (e) {}
+  }
+  return { configured: false, lines: 0, source: 'none', text: '', path: '' };
+}
+
+function getCookiesArgs() {
+  const st = getCookiesStatus();
+  if (!st.configured || !st.text) return [];
   try {
-    const decoded = Buffer.from(b64, 'base64').toString('utf8');
-    if (decoded.trim()) {
-      fs.writeFileSync(p, decoded);
-      return ['--cookies', p];
+    if (st.path === ENV_COOKIES_PATH) {
+      fs.writeFileSync(ENV_COOKIES_PATH, st.text, { mode: 0o600 });
     }
+    return ['--cookies', st.path];
   } catch (e) {}
   return [];
 }
 
 function baseYtDlpArgs(extraClientArgs = null, useProxy = false) {
+  const cookiesArgs = getCookiesArgs();
   const args = [
     '--no-playlist',
     '--no-warnings',
@@ -62,10 +130,13 @@ function baseYtDlpArgs(extraClientArgs = null, useProxy = false) {
   if (extraClientArgs) {
     args.push('--extractor-args', extraClientArgs);
   }
+  if (cookiesArgs.length) {
+    args.push('--sleep-requests', '1');
+  }
   if (useProxy && WARP_PROXY) {
     args.push('--proxy', WARP_PROXY);
   }
-  return [...args, ...getCookiesArgs()];
+  return [...args, ...cookiesArgs];
 }
 
 function formatSelector(mode, quality) {
@@ -102,11 +173,19 @@ const healthState = {
   warp_ok: false,
   warp_ip: '',
   warp_status: '',
+  proxy_configured: !!USER_PROXY_URL,
+  cookies_configured: false,
+  cookies_lines: 0,
   checked_at: 0
 };
 
 async function probeWarp() {
-  if (!WARP_PROXY) return { ok: false, ip: '', status: 'disabled' };
+  if (!WARP_PROXY) {
+    healthState.warp_ok = false;
+    healthState.warp_ip = '';
+    healthState.warp_status = 'disabled';
+    return { ok: false, ip: '', status: 'disabled', proxy_configured: !!USER_PROXY_URL };
+  }
   try {
     const { stdout } = await execFileP('curl', [
       '-sf', '--max-time', '6', '--proxy', WARP_PROXY, 'https://www.cloudflare.com/cdn-cgi/trace'
@@ -114,15 +193,16 @@ async function probeWarp() {
     const warpMatch = /^warp=(.+)$/m.exec(stdout);
     const ipMatch = /^ip=(.+)$/m.exec(stdout);
     const warpVal = warpMatch ? warpMatch[1].trim() : '';
-    const ok = /^on|plus$/i.test(warpVal);
+    const ip = ipMatch ? ipMatch[1].trim() : '';
+    const ok = /^on|plus$/i.test(warpVal) || (!!USER_PROXY_URL && !!ip);
     healthState.warp_ok = ok;
-    healthState.warp_status = warpVal;
-    healthState.warp_ip = ipMatch ? ipMatch[1].trim() : '';
-    return { ok, ip: healthState.warp_ip, status: warpVal };
+    healthState.warp_status = warpVal || (ok ? 'proxy_ok' : 'err');
+    healthState.warp_ip = ip;
+    return { ok, ip, status: healthState.warp_status, proxy_configured: !!USER_PROXY_URL };
   } catch (e) {
     healthState.warp_ok = false;
     healthState.warp_status = 'err';
-    return { ok: false, error: String(e.message || e).slice(0, 120) };
+    return { ok: false, error: String(e.message || e).slice(0, 120), proxy_configured: !!USER_PROXY_URL };
   }
 }
 
@@ -139,6 +219,10 @@ async function refreshHealthState() {
       healthState.ffmpeg = true;
     } catch (e) {}
   }
+  const cStat = getCookiesStatus();
+  healthState.cookies_configured = cStat.configured;
+  healthState.cookies_lines = cStat.lines;
+  healthState.proxy_configured = !!USER_PROXY_URL;
   const [pot, warp] = await Promise.all([pingPotServer(), probeWarp()]);
   healthState.pot_server_ok = pot.ok;
   healthState.pot_version = pot.version || healthState.pot_version || '';
@@ -148,23 +232,38 @@ async function refreshHealthState() {
   return healthState;
 }
 
-setTimeout(() => refreshHealthState().catch(() => {}), 1000).unref();
-setTimeout(() => refreshHealthState().catch(() => {}), 8000).unref();
-setInterval(() => refreshHealthState().catch(() => {}), 60000).unref();
+if (require.main === module) {
+  setTimeout(() => refreshHealthState().catch(() => {}), 1000).unref();
+  setTimeout(() => refreshHealthState().catch(() => {}), 8000).unref();
+  setInterval(() => refreshHealthState().catch(() => {}), 60000).unref();
+}
 
 async function buildYtDlpAttempts() {
-  if (!healthState.warp_ok && Date.now() - healthState.checked_at > 5000) {
+  if (WARP_PROXY && !healthState.warp_ok && Date.now() - healthState.checked_at > 5000) {
     await probeWarp();
   }
-  const clientSpecs = [
-    { label: 'tv_embed', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage' },
-    { label: 'mweb_safari', spec: 'youtube:player_client=mweb,tv,web_safari' },
-    { label: 'ios_android', spec: 'youtube:player_client=ios_producer,android_vr,tv_downgraded' }
-  ];
+  const cStat = getCookiesStatus();
+  healthState.cookies_configured = cStat.configured;
+  healthState.cookies_lines = cStat.lines;
+
+  const hasCookies = cStat.configured;
+  const useProxyAvailable = Boolean(WARP_PROXY && (healthState.warp_ok || healthState.proxy_configured));
+
+  const clientSpecs = hasCookies
+    ? [
+        { label: 'cookies_web_mweb_tv', spec: 'youtube:player_client=web,mweb,tv' },
+        { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari' }
+      ]
+    : [
+        { label: 'tv_embed', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage' },
+        { label: 'mweb_safari', spec: 'youtube:player_client=mweb,web_safari' },
+        { label: 'android_vr_tv', spec: 'youtube:player_client=android_vr,tv' }
+      ];
+
   const attempts = [];
-  if (healthState.warp_ok) {
-    for (const c of clientSpecs) attempts.push({ label: `warp:${c.label}`, spec: c.spec, useProxy: true });
-    for (const c of clientSpecs.slice(0, 2)) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
+  if (useProxyAvailable) {
+    for (const c of clientSpecs) attempts.push({ label: `proxy:${c.label}`, spec: c.spec, useProxy: true });
+    for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
   } else {
     for (const c of clientSpecs) attempts.push({ label: `direct:${c.label}`, spec: c.spec, useProxy: false });
   }
@@ -217,28 +316,60 @@ function scheduleJobCleanup(jobId, delayMs = JOB_TTL_MS) {
 // Background yt-dlp self-updater (non-blocking)
 async function updateYtDlpQuiet() {
   try {
-    console.log('[updater] checking yt-dlp update...');
+    console.log('[updater] בודק עדכון yt-dlp...');
     await execFileP(PIP, ['install', '--no-cache-dir', '-U', 'yt-dlp[default]'], { timeout: 120000 });
     const { stdout } = await execFileP(YTDLP, ['--version'], { timeout: 10000 });
     healthState.ytdlp_version = String(stdout).trim();
-    console.log('[updater] yt-dlp version:', healthState.ytdlp_version);
+    console.log('[updater] גרסת yt-dlp:', healthState.ytdlp_version);
   } catch (e) {
-    console.warn('[updater] note:', e.message);
+    console.warn('[updater] הערה:', e.message);
   }
 }
 
-setTimeout(updateYtDlpQuiet, 5 * 60 * 1000).unref();
-setInterval(updateYtDlpQuiet, 12 * 3600 * 1000).unref();
+if (require.main === module) {
+  setTimeout(updateYtDlpQuiet, 5 * 60 * 1000).unref();
+  setInterval(updateYtDlpQuiet, 12 * 3600 * 1000).unref();
+}
 
 // Instantaneous health check (<1ms, zero subprocesses so Render never kills busy downloads)
 app.get('/health', (req, res) => {
   const activeJobs = [...jobs.values()].filter(j => j.status === 'running' || j.status === 'queued').length;
+  const cStat = getCookiesStatus();
+  healthState.cookies_configured = cStat.configured;
+  healthState.cookies_lines = cStat.lines;
+  healthState.proxy_configured = !!USER_PROXY_URL;
   res.status(200).json({
     ok: true,
     ...healthState,
+    cookies_source: cStat.source,
     active_jobs: activeJobs,
     uptime_s: Math.round(process.uptime())
   });
+});
+
+app.post('/admin/cookies', checkAuth, (req, res) => {
+  const b = req.body || {};
+  let raw = typeof b.cookies_txt === 'string' ? b.cookies_txt : '';
+  if (!raw && typeof b.cookies_b64 === 'string' && b.cookies_b64.trim()) {
+    try { raw = Buffer.from(b.cookies_b64.trim(), 'base64').toString('utf8'); } catch (e) {}
+  }
+  const parsed = normalizeNetscapeCookies(raw);
+  if (!parsed.lines) {
+    return res.status(400).json({ ok: false, error: 'קובץ עוגיות לא תקין או ריק (נדרש פורמט Netscape cookies.txt)' });
+  }
+  fs.writeFileSync(LIVE_COOKIES_PATH, parsed.text, { mode: 0o600 });
+  healthState.cookies_configured = true;
+  healthState.cookies_lines = parsed.lines;
+  res.json({ ok: true, cookies_configured: true, cookies_lines: parsed.lines, message: 'עוגיות יוטיוב עודכנו בהצלחה' });
+});
+
+app.delete('/admin/cookies', checkAuth, (req, res) => {
+  fs.rmSync(LIVE_COOKIES_PATH, { force: true });
+  fs.rmSync(ENV_COOKIES_PATH, { force: true });
+  const cStat = getCookiesStatus();
+  healthState.cookies_configured = cStat.configured;
+  healthState.cookies_lines = cStat.lines;
+  res.json({ ok: true, cookies_configured: cStat.configured, cookies_lines: cStat.lines, message: 'עוגיות הפעילות הוסרו' });
 });
 
 app.get('/diag', checkAuth, async (req, res) => {
@@ -313,8 +444,9 @@ app.post('/resolve', checkAuth, async (req, res) => {
     }
   }
   const summary = errs.join(' | ').slice(0, 700);
+  const errorHe = translateYtDlpErrorHe(summary);
   console.warn('[resolve failed]', summary);
-  return res.status(502).json({ ok: false, error: summary || 'resolve failed', attempts: errs });
+  return res.status(502).json({ ok: false, error: summary || 'resolve failed', errorHe, attempts: errs });
 });
 
 function parseEtaVal(raw) {
@@ -764,12 +896,14 @@ app.post('/jobs', checkAuth, (req, res) => {
 
 app.get('/jobs/:id', checkAuth, (req, res) => {
   const job = jobs.get(req.params.id);
-  if (!job) return res.status(404).json({ ok: false, error: 'job not found' });
+  if (!job) return res.status(404).json({ ok: false, error: 'המשימה לא נמצאה' });
+  const errorHe = job.error ? translateYtDlpErrorHe(job.error) : '';
   res.json({
     ok: true,
     id: job.id,
     status: job.status,
     phase: job.phase,
+    phaseHe: PHASE_HE[job.phase] || job.phase,
     phaseDetail: job.phaseDetail || '',
     percent: job.percent,
     etaSec: job.etaSec,
@@ -788,7 +922,8 @@ app.get('/jobs/:id', checkAuth, (req, res) => {
     partCount: job.parts.length,
     partCountEst: job.partCountEst,
     parts: job.parts.map(({ index, filename, size, mimeType }) => ({ index, filename, size, mimeType })),
-    error: job.error
+    error: job.error,
+    errorHe
   });
 });
 
@@ -995,6 +1130,10 @@ app.get('/radio/sample', checkAuth, async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`fon-downloader listening on port ${PORT} (POT server: ${POT_BASE_URL})`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`fon-downloader מאזין בפורט ${PORT} (שרת POT: ${POT_BASE_URL})`);
+  });
+}
+
+module.exports = { app, translateYtDlpErrorHe, getCookiesStatus };
