@@ -240,11 +240,18 @@ async function extractTelegramDirectMedia(url) {
         const titleM = /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(html)
           || /<meta property="og:description" content="([^"]+)"/i.exec(html)
           || /<meta property="og:title" content="([^"]+)"/i.exec(html);
-        const rawTitle = titleM ? decode(titleM[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : `${channel}_${postId}`;
+        const rawFull = titleM
+          ? decode(titleM[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim())
+          : '';
+        const rawTitle = rawFull.replace(/\s+/g, ' ').trim() || `${channel}_${postId}`;
+        const timeM = /<time[^>]+datetime="([^"]+)"/i.exec(html);
         return {
           mediaUrl,
           isVideo: !!vidM,
           title: safeFilename(rawTitle.slice(0, 80) || `${channel}_${postId}`),
+          description: rawFull.slice(0, 2500),
+          uploader: `@${channel}`,
+          uploadDate: timeM ? timeM[1] : '',
           ext: vidM ? 'mp4' : 'ogg'
         };
       } catch (e) {}
@@ -967,6 +974,9 @@ app.post('/resolve', checkAuth, async (req, res) => {
         ok: true,
         strategy: 'direct:telegram_web',
         title: tg.title || reqTitle || 'מדיה מטלגרם',
+        description: tg.description || '',
+        uploader: tg.uploader || '',
+        uploadDate: tg.uploadDate || '',
         durationSec: 0,
         streamUrl: tg.mediaUrl,
         ext: tg.ext,
@@ -1003,6 +1013,10 @@ app.post('/resolve', checkAuth, async (req, res) => {
       ok: true,
       strategy: att.label,
       title: info.title || reqTitle || '',
+      description: String(info.description || '').trim().slice(0, 2500),
+      uploader: String(info.uploader || info.channel || info.uploader_id || '').trim().slice(0, 120),
+      uploadDate: String(info.upload_date || '').trim(),
+      timestamp: Number(info.timestamp || 0) || 0,
       durationSec: Math.round(Number(info.duration) || 0),
       streamUrl,
       ext: info.ext || (mode === 'video' ? 'mp4' : 'm4a'),

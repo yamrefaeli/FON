@@ -101,13 +101,14 @@ const {
 const {
   resolveSocialHandles,
   deepScrapeTelegramChannel,
+  extractInstagramPostMeta,
   searchInstagramVideos,
   splitPdfBuffer,
   downloadVerifiedDocument,
   deepFindDocuments
 } = require('./deepMediaSearch');
 
-const VERSION = '6.1.0';
+const VERSION = '6.2.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -1281,7 +1282,7 @@ const GROUP_RULES = {
   media: [
     'מדיה, יוטיוב, טלגרם, אינסטגרם, ספרים והקלטות:',
     '- שיר או זמר: find_songs (מחפש ב-SoundCloud, Audius, Internet Archive, אתרי מוזיקה ויוטיוב).',
-    '- טלגרם עומק + הורדת כמה סרטונים יחד (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם" או "תוריד 10 תמונות מאינסטגרם ו-5 סרטונים מטלגרם"): email_media תומך כעת ב-item_ids (מערך של עד 10 סרטונים!), וגם ב-count (1 עד 10) + source="telegram"|"instagram"|"youtube" + telegram_channel / query! אפשר להפעיל במקביל search_and_email_images (לתמונות) וגם email_media (לכמה סרטונים) באותו שלב — שתי המשימות מצטרפות אוטומטית לתור מייל אחד ומאושרות יחד בהקשה אחת על 1!',
+    '- טלגרם ואינסטגרם עומק + הורדת סרטונים מרובים יחד (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם", "3 רילס מאינסטגרם של נועה קירל", או "10 תמונות מאינסטגרם ו-5 סרטונים מטלגרם"): email_media תומך ב-item_ids (עד 10 סרטונים!), וגם ב-count (1 עד 10) + source="telegram"|"instagram"|"youtube" + telegram_channel / instagram_handle / query! בכל שליחה מטלגרם או מאינסטגרם מצורף אוטומטית בגוף המייל גם הטקסט המלא של הפוסט שבו פורסם כל סרטון כדי להבין את ההקשר. אפשר להפעיל במקביל search_and_email_images וגם email_media באותו שלב — שתי המשימות מאושרות יחד בהקשה אחת על 1!',
     '- לסריקת רשימת פוסטים/סרטונים בטלגרם או אינסטגרם לפני בחירה: search_global_media עם source="telegram" או source="instagram" (זכור: שמות משתמש באינסטגרם ובטלגרם הם תמיד באנגלית — הכלים מזהים אוטומטית מהשם בעברית!).',
     '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי): find_and_email_document.',
     '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד אחד או כמה סרטונים למייל (email_media עם item_id או item_ids).',
@@ -3915,6 +3916,9 @@ async function runSearchGlobalMedia(args, s, deadline) {
         type: p.type === 'video' ? 'video' : (p.type === 'audio' ? 'song' : 'telegram_post'),
         title: p.title,
         text: p.text,
+        postText: p.postText || p.text || '',
+        postAuthor: `@${tgRes.channel}`,
+        postDateHe: formatDateHe(p.publishedAtMs || 0),
         audioUrl: p.videoUrl || p.audioUrl || '',
         mediaUrl: p.videoUrl || p.audioUrl || '',
         imageUrl: (p.photos && p.photos[0]) || '',
@@ -3943,6 +3947,8 @@ async function runSearchGlobalMedia(args, s, deadline) {
         id: itemIdFor('ig_' + v.code),
         type: 'video',
         title: v.title,
+        postText: v.postText || '',
+        postAuthor: igRes.handle ? `@${igRes.handle}` : '',
         audioUrl: '',
         mediaUrl: '',
         pageUrl: v.url,
@@ -4284,20 +4290,21 @@ const MY_LIBRARY_DECL = {
 
 const EMAIL_MEDIA_DECL = {
   name: 'email_media',
-  description: 'Download and email ONE or MULTIPLE (up to 10!) songs, podcasts, YouTube videos, Instagram Reels, or public Telegram videos (MP4) / audios (MP3) in a single call! Pass item_ids (array) OR count (1-10) + source ("telegram"/"instagram"/"youtube") + telegram_channel/query. Can run alongside search_and_email_images in the same turn (unified confirmation queue!). Direct Telegram MP4s download in parallel in seconds!',
+  description: 'Download and email ONE or MULTIPLE (up to 10!) songs, podcasts, YouTube videos, Instagram Reels/videos, or public Telegram videos (MP4) / audios (MP3) in a single call! Automatically attaches the full original Telegram or Instagram post text/caption in the email body so the user has full context for every video! Pass item_ids (array) OR count (1-10) + source ("telegram"/"instagram"/"youtube") + telegram_channel/instagram_handle/query. Can run alongside search_and_email_images in the same turn (unified confirmation queue!).',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד 5 סרטונים אחרונים מטלגרם ושולח למייל"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד סרטונים מאינסטגרם ומטלגרם יחד עם הפוסטים המקוריים ושולח למייל"' },
       item_id: { type: 'STRING', description: 'Single item_id if emailing 1 item' },
       item_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Array of 2 to 10 item_id values to download and email multiple videos/audios together!' },
-      youtube_url: { type: 'STRING', description: 'Direct media URL (YouTube, Telegram t.me, Instagram reel, SoundCloud, etc.)' },
+      youtube_url: { type: 'STRING', description: 'Direct media URL (YouTube, Telegram t.me, Instagram reel/p, SoundCloud, etc.)' },
       urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional array of direct media URLs (up to 10)' },
-      query: { type: 'STRING', description: 'Song/video/person search query (e.g. "ינון מגל" or "עומר אדם") when item_ids are not yet held' },
+      query: { type: 'STRING', description: 'Song/video/person search query (e.g. "ינון מגל" or "נועה קירל") when item_ids are not yet held' },
       source: { type: 'STRING', description: 'Optional source hint when searching directly: "telegram", "instagram", "youtube", or "all"' },
       telegram_channel: { type: 'STRING', description: 'Optional public Telegram channel username or Hebrew name (e.g. "ינון מגל" -> auto-resolves to @yinonews)' },
+      instagram_handle: { type: 'STRING', description: 'Optional ASCII English Instagram username without @ (e.g. "noakirel", "yinonmagal", "kan_news")' },
       count: { type: 'INTEGER', description: 'Number of videos/audios to download and email: 1 to 10 (default 1, set 5 if caller asked for 5 videos!)' },
-      media_type: { type: 'STRING', description: '"video" (MP4) or "audio" (MP3, default unless caller asked for videos/סרטונים)' },
+      media_type: { type: 'STRING', description: '"video" (MP4) or "audio" (MP3, default unless caller asked for videos/סרטונים/רילס)' },
       quality: { type: 'STRING', description: 'For video: "360p", "480p" (default), "720p", or "1080p"' },
       bundle_as_zip: { type: 'BOOLEAN', description: 'If true, wrap downloaded files into a .zip archive before emailing' },
       recipient_email: { type: 'STRING', description: 'Only if explicitly requested' }
@@ -5200,12 +5207,108 @@ async function downloadDirectMediaFast(url, maxBytes = 18 * 1024 * 1024, timeout
   }
 }
 
+// בניית בלוק הקשרים ופוסטים מקוריים (טלגרם / אינסטגרם / יוטיוב) להצגה ברורה בגוף המייל המעוצב
+function buildMediaPostContextMarkdown(entries = []) {
+  const list = Array.isArray(entries) ? entries : [entries];
+  const blocks = [];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i] || {};
+    const fname = e.filename || '';
+    const title = e.title || fname || `קובץ ${i + 1}`;
+    const src = e.source || '';
+    const author = e.postAuthor || '';
+    const dateStr = e.postDateHe || '';
+    const pageUrl = e.pageUrl || '';
+    const rawPost = String(e.postText || e.text || '').trim();
+    const header = list.length > 1 ? `### ${i + 1}. ${fname || title}` : `### ${title}`;
+    const metaParts = [
+      src ? `**מקור:** ${src}` : '',
+      author && (!src || !src.includes(author)) ? `**חשבון:** ${author}` : '',
+      dateStr ? `**תאריך:** ${dateStr}` : ''
+    ].filter(Boolean);
+    const lines = [header];
+    if (metaParts.length) lines.push(metaParts.join(' | '));
+    if (rawPost) {
+      const quoted = rawPost.split(/\r?\n/).map(l => `> ${l.trim()}`).join('\n');
+      lines.push(`**הפוסט המקורי (להבנת ההקשר):**\n${quoted}`);
+    }
+    if (pageUrl && /^https?:\/\//i.test(pageUrl)) {
+      lines.push(`- **קישור לפוסט המקורי:** ${pageUrl}`);
+    }
+    blocks.push(lines.join('\n'));
+  }
+  return blocks.join('\n\n---\n\n');
+}
+
+function formatUploadDateCompact(yyyymmdd) {
+  const s = String(yyyymmdd || '').trim();
+  if (/^\d{8}$/.test(s)) return `${s.slice(6, 8)}.${s.slice(4, 6)}.${s.slice(0, 4)}`;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const ms = Date.parse(s);
+    if (ms) return formatDateHe(ms);
+  }
+  return '';
+}
+
+// פענוח והורדה מהירה של וידאו/Reel מאינסטגרם (MP4 ישיר + טקסט הפוסט המלא!)
+async function resolveAndFetchInstagramVideoFast(item, quality = '480', maxDirectBytes = 18 * 1024 * 1024) {
+  const targetUrl = String((item && (item.pageUrl || item.youtubeUrl)) || '').trim();
+  if (!/instagram\.com\//i.test(targetUrl)) return null;
+
+  let resolved = null;
+  if (process.env.FON_DOWNLOADER_URL) {
+    try {
+      resolved = await resolveViaFonDownloader(targetUrl, { mode: 'video', quality, timeoutMs: 28000 });
+    } catch (e) {
+      resolved = null;
+    }
+  }
+
+  // השלמת כיתוב הפוסט המקורי (description) ובעל החשבון — מה-downloader או מ-embed/og:description כגיבוי
+  let postText = String((resolved && resolved.description) || item.postText || '').trim();
+  let author = String((resolved && resolved.uploader) || item.postAuthor || '').trim();
+  let dateHe = (resolved && resolved.uploadDate) ? formatUploadDateCompact(resolved.uploadDate) : (item.postDateHe || '');
+  let streamUrl = (resolved && resolved.streamUrl) || '';
+
+  if (!postText || !streamUrl) {
+    const meta = await extractInstagramPostMeta(targetUrl, 8500).catch(() => null);
+    if (meta) {
+      if (!postText && meta.postText) postText = meta.postText;
+      if (!author && meta.author) author = meta.author;
+      if (!streamUrl && meta.videoUrl) streamUrl = meta.videoUrl;
+    }
+  }
+
+  if (postText) item.postText = postText;
+  if (author) {
+    item.postAuthor = author.startsWith('@') ? author : `@${author}`;
+    if (!item.source || item.source === 'Instagram') item.source = `Instagram ${item.postAuthor}`;
+  }
+  if (dateHe) item.postDateHe = dateHe;
+  if (resolved && resolved.title && (!item.title || /^סרטון אינסטגרם/.test(item.title))) {
+    item.title = clip(resolved.title, 90);
+  }
+  if (postText && /^Video by |^סרטון אינסטגרם/i.test(item.title || '')) {
+    const firstLine = postText.split(/\r?\n/)[0].trim();
+    if (firstLine.length >= 6) item.title = clip(firstLine, 90);
+  }
+
+  if (!streamUrl) return { noVideo: true };
+  const dl = await downloadDirectMediaFast(streamUrl, maxDirectBytes, 32000);
+  if (dl && dl.tooLarge) return { tooLarge: true, bytes: dl.bytes };
+  if (dl && dl.buffer) return { ...dl, postText: item.postText, postAuthor: item.postAuthor, postDateHe: item.postDateHe };
+  return null;
+}
+
 async function resolveMediaItemsList(args, sOrTurn, deadline) {
   const count = Math.min(10, Math.max(1, parseInt(args.count, 10) || 1));
   const srcHint = String(args.source || '').toLowerCase();
   const tgChannel = String(args.telegram_channel || '').trim();
+  const igHandle = String(args.instagram_handle || '').trim();
   const query = String(args.query || '').trim();
-  const mediaType = /video|mp4|וידאו|סרטון|קליפ/i.test(String(args.media_type || query || '')) ? 'video' : 'audio';
+  const mediaType = /video|mp4|וידאו|סרטון|סרטונים|קליפ|ריל|reel/i.test(String(args.media_type || query || '')) || srcHint === 'instagram' || Boolean(igHandle)
+    ? 'video'
+    : 'audio';
   const webFn = q => quickWebSearchText(q, Math.min(deadline, Date.now() + 14000));
 
   const resolved = [];
@@ -5233,20 +5336,21 @@ async function resolveMediaItemsList(args, sOrTurn, deadline) {
   ].map(x => String(x || '').trim()).filter(u => /^https?:\/\//i.test(u));
   for (const u of rawUrls.slice(0, 10)) {
     const isTg = /(?:t\.me|telegram\.me)\//i.test(u);
+    const isIg = /instagram\.com\//i.test(u);
     if (isTg) {
       const tgHit = await extractTelegramPostMedia(u).catch(() => null);
       if (tgHit) { pushItem(tgHit); continue; }
     }
-    const vid = (/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(u) || [])[1] || crypto.randomBytes(4).toString('hex');
+    const vid = (/(?:v=|\/shorts\/|\/live\/|youtu\.be\/|\/(?:reel|reels|p|tv)\/)([a-zA-Z0-9_-]{6,22})/.exec(u) || [])[1] || crypto.randomBytes(4).toString('hex');
     pushItem({
-      id: `url_${vid}`,
-      type: isTg ? 'video' : 'youtube',
-      title: clip(args.title, 90) || (isTg ? 'מדיה מטלגרם' : (/instagram\.com/i.test(u) ? 'סרטון אינסטגרם' : 'סרטון מיוטיוב')),
+      id: `${isIg ? 'ig' : (isTg ? 'tg' : 'url')}_${vid}`,
+      type: (isTg || isIg) ? 'video' : 'youtube',
+      title: clip(args.title, 90) || (isTg ? 'מדיה מטלגרם' : (isIg ? 'סרטון אינסטגרם' : 'סרטון מיוטיוב')),
       youtubeUrl: u,
       pageUrl: u,
       audioUrl: /\.mp4(\?|$)/i.test(u) ? u : '',
       mediaUrl: /\.mp4(\?|$)/i.test(u) ? u : '',
-      source: isTg ? 'Telegram' : (/instagram\.com/i.test(u) ? 'Instagram' : 'YouTube'),
+      source: isTg ? 'Telegram' : (isIg ? 'Instagram' : 'YouTube'),
       downloadAllowed: true
     });
   }
@@ -5265,6 +5369,10 @@ async function resolveMediaItemsList(args, sOrTurn, deadline) {
         id: itemIdFor('tg_' + (p.postSlug || p.title)),
         type: p.type === 'video' ? 'video' : 'song',
         title: p.title,
+        text: p.text || '',
+        postText: p.postText || p.text || '',
+        postAuthor: `@${tgRes.channel}`,
+        postDateHe: formatDateHe(p.publishedAtMs || 0),
         audioUrl: p.videoUrl || p.audioUrl || '',
         mediaUrl: p.videoUrl || p.audioUrl || '',
         pageUrl: p.pageUrl,
@@ -5276,14 +5384,16 @@ async function resolveMediaItemsList(args, sOrTurn, deadline) {
   }
 
   // 4. חיפוש ישיר מאינסטגרם (וידאו / Reels)
-  if (!resolved.length && (srcHint === 'instagram' || /אינסטגרם|instagram|רילס/i.test(query))) {
-    const cleanIgQ = query.replace(/(?:תוריד|תמשוך|שלח|לי|סרטונים|סרטון|וידאו|רילס|מאינסטגרם|באינסטגרם|אינסטגרם|למייל|\b\d+\b)/gi, ' ').replace(/\s+/g, ' ').trim() || query;
-    const igRes = await searchInstagramVideos({ query: cleanIgQ, limit: count, webSearchFn: webFn }).catch(() => ({ items: [] }));
-    for (const v of (igRes.items || []).slice(0, count)) {
+  if (!resolved.length && (srcHint === 'instagram' || igHandle || /אינסטגרם|instagram|רילס|ריל/i.test(query))) {
+    const cleanIgQ = query.replace(/(?:תוריד|תמשוך|משוך|שלח|לי|סרטונים|סרטון|וידאו|רילס|ריל|אחרונים|האחרונים|מאינסטגרם|באינסטגרם|אינסטגרם|למייל|\b\d+\b)/gi, ' ').replace(/\s+/g, ' ').trim() || igHandle || query;
+    const igRes = await searchInstagramVideos({ query: cleanIgQ, instagramHandle: igHandle, limit: Math.max(count, 3), webSearchFn: webFn }).catch(() => ({ items: [] }));
+    for (const v of (igRes.items || []).slice(0, Math.min(10, Math.max(count + 2, count)))) {
       pushItem({
         id: itemIdFor('ig_' + v.code),
         type: 'video',
         title: v.title,
+        postText: v.postText || '',
+        postAuthor: igRes.handle ? `@${igRes.handle}` : '',
         audioUrl: '',
         mediaUrl: '',
         pageUrl: v.url,
@@ -5330,7 +5440,9 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   const session = (sOrTurn && sOrTurn.session) || sOrTurn;
   const job = (sOrTurn && sOrTurn.job) || (session && session.job);
   const query = String(args.query || '').trim();
-  const mediaType = /video|mp4|וידאו|סרטון|קליפ/i.test(String(args.media_type || '')) ? 'video' : 'audio';
+  const desiredCount = Math.min(10, Math.max(1, parseInt(args.count, 10) || (Array.isArray(args.item_ids) ? args.item_ids.length : (Array.isArray(args.urls) ? args.urls.length : 1))));
+  const isIgReq = String(args.source || '').toLowerCase() === 'instagram' || Boolean(args.instagram_handle) || /instagram\.com/i.test(String(args.youtube_url || query || ''));
+  const mediaType = (/video|mp4|וידאו|סרטון|סרטונים|קליפ|ריל|reel/i.test(String(args.media_type || '')) || isIgReq) ? 'video' : 'audio';
   const qDigits = String(args.quality || '').replace(/\D/g, '');
   const quality = ['360', '480', '720', '1080'].includes(qDigits) ? qDigits : '480';
   const bundleAsZip = !!args.bundle_as_zip;
@@ -5338,11 +5450,13 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   const resolvedList = await resolveMediaItemsList(args, sOrTurn, deadline);
   if (!resolvedList.length) return { error: 'הפריט או הסרטונים לא נמצאו, ולכן דבר לא נשלח' };
 
-  // ==== מסלול אצווה מרובת-פריטים (2 עד 10 סרטונים/קבצי שמע במכה אחת!) ====
+  // ==== מסלול אצווה מרובת-פריטים (2 עד 10 סרטונים/קבצי שמע במכה אחת — טלגרם, אינסטגרם, יוטיוב!) ====
   if (resolvedList.length > 1) {
-    const batchLabel = `${resolvedList.length} ${mediaType === 'video' ? 'סרטונים' : 'קבצי שמע'}${resolvedList[0].source ? ` (${resolvedList[0].source})` : ''}`;
+    const capCount = Math.min(desiredCount, resolvedList.length);
+    const batchLabel = `${capCount} ${mediaType === 'video' ? 'סרטונים' : 'קבצי שמע'}${resolvedList[0].source ? ` (${resolvedList[0].source})` : ''}`;
     const recip = await resolveOrConfirmEmailRecipient(sOrTurn, args.recipient_email, {
       item_ids: resolvedList.map(x => x.id),
+      count: capCount,
       title: batchLabel,
       media_type: mediaType,
       quality,
@@ -5355,14 +5469,17 @@ async function runEmailMedia(args, sOrTurn, deadline) {
       job.noTimeLimit = true;
       job.budgetMs = Math.max(job.budgetMs || BUDGET, 90 * 60 * 1000);
     }
-    pushJobProgress(job, sOrTurn, `מוריד כעת ${batchLabel} לשליחה למייל`, { force: true, kind: 'phase' });
+    pushJobProgress(job, sOrTurn, `מוריד כעת ${batchLabel} יחד עם הפוסטים המקוריים לשליחה למייל`, { force: true, kind: 'phase' });
 
     const directCandidates = [];
+    const instagramCandidates = [];
     const downloaderCandidates = [];
     for (const it of resolvedList) {
       const directU = String(it.mediaUrl || it.audioUrl || '').trim();
       const isDirectCdn = /^https?:\/\/cdn\d*\.telesco\.pe\//i.test(directU) || /\.(?:mp4|mp3|m4a|ogg)(\?|$)/i.test(directU);
+      const isIgItem = /instagram\.com\//i.test(String(it.pageUrl || it.youtubeUrl || ''));
       if (isDirectCdn) directCandidates.push({ it, directU });
+      else if (isIgItem) instagramCandidates.push(it);
       else downloaderCandidates.push(it);
     }
 
@@ -5372,35 +5489,60 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     let totalSent = 0;
     let totalMessages = 0;
     let failedCount = 0;
-
-    // 1. הורדה ישירה מהירה במקביל (עד 4 בו-זמנית) לכל סרטוני הטלגרם הישירים!
     const maxDirectBytes = Math.min(18 * 1024 * 1024, Math.max(10 * 1024 * 1024, MAIL_MAX_BYTES - 2 * 1024 * 1024));
-    for (let i = 0; i < directCandidates.length; i += 4) {
+
+    const addReadyFile = (it, dl) => {
+      const base = safeFileName(it.title || `video_${readyFiles.length + 1}`).slice(0, 62);
+      let fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}.${dl.ext}`;
+      while (usedNames.has(fname.toLowerCase())) fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}_${crypto.randomBytes(2).toString('hex')}.${dl.ext}`;
+      usedNames.add(fname.toLowerCase());
+      const sf = registerSessionFile(sOrTurn, {
+        filename: fname,
+        kind: dl.isVideo ? 'video' : 'audio',
+        mimeType: dl.mimeType,
+        buffer: dl.buffer,
+        sourceUrl: it.pageUrl || it.mediaUrl,
+        itemId: it.id,
+        title: it.title
+      });
+      if (sf) sfIds.push(sf.id);
+      readyFiles.push({
+        filename: fname,
+        buffer: dl.buffer,
+        base64: dl.buffer.toString('base64'),
+        mimeType: dl.mimeType,
+        title: it.title,
+        source: it.source || '',
+        postText: it.postText || it.text || '',
+        postAuthor: it.postAuthor || '',
+        postDateHe: it.postDateHe || '',
+        pageUrl: it.pageUrl || it.youtubeUrl || ''
+      });
+    };
+
+    // 1. הורדה ישירה מהירה במקביל (עד 4 בו-זמנית) לסרטוני טלגרם ישירים
+    for (let i = 0; i < directCandidates.length && readyFiles.length < capCount; i += 4) {
       const slice = directCandidates.slice(i, i + 4);
       const resArr = await Promise.all(slice.map(x => downloadDirectMediaFast(x.directU, maxDirectBytes, 28000)));
-      for (let j = 0; j < slice.length; j++) {
+      for (let j = 0; j < slice.length && readyFiles.length < capCount; j++) {
         const { it } = slice[j];
         const dl = resArr[j];
-        if (dl && dl.buffer) {
-          const base = safeFileName(it.title || `video_${i + j + 1}`).slice(0, 62);
-          let fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}.${dl.ext}`;
-          while (usedNames.has(fname.toLowerCase())) fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}_${crypto.randomBytes(2).toString('hex')}.${dl.ext}`;
-          usedNames.add(fname.toLowerCase());
-          const sf = registerSessionFile(sOrTurn, {
-            filename: fname,
-            kind: dl.isVideo ? 'video' : 'audio',
-            mimeType: dl.mimeType,
-            buffer: dl.buffer,
-            sourceUrl: it.pageUrl || it.mediaUrl,
-            itemId: it.id,
-            title: it.title
-          });
-          if (sf) sfIds.push(sf.id);
-          readyFiles.push({ filename: fname, buffer: dl.buffer, base64: dl.buffer.toString('base64'), mimeType: dl.mimeType, title: it.title });
-        } else {
-          // קובץ גדול מ-18MB או שנכשל ישירות -> מועבר ל-fon-downloader שיפצל אותו נקי!
-          downloaderCandidates.push(it);
-        }
+        if (dl && dl.buffer) addReadyFile(it, dl);
+        else downloaderCandidates.push(it);
+      }
+    }
+
+    // 2. הורדה מהירה של סרטוני אינסטגרם Reels (עד 2 במקביל דרך fon-downloader /resolve -> MP4 ישיר + הפוסט המלא!)
+    for (let i = 0; i < instagramCandidates.length && readyFiles.length < capCount; i += 2) {
+      const slice = instagramCandidates.slice(i, i + 2);
+      const resArr = await Promise.all(slice.map(it => resolveAndFetchInstagramVideoFast(it, quality, maxDirectBytes)));
+      for (let j = 0; j < slice.length && readyFiles.length < capCount; j++) {
+        const it = slice[j];
+        const dl = resArr[j];
+        if (dl && dl.buffer) addReadyFile(it, dl);
+        else if (dl && dl.tooLarge) downloaderCandidates.push(it);
+        else if (!dl || !dl.noVideo) downloaderCandidates.push(it);
+        else failedCount++; // פוסט תמונה ללא וידאו -> מדלגים לריל הבא!
       }
     }
 
@@ -5412,21 +5554,22 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         registerSessionFile(sOrTurn, { filename: zName, kind: 'zip', mimeType: 'application/zip', buffer: zipBuf, title: zName });
         mailFiles = [{ filename: zName, base64: zipBuf.toString('base64'), mimeType: 'application/zip' }];
       }
-      const listBullets = readyFiles.map((f, idx) => `${idx + 1}. **${f.title || f.filename}**`).join('\n');
+      const contextMd = buildMediaPostContextMarkdown(readyFiles);
       const mailRes = await sendViaGasEmail({
         to: recip.to,
-        subject: `${batchLabel} (${readyFiles.length} קבצים)`,
-        body: `שלום,\nמצורפים **${readyFiles.length} קבצים** שהורדו עבורך:\n\n${listBullets}`,
+        subject: `${batchLabel} (${readyFiles.length} קבצים + פוסטים מקוריים)`,
+        body: `שלום,\nמצורפים **${readyFiles.length} קבצים** שהורדו עבורך יחד עם הפוסטים המקוריים להבנת ההקשר:\n\n${contextMd}`,
+        badgeText: `${readyFiles.length} קבצי מדיה + הקשרים`,
         files: mailFiles
       }, Date.now() + 240000);
       totalSent += readyFiles.length;
       totalMessages += (mailRes && mailRes.messages) || 1;
     }
 
-    // 2. פריטים שדורשים fon-downloader (יוטיוב / אינסטגרם Reels / סרטונים מעל 18MB)
-    for (let k = 0; k < downloaderCandidates.length; k++) {
+    // 3. פריטים שדורשים fon-downloader /jobs (יוטיוב / סרטונים מעל 18MB)
+    for (let k = 0; k < downloaderCandidates.length && totalSent < capCount; k++) {
       const it = downloaderCandidates[k];
-      pushJobProgress(job, sOrTurn, `מוריד ושולח קובץ ${totalSent + 1} מתוך ${resolvedList.length}: ${clip(it.title, 40)}`, { force: true, kind: 'phase' });
+      pushJobProgress(job, sOrTurn, `מוריד ושולח קובץ ${totalSent + 1} מתוך ${capCount}: ${clip(it.title, 40)}`, { force: true, kind: 'phase' });
       try {
         const oneRes = await runEmailMedia({
           item_id: it.id,
@@ -5448,20 +5591,20 @@ async function runEmailMedia(args, sOrTurn, deadline) {
       }
     }
 
-    if (!totalSent) return { error: `לא הצלחתי להוריד אף אחד מ-${resolvedList.length} הפריטים המבוקשים` };
+    if (!totalSent) return { error: `לא הצלחתי להוריד אף אחד מ-${capCount} הסרטונים המבוקשים` };
     return {
       status: 'sent',
       sent_to: recip.to,
       title: batchLabel,
       sent_count: totalSent,
-      total_requested: resolvedList.length,
+      total_requested: capCount,
       failed_count: failedCount,
       parts_count: totalMessages,
       session_file_ids: sfIds
     };
   }
 
-  // ==== מסלול פריט יחיד (כולל קיצור דרך מהיר לסרטון טלגרם ישיר!) ====
+  // ==== מסלול פריט יחיד (כולל קיצור דרך מהיר לטלגרם ולאינסטגרם + צירוף הפוסט המלא!) ====
   let item = resolvedList[0];
   const ytUrl = item.youtubeUrl
     || (/(?:youtube\.com|youtu\.be|dailymotion\.com|t\.me\/|instagram\.com\/|vimeo\.com)/i.test(item.pageUrl || '') ? item.pageUrl : '')
@@ -5490,10 +5633,43 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   });
   if (recip.status !== 'ok') return recip;
 
-  // קיצור דרך מהיר לסרטון טלגרם ישיר (cdn*.telesco.pe/...mp4) תוך ~1-2 שניות!
+  const maxDirectBytes = Math.min(18 * 1024 * 1024, Math.max(10 * 1024 * 1024, MAIL_MAX_BYTES - 2 * 1024 * 1024));
+
+  // קיצור דרך מהיר לסרטון אינסטגרם Reel ישיר (MP4 + טקסט הפוסט המלא!)
+  if (/instagram\.com\//i.test(link) && mediaType === 'video') {
+    pushJobProgress(job, sOrTurn, 'מוריד את הסרטון מאינסטגרם יחד עם הפוסט המקורי', { force: true, kind: 'phase' });
+    const igDl = await resolveAndFetchInstagramVideoFast(item, quality, maxDirectBytes);
+    if (igDl && igDl.buffer) {
+      const fn = `${safeFileName(item.title || 'instagram_reel')}.${igDl.ext}`;
+      const sf = registerSessionFile(sOrTurn, {
+        filename: fn, kind: 'video', mimeType: igDl.mimeType, buffer: igDl.buffer,
+        sourceUrl: item.pageUrl || link, itemId: item.id, title: item.title
+      });
+      let mailFiles = [{ filename: fn, base64: igDl.buffer.toString('base64'), mimeType: igDl.mimeType }];
+      if (bundleAsZip) {
+        const zName = fn.replace(/\.mp4$/i, '') + '.zip';
+        const zBuf = createZipBuffer([{ name: fn, data: igDl.buffer }]);
+        mailFiles = [{ filename: zName, base64: zBuf.toString('base64'), mimeType: 'application/zip' }];
+      }
+      const ctxMd = buildMediaPostContextMarkdown([{
+        filename: fn, title: item.title || fn, source: item.source || 'Instagram',
+        postText: item.postText || '', postAuthor: item.postAuthor || '', postDateHe: item.postDateHe || '',
+        pageUrl: item.pageUrl || link
+      }]);
+      await sendViaGasEmail({
+        to: recip.to,
+        subject: clip(item.title || fn, 160),
+        body: `שלום,\nמצורף הסרטון מאינסטגרם יחד עם הפוסט המקורי להבנת ההקשר:\n\n${ctxMd}`,
+        badgeText: 'סרטון אינסטגרם + פוסט מקורי',
+        files: mailFiles
+      }, Date.now() + 180000);
+      return { status: 'sent', sent_to: recip.to, title: item.title, parts_count: 1, session_file_ids: sf ? [sf.id] : [] };
+    }
+  }
+
+  // קיצור דרך מהיר לסרטון טלגרם ישיר (cdn*.telesco.pe/...mp4) תוך ~1-2 שניות + הפוסט המקורי!
   const directTgUrl = String(item.mediaUrl || item.audioUrl || '').trim();
   if (/^https?:\/\/cdn\d*\.telesco\.pe\//i.test(directTgUrl) && mediaType === 'video') {
-    const maxDirectBytes = Math.min(18 * 1024 * 1024, Math.max(10 * 1024 * 1024, MAIL_MAX_BYTES - 2 * 1024 * 1024));
     const dl = await downloadDirectMediaFast(directTgUrl, maxDirectBytes, 28000);
     if (dl && dl.buffer) {
       const fn = `${safeFileName(item.title || 'telegram_video')}.${dl.ext}`;
@@ -5507,10 +5683,16 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         const zBuf = createZipBuffer([{ name: fn, data: dl.buffer }]);
         mailFiles = [{ filename: zName, base64: zBuf.toString('base64'), mimeType: 'application/zip' }];
       }
+      const ctxMd = buildMediaPostContextMarkdown([{
+        filename: fn, title: item.title || fn, source: item.source || 'Telegram',
+        postText: item.postText || item.text || '', postAuthor: item.postAuthor || '', postDateHe: item.postDateHe || '',
+        pageUrl: item.pageUrl || directTgUrl
+      }]);
       await sendViaGasEmail({
         to: recip.to,
         subject: clip(item.title || fn, 160),
-        body: `שלום,\nמצורף הסרטון מטלגרם: **${item.title || fn}** (${item.source || 'Telegram'}).`,
+        body: `שלום,\nמצורף הסרטון מטלגרם יחד עם הפוסט המקורי להבנת ההקשר:\n\n${ctxMd}`,
+        badgeText: 'סרטון טלגרם + פוסט מקורי',
         files: mailFiles
       }, Date.now() + 180000);
       return { status: 'sent', sent_to: recip.to, title: item.title, parts_count: 1, session_file_ids: sf ? [sf.id] : [] };
@@ -5532,10 +5714,15 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         const zBuf = createZipBuffer([{ name: sendFile.filename, data: cachedBuf }]);
         sendFile = { filename: zName, base64: zBuf.toString('base64'), mimeType: 'application/zip' };
       }
+      const ctxMd = buildMediaPostContextMarkdown([{
+        filename: cachedSf.filename, title: item.title || cachedSf.filename, source: item.source || '',
+        postText: item.postText || item.text || '', postAuthor: item.postAuthor || '', postDateHe: item.postDateHe || '',
+        pageUrl: item.pageUrl || link
+      }]);
       await sendViaGasEmail({
         to: recip.to,
         subject: clip(item.title || cachedSf.filename, 160),
-        body: `מצורף הקובץ **${item.title || cachedSf.filename}** (נשלח ישירות מהקבצים שכבר הורדו בשיחה זו).`,
+        body: `מצורף הקובץ **${item.title || cachedSf.filename}** (נשלח ישירות מהקבצים שכבר הורדו בשיחה זו).\n\n${ctxMd}`,
         files: [sendFile]
       }, Date.now() + 180000);
       return { status: 'sent', sent_to: recip.to, title: item.title, reused_session_file: cachedSf.id, parts_count: 1 };
@@ -5547,7 +5734,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     job.budgetMs = Math.max(job.budgetMs || BUDGET, 90 * 60 * 1000);
   }
 
-  // מסלול ייעודי ליוטיוב / טלגרם / Dailymotion / PeerTube / וידאו דרך שירות fon-downloader
+  // מסלול ייעודי ליוטיוב / אינסטגרם כבד / טלגרם כבד / Dailymotion / PeerTube / וידאו דרך שירות fon-downloader
   const sourceUrl = ytUrl || (mediaType === 'video' ? (item.audioUrl || link) : '');
   const isYtSource = Boolean(ytUrl && /youtube\.com|youtu\.be/i.test(ytUrl));
   let bypassedYtToAlt = false;
@@ -5597,6 +5784,11 @@ async function runEmailMedia(args, sOrTurn, deadline) {
         const parts = Array.isArray(status.parts) ? status.parts : [];
         if (!parts.length) throw new Error('לא התקבלו קבצים מהורדת המדיה');
         if (isYtSource && !status.fallbackSource) markYoutubeDownloadUsed(ytUrl);
+        if (!item.postText && /instagram\.com\//i.test(sourceUrl)) {
+          const igMeta = await extractInstagramPostMeta(sourceUrl, 7000).catch(() => null);
+          if (igMeta && igMeta.postText) item.postText = igMeta.postText;
+          if (igMeta && igMeta.author && !item.postAuthor) item.postAuthor = igMeta.author;
+        }
         const finalTitle = clip(status.title || item.title || 'קובץ מדיה', 90);
         const totalParts = parts.length;
         let sentCount = 0;
@@ -5637,12 +5829,19 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           }
 
           const subj = totalParts > 1 ? `${finalTitle} (חלק ${i + 1} מתוך ${totalParts})` : finalTitle;
+          const postCtx = (i === 0 && (item.postText || item.text))
+            ? `\n\n${buildMediaPostContextMarkdown([{
+              filename: p.filename, title: finalTitle, source: status.fallbackSource || item.source || '',
+              postText: item.postText || item.text || '', postAuthor: item.postAuthor || '', postDateHe: item.postDateHe || '',
+              pageUrl: item.pageUrl || link
+            }])}`
+            : '';
           const bodyLines = [
             `מצורף הקובץ **${finalTitle}**${totalParts > 1 ? ` — חלק **${i + 1}** מתוך **${totalParts}**` : ''}.`,
             `- סוג ואיכות: ${mediaType === 'video' ? `וידאו MP4 (${quality}p)` : 'שמע MP3 (128kbps)'}`,
             `- מקור: ${status.fallbackSource || item.source || 'YouTube'}`,
             link ? `- קישור מקורי: ${link}` : ''
-          ].filter(Boolean).join('\n');
+          ].filter(Boolean).join('\n') + postCtx;
 
           await sendViaGasEmail({
             to: recip.to,
@@ -6424,13 +6623,135 @@ function cloudVoiceName(voice) {
   return CLOUD_VOICES[cloudCharsThisMonth() < CLOUD_PREMIUM_CHARS ? 'premium' : 'standard'][gender];
 }
 
-// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול (_nahum7_chirp) מחליף אוטומטית את כל ההקלטות לקול השדרני החדש
-const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum7_chirp';
+// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול (_nahum8_chirp_fast_nikud) מחליף אוטומטית את כל ההקלטות לקול השדרני המנוקד והמהיר יותר
+const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum8_chirp_fast_nikud';
 
-const SPEAKING_RATE = { slow: 0.85, fast: 1.16 };
+const DEFAULT_SPEAKING_RATE = Number(process.env.CLOUD_TTS_RATE || 1.16) || 1.16;
+const SPEAKING_RATE = { slow: 0.94, normal: DEFAULT_SPEAKING_RATE, fast: 1.32 };
+
+// ניקוד מלא ומדויק לכל משפטי המערכת הקבועים (כדי ש-Chirp3-HD יהגה כל הברה בצורה מושלמת!)
+const NIKUD_PHRASE_MAP = [
+  [
+    'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לתחזית מזג האוויר 6, לקיצורים ותדריך בוקר 8, להיסטוריה 9, לנגן ההשמעות השמורות 0, ולתפריט הראשי של הקו הקש כוכבית סולמית',
+    'לְהַקְלָטַת בַּקָּשָׁה הַקֵּשׁ אַחַת, לְהַקְלָדָה שְׁתַּיִם, לַחֲדָשׁוֹת חָמֵשׁ, לְתַחֲזִית מֶזֶג הָאֲוִיר שֵׁשׁ, לְקִצּוּרִים וְתַדְרִיךְ בֹּקֶר שְׁמוֹנֶה, לְהִיסְטוֹרְיָה תֵּשַׁע, לְנַגָּן הַהַשְׁמָעוֹת הַשְּׁמוּרוֹת אֶפֶס, וְלַתַּפְרִיט הָרָאשִׁי שֶׁל הַקַּו הַקֵּשׁ כּוֹכָבִית סוּלָמִית'
+  ],
+  [
+    'להקלטה הקש 1, להקלדה 2, לחדשות 5, לתחזית 6, לקיצורים ושגרות 8, לנגן השמורות 0',
+    'לְהַקְלָטָה הַקֵּשׁ אַחַת, לְהַקְלָדָה שְׁתַּיִם, לַחֲדָשׁוֹת חָמֵשׁ, לְתַחֲזִית שֵׁשׁ, לְקִצּוּרִים וְשִׁגְרוֹת שְׁמוֹנֶה, לְנַגָּן הַשְּׁמוּרוֹת אֶפֶס'
+  ],
+  [
+    'הקלד את הבקשה. מקש 1 מפריד בין אותיות באותו מקש, 11 ומעלה לסימנים, פעמיים כוכבית למספרים, ובסיום הקש סולמית',
+    'הַקְלֵד אֶת הַבַּקָּשָׁה. מַקָּשׁ אַחַת מַפְרִיד בֵּין אוֹתִיּוֹת בְּאוֹתוֹ מַקָּשׁ, אַחַת עֶשְׂרֵה וָמַעְלָה לְסִימָנִים, פַּעֲמַיִם כּוֹכָבִית לְמִסְפָּרִים, וּבְסִיּוּם הַקֵּשׁ סוּלָמִית'
+  ],
+  [
+    'המשימה ארוכה ועדיין בעיבוד. להמשך המתנה אל תקיש כלום, או הקש 2 להעברה לרקע עם צנתוק בסיום והמשך שיחה',
+    'הַמְּשִׂימָה אֲרֻכָּה וַעֲדַיִן בְּעִבּוּד. לְהֶמְשֵׁךְ הַמְתָּנָה אַל תַּקִּישׁ כְּלוּם, אוֹ הַקֵּשׁ שְׁתַּיִם לְהַעֲבָרָה לָרֶקַע עִם צִנְתּוּק בְּסִיּוּם וְהֶמְשֵׁךְ שִׂיחָה'
+  ],
+  [
+    'העברתי את הפעולה לביצוע ברקע ואשלח לך צנתוק בסיום. אפשר להמשיך לשוחח כרגיל',
+    'הֶעֱבַרְתִּי אֶת הַפְּעֻלָּה לְבִצּוּעַ בָּרֶקַע וְאֶשְׁלַח לְךָ צִנְתּוּק בְּסִיּוּם. אֶפְשָׁר לְהַמְשִׁיךְ לְשׂוֹחֵחַ כָּרָגִיל'
+  ],
+  [
+    'חזרת מההשמעה. להמשך ההאזנה הקש 3, להקלטה 1, להקלדה 2',
+    'חָזַרְתָּ מֵהַהַשְׁמָעָה. לְהֶמְשֵׁךְ הַהַאֲזָנָה הַקֵּשׁ שָׁלוֹשׁ, לְהַקְלָטָה אַחַת, לְהַקְלָדָה שְׁתַּיִם'
+  ],
+  [
+    'לבקשה נוספת, הקש 1 להקלטה או 2 להקלדה',
+    'לְבַקָּשָׁה נוֹסֶפֶת, הַקֵּשׁ אַחַת לְהַקְלָטָה אוֹ שְׁתַּיִם לְהַקְלָדָה'
+  ],
+  ['לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0', 'לְאִשּׁוּר וּשְׁלִיחָה הַקֵּשׁ אַחַת, לְהַחְלָפַת כְּתוֹבֶת הַקֵּשׁ שְׁתַּיִם, לְבִטּוּל הַקֵּשׁ אֶפֶס'],
+  ['לאישור ושליחה הקש 1, להקלטה חוזרת של הכתובת 2, לביטול 0', 'לְאִשּׁוּר וּשְׁלִיחָה הַקֵּשׁ אַחַת, לְהַקְלָטָה חוֹזֶרֶת שֶׁל הַכְּתוֹבֶת שְׁתַּיִם, לְבִטּוּל אֶפֶס'],
+  ['לא שמעתי טוב, דבר שוב', 'לֹא שָׁמַעְתִּי טוֹב, דַּבֵּר שׁוּב'],
+  ['תקלה קטנה, ננסה עוד פעם', 'תַּקָּלָה קְטַנָּה, נְנַסֶּה עוֹד פַּעַם'],
+  ['שלום, כאן נחום.', 'שָׁלוֹם, כָּאן נַחוּם.'],
+  ['שלום, כאן נחום', 'שָׁלוֹם, כָּאן נַחוּם'],
+  ['דבר אחרי הצליל', 'דַּבֵּר אַחֲרֵי הַצְּלִיל'],
+  ['רגע אחד', 'רֶגַע אֶחָד'],
+  ['עוד רגע', 'עוֹד רֶגַע'],
+  ['כבר איתך', 'כְּבָר אִתְּךָ'],
+  ['רק שנייה', 'רַק שְׁנִיָּה'],
+  ['כמעט מוכן', 'כִּמְעַט מוּכָן'],
+  ['מיד חוזר', 'מִיָּד חוֹזֵר'],
+  ['עוד שנייה', 'עוֹד שְׁנִיָּה']
+];
+
+// מילון ניקוד אוטומטי למילים שכיחות ש-TTS נוטה לפספס בהן תנועות גם בתשובות דינמיות
+const HEBREW_TTS_NIKUD_WORDS = [
+  ['נחום', 'נַחוּם'],
+  ['הקש', 'הַקֵּשׁ'],
+  ['הקישו', 'הַקִּישׁוּ'],
+  ['מקש', 'מַקָּשׁ'],
+  ['שלוחה', 'שְׁלוּחָה'],
+  ['שלוחת', 'שְׁלוּחַת'],
+  ['השמעה', 'הַשְׁמָעָה'],
+  ['השמעות', 'הַשְׁמָעוֹת'],
+  ['להשמעה', 'לְהַשְׁמָעָה'],
+  ['ההשמעה', 'הַהַשְׁמָעָה'],
+  ['ההשמעות', 'הַהַשְׁמָעוֹת'],
+  ['הקלטה', 'הַקְלָטָה'],
+  ['הקלטת', 'הַקְלָטַת'],
+  ['להקלטה', 'לְהַקְלָטָה'],
+  ['הקלדה', 'הַקְלָדָה'],
+  ['להקלדה', 'לְהַקְלָדָה'],
+  ['לביטול', 'לְבִטּוּל'],
+  ['בוטל', 'בֻּטַּל'],
+  ['בוטלה', 'בֻּטְּלָה'],
+  ['לאישור', 'לְאִשּׁוּר'],
+  ['מאשר', 'מְאַשֵּׁר'],
+  ['שליחה', 'שְׁלִיחָה'],
+  ['לשליחה', 'לִשְׁלִיחָה'],
+  ['נשלח', 'נִשְׁלַח'],
+  ['נשלחו', 'נִשְׁלְחוּ'],
+  ['בהצלחה', 'בְּהַצְלָחָה'],
+  ['חזרה', 'חֲזָרָה'],
+  ['לחזרה', 'לַחֲזָרָה'],
+  ['תחבורה', 'תַּחְבּוּרָה'],
+  ['אוטובוס', 'אוֹטוֹבּוּס'],
+  ['תחנה', 'תַּחֲנָה'],
+  ['תחנת', 'תַּחֲנַת'],
+  ['תפריט', 'תַּפְרִיט'],
+  ['ספרייה', 'סִפְרִיָּה'],
+  ['בספרייה', 'בַּסִּפְרִיָּה'],
+  ['צנתוק', 'צִנְתּוּק'],
+  ['צנתוקים', 'צִנְתּוּקִים'],
+  ['סרטון', 'סִרְטוֹן'],
+  ['סרטונים', 'סִרְטוֹנִים'],
+  ['הסרטון', 'הַסִּרְטוֹן'],
+  ['הסרטונים', 'הַסִּרְטוֹנִים'],
+  ['תמונות', 'תְּמוּנוֹת'],
+  ['טלגרם', 'טֶלֶגְרָם'],
+  ['בטלגרם', 'בְּטֶלֶגְרָם'],
+  ['מטלגרם', 'מִטֶּלֶגְרָם'],
+  ['אינסטגרם', 'אִינְסְטָגְרָם'],
+  ['באינסטגרם', 'בְּאִינְסְטָגְרָם'],
+  ['מאינסטגרם', 'מֵאִינְסְטָגְרָם'],
+  ['יוטיוב', 'יוּטְיוּבּ'],
+  ['מיוטיוב', 'מִיּוּטְיוּבּ'],
+  ['כוכבית', 'כּוֹכָבִית'],
+  ['סולמית', 'סוּלָמִית'],
+  ['כתובת', 'כְּתוֹבֶת'],
+  ['מייל', 'מֵייל'],
+  ['למייל', 'לַמֵּייל'],
+  ['תחזית', 'תַּחֲזִית'],
+  ['חדשות', 'חֲדָשׁוֹת'],
+  ['שידור', 'שִׁדּוּר'],
+  ['קיצורים', 'קִצּוּרִים'],
+  ['שגרות', 'שִׁגְרוֹת'],
+  ['סימניות', 'סִימָנִיּוֹת'],
+  ['תיקייה', 'תִּיקִיָּה'],
+  ['תיקיות', 'תִּיקִיּוֹת'],
+  ['בקשה', 'בַּקָּשָׁה'],
+  ['משימות', 'מְשִׂימוֹת'],
+  ['משימה', 'מְשִׂימָה']
+];
+
+const NIKUD_WORD_REGEXES = HEBREW_TTS_NIKUD_WORDS.map(([plain, nikud]) => ({
+  re: new RegExp(`(?<![\\u0590-\\u05FF\\u0591-\\u05C7])${plain}(?![\\u0590-\\u05FF\\u0591-\\u05C7])`, 'g'),
+  nikud
+}));
 
 function normalizeForTts(str) {
-  return String(str || '')
+  let out = String(str || '')
     .replace(/\b103FM\b/gi, '103 אף אם')
     .replace(/\bFM\b/gi, 'אף אם')
     .replace(/בע["״]מ/g, 'בעמ')
@@ -6438,15 +6759,29 @@ function normalizeForTts(str) {
     .replace(/נתב["״]ג/g, 'נתבג')
     .replace(/גל["״]צ/g, 'גלי צהל')
     .replace(/גלגלצ/g, 'גלגלץ');
+
+  // 1. החלפה מדויקת ומלאה של משפטי המערכת הקבועים בגרסה מנוקדת
+  for (const [plainPhrase, nikudPhrase] of NIKUD_PHRASE_MAP) {
+    if (out.includes(plainPhrase)) out = out.split(plainPhrase).join(nikudPhrase);
+  }
+  // ניקוי נקודה כפולה שנוצרת מ-"שלום, כאן נחום.. "
+  out = out.replace(/\.{2,}/g, '.');
+
+  // 2. ניקוד אוטומטי למילים מועדות לשיבוש גם בטקסטים דינמיים (מבלי לגעת במילים שכבר מנוקדות!)
+  for (const { re, nikud } of NIKUD_WORD_REGEXES) {
+    out = out.replace(re, nikud);
+  }
+  return out;
 }
 
 async function synthCloudPart(part, voiceName, pace, deadline) {
   const isChirp = /Chirp3-HD/i.test(voiceName);
-  // ב-Chirp3-HD אסור לשלוח pitch (מחזיר 400 וגם אין צורך — הקול טבעי ושדרני מובנה!)
+  const rate = SPEAKING_RATE[pace] || DEFAULT_SPEAKING_RATE;
+  // ב-Chirp3-HD אסור לשלוח pitch (מחזיר 400), אבל speakingRate נתמך מלא ומעניק קצב שדרני מהיר וחד!
   const audioConfig = {
     audioEncoding: 'LINEAR16',
     sampleRateHertz: 8000,
-    ...(SPEAKING_RATE[pace] ? { speakingRate: SPEAKING_RATE[pace] } : {})
+    speakingRate: rate
   };
   const r = await http('https://texttospeech.googleapis.com/v1/text:synthesize', {
     method: 'POST',
@@ -12817,6 +13152,7 @@ module.exports = {
     resumeLastPlace, describeLastActivity, GENERAL_NEWS_FEEDS, AI_TECH_FEEDS, FINANCE_NEWS_FEEDS,
     runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia, runEmailMedia,
     queuePendingEmailAction, downloadDirectMediaFast, resolveMediaItemsList, cloudTts,
+    normalizeForTts, buildMediaPostContextMarkdown, resolveAndFetchInstagramVideoFast, DEFAULT_SPEAKING_RATE,
     isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchFinanceNewsBriefing, fetchEconomyTechNewsBriefing,
     needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, mediaPlayerSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,

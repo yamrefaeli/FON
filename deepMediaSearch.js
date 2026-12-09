@@ -203,8 +203,12 @@ function parseTelegramHtmlPosts(html, channel) {
     const audioUrl = audM ? decodeEntities(audM[1]) : '';
     const docTitle = docTitleM ? decodeEntities(docTitleM[1].replace(/<[^>]+>/g, '').trim()) : '';
     const docExtra = docExtraM ? decodeEntities(docExtraM[1].replace(/<[^>]+>/g, '').trim()) : '';
-    const msgText = textM ? decodeEntities(textM[1].replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : '';
-    const pubMs = timeM ? (Date.parse(timeM[1]) || 0) : 0;
+    const msgFullText = textM
+      ? decodeEntities(textM[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim())
+      : '';
+    const msgText = msgFullText.replace(/\s+/g, ' ').trim();
+    const pubIso = timeM ? String(timeM[1] || '').trim() : '';
+    const pubMs = pubIso ? (Date.parse(pubIso) || 0) : 0;
     const pageUrl = postSlug ? `https://t.me/${postSlug}` : `https://t.me/s/${channel}`;
     const extLinks = [...blk.matchAll(/href="(https?:\/\/[^"]+)"/gi)]
       .map(m => decodeEntities(m[1]))
@@ -218,7 +222,8 @@ function parseTelegramHtmlPosts(html, channel) {
       channel,
       type: hasVideoTag ? 'video' : (audioUrl ? 'audio' : (docTitle ? 'document' : (photoMatches.length ? 'photo' : 'text'))),
       title: (docTitle || msgText || `פוסט ${postNum || ''} מערוץ @${channel}`).slice(0, 120),
-      text: msgText.slice(0, 800),
+      text: msgFullText.slice(0, 2500),
+      postText: msgFullText.slice(0, 2500),
       videoUrl,
       audioUrl: audioUrl || videoUrl,
       mediaUrl: videoUrl || audioUrl || '',
@@ -229,6 +234,7 @@ function parseTelegramHtmlPosts(html, channel) {
       externalLinks: [...new Set(extLinks)],
       pageUrl,
       publishedAtMs: pubMs,
+      publishedIso: pubIso,
       hasDirectVideo: !!videoUrl,
       hasVideoTag
     });
@@ -297,53 +303,156 @@ async function deepScrapeTelegramChannel(channelOrName, {
   return { channel: ch, items: collected.slice(0, limit), resolved: resolvedInfo };
 }
 
-// חיפוש וידאו/Reels באינסטגרם (תמיד עם שם משתמש באנגלית!)
+// חילוץ מטא-דאטה וכיתוב פוסט מלא מעמוד אינסטגרם ציבורי (embed/captioned או og:description)
+async function extractInstagramPostMeta(url, timeoutMs = 8000) {
+  const m = /instagram\.com\/(?:[a-zA-Z0-9_.]+\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})/i.exec(String(url || ''));
+  if (!m) return null;
+  const kind = m[1].toLowerCase() === 'reels' ? 'reel' : m[1].toLowerCase();
+  const code = m[2];
+  const targets = [
+    `https://www.instagram.com/${kind}/${code}/embed/captioned/`,
+    `https://www.instagram.com/${kind}/${code}/`
+  ];
+  for (const target of targets) {
+    try {
+      const html = await fetchTextQuick(target, timeoutMs);
+      if (!html || html.length < 300) continue;
+      let caption = '';
+      const capM = /class="Caption"[^>]*>([\s\S]*?)<(?:div class="CaptionComments"|\/div>)/i.exec(html);
+      if (capM) {
+        caption = decodeEntities(
+          capM[1]
+            .replace(/<a[^>]*class="CaptionUsername"[^>]*>[\s\S]*?<\/a>/gi, '')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim()
+        );
+      }
+      if (!caption) {
+        const ogM = /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i.exec(html)
+          || /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i.exec(html);
+        if (ogM) {
+          caption = decodeEntities(ogM[1]).replace(/^\s*[\d.,KMB]+\s+likes?,\s*[\d.,KMB]+\s+comments?\s*-\s*[^:]+:\s*["“]?/i, '').replace(/["”]?\s*$/, '').trim();
+        }
+      }
+      const userM = /class="UsernameText"[^>]*>([^<]+)</i.exec(html) || /"username"\s*:\s*"([a-zA-Z0-9_.]{2,32})"/i.exec(html);
+      const vidM = /"video_url"\s*:\s*"([^"]+)"/.exec(html) || /\\"video_url\\"\s*:\s*\\"([^\\]+)\\"/.exec(html);
+      const videoUrl = vidM ? vidM[1].replace(/\\u0026/g, '&').replace(/\\\\\//g, '/').replace(/\\\//g, '/') : '';
+      if (caption || videoUrl || userM) {
+        return {
+          code,
+          author: userM ? `@${userM[1].replace(/^@+/, '')}` : '',
+          postText: caption.slice(0, 2500),
+          videoUrl: /^https?:\/\//i.test(videoUrl) ? videoUrl : ''
+        };
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+// חיפוש וידאו/Reels באינסטגרם (תמיד עם שם משתמש באנגלית + חיפוש רב-שכבתי + שמירת הקשר הפוסט!)
 async function searchInstagramVideos({ query = '', instagramHandle = '', limit = 6, webSearchFn = null } = {}) {
+  const rawQ = String(query || '').trim();
+  const reels = [];
+  const postsFallback = [];
+  const seen = new Set();
+
   let handle = sanitizeAsciiHandle(instagramHandle, true);
   let enName = '';
-  if (!handle && query) {
-    const info = await resolveSocialHandles(query, { webSearchFn, needInstagram: true });
+  const directPostM = /https?:\/\/(?:www\.)?instagram\.com\/(?:([a-zA-Z0-9_.]+)\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})\/?/i.exec(rawQ);
+  if (directPostM) {
+    const kind = directPostM[2].toLowerCase() === 'reels' ? 'reel' : directPostM[2].toLowerCase();
+    const code = directPostM[3];
+    const hFromUrl = directPostM[1] && !['reel', 'reels', 'p', 'tv'].includes(directPostM[1].toLowerCase()) ? directPostM[1] : handle;
+    return {
+      handle: hFromUrl || '',
+      enName: hFromUrl || '',
+      items: [{
+        code,
+        kind,
+        url: `https://www.instagram.com/${kind}/${code}/`,
+        handle: hFromUrl || '',
+        title: hFromUrl ? `סרטון אינסטגרם של @${hFromUrl}` : `סרטון אינסטגרם (${code})`,
+        postText: ''
+      }]
+    };
+  }
+
+  if (!handle && rawQ) {
+    const info = await resolveSocialHandles(rawQ, { webSearchFn, needInstagram: true });
     handle = info.instagramHandle || '';
     enName = info.enName || '';
   }
 
-  const urls = [];
-  const seen = new Set();
+  const pushCandidate = (kindRaw, code, titleHint = '', postTextHint = '') => {
+    if (!code || seen.has(code)) return;
+    seen.add(code);
+    const kind = kindRaw === 'reels' ? 'reel' : (kindRaw || 'reel');
+    const canonical = `https://www.instagram.com/${kind}/${code}/`;
+    const cleanTitle = String(titleHint || '').replace(/\s+/g, ' ').trim();
+    const entry = {
+      code,
+      kind,
+      url: canonical,
+      handle: handle || '',
+      title: cleanTitle ? cleanTitle.slice(0, 110) : (handle ? `סרטון אינסטגרם של @${handle} (${code})` : `סרטון אינסטגרם (${enName || rawQ} - ${code})`),
+      postText: String(postTextHint || cleanTitle || '').trim().slice(0, 1500)
+    };
+    if (kind === 'reel' || kind === 'tv') reels.push(entry);
+    else postsFallback.push(entry);
+  };
+
   const addFromText = (txt) => {
-    for (const m of String(txt || '').matchAll(/https?:\/\/(?:www\.)?instagram\.com\/(?:(?:[a-zA-Z0-9_.]+)\/)?(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})\/?/gi)) {
-      const code = m[1];
-      const canonical = `https://www.instagram.com/reel/${code}/`;
-      if (seen.has(code)) continue;
-      seen.add(code);
-      urls.push({
-        code,
-        url: canonical,
-        handle: handle || '',
-        title: handle ? `סרטון אינסטגרם של @${handle} (${code})` : `סרטון אינסטגרם (${enName || query} - ${code})`
-      });
+    const norm = String(txt || '').replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    for (const m of norm.matchAll(/https?:\/\/(?:www\.)?instagram\.com\/(?:(?:[a-zA-Z0-9_.]+)\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})\/?/gi)) {
+      pushCandidate(m[1].toLowerCase(), m[2]);
     }
   };
 
+  // שכבה 1: חיפוש רשת חי (Groq browser_search) — הכי טוב למציאת קישורי /reel/ ישירים
   if (typeof webSearchFn === 'function') {
     const queries = [];
     if (handle) {
-      queries.push(`site:instagram.com/${handle}/reel OR site:instagram.com/reel "${handle}"`);
-      queries.push(`site:instagram.com "${handle}" reel video`);
-    } else {
-      const qBase = enName || query;
-      queries.push(`site:instagram.com/reel "${qBase}"`);
-      queries.push(`site:instagram.com "${qBase}" reel video`);
+      queries.push(`"instagram.com/reel" "${handle}" OR "instagram.com/${handle}/reel"`);
+      queries.push(`site:instagram.com "${handle}" reel`);
     }
-    for (const q of queries) {
+    const qBase = enName || rawQ;
+    if (qBase) queries.push(`"instagram.com/reel" "${qBase}"`);
+    for (const q of queries.slice(0, 3)) {
       try {
         const resTxt = await webSearchFn(q);
         addFromText(resTxt);
-        if (urls.length >= limit) break;
+        if (reels.length >= limit) break;
       } catch (e) {}
     }
   }
 
-  return { handle, enName, items: urls.slice(0, limit) };
+  // שכבה 2: מנוע החיפוש הפנימי של imageSearch (DDG Images) ששולף URLs אמיתיים של פוסטים ורילס עם כותרות/כיתובים!
+  if (reels.length < limit) {
+    try {
+      const imgSearch = require('./imageSearch.js');
+      if (imgSearch && typeof imgSearch.ddgImageSearch === 'function') {
+        const ddgQueries = handle
+          ? [`site:instagram.com ${handle} reel`, `site:instagram.com ${handle}`]
+          : [`site:instagram.com ${enName || rawQ} reel`, `site:instagram.com ${rawQ}`];
+        for (const dq of ddgQueries) {
+          const hits = await imgSearch.ddgImageSearch(dq, { limit: Math.max(25, limit * 4), locale: 'il-he', instagramOnly: true }).catch(() => []);
+          for (const h of hits) {
+            const m = /instagram\.com\/(?:[a-zA-Z0-9_.]+\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})/i.exec(h.pageUrl || '');
+            if (m) pushCandidate(m[1].toLowerCase(), m[2], h.title || '', h.title || '');
+          }
+          if (reels.length >= limit) break;
+        }
+      }
+    } catch (e) {}
+  }
+
+  // מעדיפים תמיד /reel/ ו-/tv/, ואם חסר משלימים ב-/p/ (חלק מהסרטונים באינסטגרם יושבים תחת /p/)
+  const combined = [...reels, ...postsFallback].slice(0, Math.max(limit * 2, limit + 4));
+  return { handle, enName, items: combined };
 }
 
 // ============================================================================
@@ -657,6 +766,7 @@ module.exports = {
   resolveSocialHandles,
   parseTelegramHtmlPosts,
   deepScrapeTelegramChannel,
+  extractInstagramPostMeta,
   searchInstagramVideos,
   splitPdfBuffer,
   searchArchiveOrgDocuments,
