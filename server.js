@@ -92,10 +92,12 @@ const {
 } = require('./paidGeminiRender');
 
 const {
+  WIKI_UA,
+  distillImageSubject,
   searchWebImagesMultiEngine
 } = require('./imageSearch');
 
-const VERSION = '5.2.0';
+const VERSION = '5.3.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -572,7 +574,8 @@ function normalizeCallerMemObj(p, raw) {
     reminders: arr(parsed.reminders, 15),
     weatherCity: parsed.weatherCity || null,
     tzintukRegistered: !!parsed.tzintukRegistered,
-    lastCall: parsed.lastCall || null
+    lastCall: parsed.lastCall || null,
+    lastActivity: (parsed.lastActivity && typeof parsed.lastActivity === 'object') ? parsed.lastActivity : null
   };
 }
 
@@ -709,6 +712,7 @@ async function recordTurnInCallerHistory(s, questionText, answerText) {
     if (conv.turns.length > 14) conv.turns = conv.turns.slice(-14);
     mem.conversations = [conv, ...mem.conversations.filter(c => c.id !== convId)].slice(0, 18);
     mem.lastCall = { callId: s.id || '', convId, at: Date.now() };
+    mem.lastActivity = { type: 'chat', convId, title: conv.title, at: Date.now() };
   });
 }
 
@@ -1228,11 +1232,10 @@ const BASE_RULES = [
 
 const GROUP_RULES = {
   transit: [
-    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות גוגל):',
-    '- לכל מספר תחנה (4-5 ספרות) המערכת בודקת תחילה מול SIRI איפה התחנה ומתי מגיעים האוטובוסים בזמן אמת.',
-    '- לבדיקת תחנה, מתי אוטובוס/קו פלוני מגיע לתחנה פלונית, או חיפוש תחנה לפי שם/מספר: bus_stop_info (תומך ב-stop_code, stop_name, line_number ו-include_schedule).',
-    '- ללוחות זמנים של קווים (כיוונים, שעות יציאה, אוטובוס ראשון/אחרון): bus_line_schedule.',
-    '- למסלול הגעה מנקודה לנקודה או מתחנה לתחנה ("בית" = תחנה 61518 בעל שם טוב חפציבה מודיעין עילית): google_maps_route. בשאלת מסלול יחידה הקריאי את recommended_spoken_response בלי הקדמות; בהשוואת שני מסלולים או בשילוב עם מזג אוויר הפעילי במקביל והשווי בעצמך את הזמנים והמרחקים!'
+    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות גוגל) — הבחנה קשיחה בין 3 סוגי בקשות:',
+    '1. לוח זמנים של קו ("לוח זמנים של קו X", "לוז קו X", "כל כמה זמן יוצא קו X", "מתי האוטובוס הראשון/האחרון של קו X", "מתי יש קו X מחר בבוקר / אחרי שעה Y"): הפעילי אך ורק bus_line_schedule (עם line_number, city, date, from_time). לעולם אל תפעילי google_maps_route לבקשת לוח זמנים של קו!',
+    '2. זמן אמת בתחנה או שאלה על תחנה ספציפית ("מתי מגיע קו X לתחנה Y", "איזה אוטובוסים מגיעים עכשיו לתחנה 61518", "איפה נמצאת תחנה 61518"): הפעילי אך ורק bus_stop_info (בודק קודם SIRI בזמן אמת + משלים מ-GTFS של משרד התחבורה). לעולם אל תפעילי google_maps_route לשאלה על תחנה בודדת!',
+    '3. מסלול נסיעה מנקודה א\' לנקודה ב\' ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים ממודיעין עילית לירושלים", "תכנן מסלול מהבית אל..."): כאן ורק כאן הפעילי google_maps_route ("בית" = תחנה 61518 בעל שם טוב חפציבה מודיעין עילית). בשאלת מסלול יחידה הקריאי את recommended_spoken_response בלי הקדמות; בהשוואת שני מסלולים או בשילוב מזג אוויר הפעילי במקביל והשווי בעצמך!'
   ].join('\n'),
   media: [
     'מדיה, הורדות, הקלטות ונגן:',
@@ -2020,7 +2023,7 @@ async function runBusStopInfo(args, s, deadline) {
 
 const BUS_LINE_SCHEDULE_DECL = {
   name: 'bus_line_schedule',
-  description: 'Look up official Israeli Ministry of Transport (GTFS / OpenBus Stride) bus line schedules, directions, agencies, and upcoming departure times. Use when caller asks for a bus line timetable ("לוחות זמנים של קו X", "מתי יוצא קו X").',
+  description: 'PRIMARY & EXCLUSIVE tool for Israeli bus line timetables/schedules (לוחות זמנים, לו"ז קו, שעות פעילות, אוטובוס ראשון/אחרון, כל כמה זמן יוצא קו X, מתי יוצא קו X מחר או אחרי שעה Y). Returns official Ministry of Transport GTFS schedules per direction, first/last bus, average frequency, and upcoming departures. NEVER use google_maps_route for a bus line timetable!',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -2029,6 +2032,7 @@ const BUS_LINE_SCHEDULE_DECL = {
       city: { type: 'STRING', description: 'Optional city name in Hebrew to narrow down the line (e.g. "מודיעין עילית", "ירושלים", "בני ברק")' },
       agency: { type: 'STRING', description: 'Optional operator name in Hebrew (e.g. "קווים", "אגד", "דן", "מטרופולין")' },
       date: { type: 'STRING', description: 'Optional date YYYY-MM-DD (defaults to today in Israel)' },
+      from_time: { type: 'STRING', description: 'Optional start hour HH:MM in Israel time to list departures from (e.g. "07:00", "19:30")' },
       hours_ahead: { type: 'INTEGER', description: 'Hours window to check ahead (default 6, max 18)' }
     },
     required: ['action_announcement', 'line_number']
@@ -2041,16 +2045,16 @@ async function runBusLineSchedule(args, s, deadline) {
     city: args.city || '',
     agency: args.agency || '',
     dateStr: args.date || '',
+    fromTime: args.from_time || '',
     hoursAhead: Number(args.hours_ahead) || 6
   });
   if (res.error) return res;
-  // שומר כקובץ/טבלה זמין לשליחה למייל אם המתקשר יבקש לאחר מכן
   const mdLines = [
     `# לוח זמנים קו ${res.line} (${res.date})`,
     '',
-    '| מפעיל | מסלול | כיוון | יציאות קרובות |',
-    '|---|---|---|---|',
-    ...res.schedules.map(sc => `| ${sc.agency || '-'} | ${sc.route_name} | ${sc.direction || '-'} | ${(sc.upcoming_departures || []).join(', ') || 'אין נסיעות בטווח'} |`)
+    '| מפעיל | מסלול | ראשון | אחרון | תדירות | יציאות קרובות |',
+    '|---|---|---|---|---|---|',
+    ...res.schedules.map(sc => `| ${sc.agency || '-'} | ${sc.route_name} | ${sc.first_departure || '-'} | ${sc.last_departure || '-'} | ${sc.avg_frequency_min ? `כל ~${sc.avg_frequency_min} דק'` : '-'} | ${(sc.upcoming_departures || []).join(', ') || 'אין נסיעות בטווח'} |`)
   ];
   const sfRec = registerSessionFile(s, {
     filename: `schedule_line_${String(res.line).replace(/[^a-zA-Z0-9]/g, '')}.md`,
@@ -2059,15 +2063,19 @@ async function runBusLineSchedule(args, s, deadline) {
     title: `לוח זמנים קו ${res.line}`,
     description: `לוח זמנים משרד התחבורה לקו ${res.line}`
   });
+  const compactSchedules = res.schedules.map(({ all_departures, ...rest }) => rest);
   return {
-    ...res,
+    status: 'ok',
+    line: res.line,
+    date: res.date,
+    schedules: compactSchedules,
     ...(sfRec ? { session_file_id: sfRec.id } : {})
   };
 }
 
 const MAPS_DECL = {
   name: 'google_maps_route',
-  description: 'REQUIRED for all Israeli public transit, bus, train, light rail, walking, and driving routes. Supports street addresses, landmarks, saved place "בית" (default: תחנת הבעל שם טוב 61518 חפציבה מודיעין עילית), AND 4-5 digit Israeli bus stop codes via origin_stop_code / destination_stop_code or inside origin / destination. Can be called MULTIPLE TIMES IN PARALLEL to compare two routes or combine with weather!',
+  description: 'ONLY for point-to-point route planning from Origin A to Destination B ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים מ... ל...", "מה הדרך הקצרה ביותר מ... ל..."). DO NOT use for bus line timetables (use bus_line_schedule) or single-stop live arrivals (use bus_stop_info). Supports street addresses, landmarks, saved place "בית", and 4-5 digit Israeli stop codes. Can be called MULTIPLE TIMES IN PARALLEL to compare two routes!',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -2990,15 +2998,16 @@ async function runGenerateImage(args, s, deadline) {
 
 const SEARCH_IMAGES_DECL = {
   name: 'search_and_email_images',
-  description: 'Search the web for existing photos WITHOUT needing Google Custom Search (uses Bing Images, public Instagram/webpage extraction, Flickr, Openverse, Wikimedia & Hebrew Wikipedia) and email them separately or as ZIP.',
+  description: 'Search the web and Instagram for real existing photos (using Wikidata official Instagram handle lookup, DuckDuckGo Images, Israeli media og:image, relevance-filtered Bing, Wikipedia galleries, Flickr, Openverse) and email them separately or as ZIP.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מחפשת ברשת תמונות של... ושולחת למייל"' },
-      query: { type: 'STRING', description: 'Image search query (Hebrew or English, or include "instagram" for Instagram photos)' },
-      query_english: { type: 'STRING', description: 'The same query in English for maximum results across Bing/Flickr/Openverse' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מחפשת ברשת ובאינסטגרם תמונות של... ושולחת למייל"' },
+      query: { type: 'STRING', description: 'Concise subject name in Hebrew or English (e.g. "נועה קירל" or "הכותל המערבי")' },
+      query_english: { type: 'STRING', description: 'Short 1-4 word English search keywords (e.g. "Noa Kirel", "Western Wall Jerusalem") — NOT a long sentence' },
+      instagram_handle: { type: 'STRING', description: 'Optional Instagram username without @ if known (e.g. "noakirel", "omeradam")' },
       source_url: { type: 'STRING', description: 'Optional direct public URL (Instagram post, Telegram post, or webpage) to extract photos from' },
-      prefer_instagram: { type: 'BOOLEAN', description: 'Set true when caller asks for Instagram / social photos' },
+      prefer_instagram: { type: 'BOOLEAN', description: 'Set true when caller asks for Instagram / social media photos' },
       count: { type: 'INTEGER', description: '1 to 10' },
       bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack found images into a .zip archive before emailing' },
       recipient_email: { type: 'STRING', description: 'Optional custom recipient email if explicitly requested' }
@@ -3008,29 +3017,62 @@ const SEARCH_IMAGES_DECL = {
 };
 
 const MAX_IMG_BYTES = 20 * 1024 * 1024;
-async function fetchImageUnder20MB(url, idx, deadline) {
+async function fetchImageUnder20MB(url, idx, deadline, fallbackUrl = '') {
+  const candidates = [url, fallbackUrl].filter(u => u && /^https?:\/\//i.test(u));
+  for (const cand of candidates) {
+    try {
+      const left = deadline - Date.now();
+      if (left < 1000) return null;
+      const isWiki = /wikimedia\.org|wikipedia\.org/i.test(cand);
+      const r = await safeFetch(cand, {
+        timeoutMs: Math.min(12000, left),
+        headers: isWiki ? { 'User-Agent': WIKI_UA, Accept: 'image/*,*/*' } : { Accept: 'image/*,*/*' }
+      });
+      if (!r.ok) continue;
+      const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+      if (!ctype.startsWith('image/') || ctype.includes('svg')) continue;
+      if (Number(r.headers.get('content-length') || 0) > MAX_IMG_BYTES) continue;
+      const reader = r.body.getReader();
+      const chunks = [];
+      let total = 0;
+      let tooBig = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > MAX_IMG_BYTES) { reader.cancel().catch(() => {}); tooBig = true; break; }
+        chunks.push(value);
+      }
+      if (tooBig || total < 4500) continue; // מסנן אייקונים זעירים ופיקסלי מעקב
+      const ext = ctype.includes('png') ? 'png' : ctype.includes('webp') ? 'webp' : ctype.includes('gif') ? 'gif' : 'jpg';
+      return { filename: `found_image_${idx + 1}.${ext}`, base64: Buffer.concat(chunks, total).toString('base64'), mimeType: ctype.split(';')[0].trim(), bytes: total, sourceUrl: cand };
+    } catch (e) {}
+  }
+  return null;
+}
+
+// זיקוק מילות חיפוש קצרות באנגלית + @handle באינסטגרם (במקום תיאור ציורי של FLUX!)
+async function refineSearchKeywordsEn(rawHe, deadline) {
+  const clean = distillImageSubject(rawHe).subjectHe || rawHe;
+  if (!KEYS.length || !/[א-ת]/.test(clean)) return { english: clean, handle: '' };
   try {
-    const left = deadline - Date.now();
-    if (left < 1000) return null;
-    const r = await safeFetch(url, { timeoutMs: Math.min(14000, left) });
-    if (!r.ok) return null;
-    const ctype = String(r.headers.get('content-type') || '').toLowerCase();
-    if (!ctype.startsWith('image/') || ctype.includes('svg')) return null;
-    if (Number(r.headers.get('content-length') || 0) > MAX_IMG_BYTES) return null;
-    const reader = r.body.getReader();
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > MAX_IMG_BYTES) { reader.cancel().catch(() => {}); return null; }
-      chunks.push(value);
+    const r = await textGen({
+      contents: [{
+        role: 'user',
+        parts: [{ text: `המר את נושא חיפוש התמונות הבא ל-1 עד 4 מילות חיפוש מדויקות באנגלית, ואם מדובר באדם/מותג מפורסם ציין גם את שם המשתמש הרשמי באינסטגרם אם אתה יודע בוודאות.\nהחזר JSON בלבד: {"english":"...","handle":""}\nנושא: "${clean}"` }]
+      }]
+    }, Math.min(deadline, Date.now() + 6500), 'minimal');
+    const txt = responseText(r);
+    const jm = /\{[\s\S]*?\}/.exec(txt);
+    if (jm) {
+      const parsed = JSON.parse(jm[0]);
+      return {
+        english: String(parsed.english || '').trim().slice(0, 80),
+        handle: String(parsed.handle || '').replace(/^@+/, '').trim().toLowerCase().slice(0, 32)
+      };
     }
-    if (total < 6000) return null; // מסנן אייקונים זעירים ופיקסלי מעקב
-    const ext = ctype.includes('png') ? 'png' : ctype.includes('webp') ? 'webp' : ctype.includes('gif') ? 'gif' : 'jpg';
-    return { filename: `found_image_${idx + 1}.${ext}`, base64: Buffer.concat(chunks, total).toString('base64'), mimeType: ctype.split(';')[0].trim(), bytes: total, sourceUrl: url };
-  } catch (e) { return null; }
+  } catch (e) {}
+  return { english: '', handle: '' };
 }
 
 async function googleImageUrls(query, deadline) {
@@ -3049,35 +3091,46 @@ async function runSearchAndEmailImages(args, s, deadline) {
   if (!query) return { error: 'לא צוין מה לחפש' };
   const count = Math.min(10, Math.max(1, parseInt(args.count, 10) || 3));
   let enQuery = String(args.query_english || '').trim();
-  if (!enQuery && /[א-ת]/.test(query)) {
-    enQuery = await translatePromptForFlux(query, Math.min(deadline, Date.now() + 9000)).catch(() => query);
+  let igHandle = String(args.instagram_handle || '').replace(/^@+/, '').trim().toLowerCase();
+
+  // זיקוק מילות מפתח קצרות באנגלית + handle בלי לנפח לפרומפט ציורי!
+  if ((!enQuery || /[א-ת]/.test(enQuery)) && /[א-ת]/.test(query)) {
+    const refined = await refineSearchKeywordsEn(query, deadline).catch(() => ({ english: '', handle: '' }));
+    if (refined.english) enQuery = refined.english;
+    if (!igHandle && refined.handle) igHandle = refined.handle;
   }
 
-  // מנוע רב-מקורות חופשי ללא חשבונות חדשים (Bing Async, אינסטגרם/דפים ציבוריים, Flickr, Openverse, ויקימדיה)
   const multi = await searchWebImagesMultiEngine({
     query,
-    queryEnglish: enQuery || query,
+    queryEnglish: enQuery,
+    instagramHandle: igHandle,
     sourceUrl: String(args.source_url || '').trim(),
     preferInstagram: !!args.prefer_instagram,
-    limit: Math.max(14, count + 8)
+    limit: Math.max(16, count + 10)
   });
 
-  let urls = multi.urls || [];
+  let candidates = (multi.items && multi.items.length)
+    ? multi.items
+    : (multi.urls || []).map(u => ({ url: u, fallbackUrl: '' }));
   let sources = multi.sources || [];
 
-  // גיבוי גוגל רק אם כל המנועים החופשיים לא מצאו ועדיין קיים מפתח פעיל
-  if (!urls.length && SEARCH_KEY && SEARCH_CX && !runSearchAndEmailImages._customSearchDisabled) {
+  if (!candidates.length && SEARCH_KEY && SEARCH_CX && !runSearchAndEmailImages._customSearchDisabled) {
     try {
-      urls = await googleImageUrls(query, deadline);
-      if (urls.length) sources = ['Google'];
+      const gUrls = await googleImageUrls(query, deadline);
+      if (gUrls.length) {
+        candidates = gUrls.map(u => ({ url: u, fallbackUrl: '' }));
+        sources = ['Google'];
+      }
     } catch (e) {
       if (isBudget(e)) throw e;
       if (/does not have the access|403/i.test(e.message)) runSearchAndEmailImages._customSearchDisabled = true;
     }
   }
-  if (!urls.length) return { error: 'לא נמצאו תמונות מתאימות ברשת' };
+  if (!candidates.length) return { error: 'לא נמצאו תמונות מתאימות ברשת' };
 
-  const downloaded = await Promise.all(urls.slice(0, Math.min(20, count + 8)).map((imgUrl, idx) => fetchImageUnder20MB(imgUrl, idx, deadline)));
+  const downloaded = await Promise.all(
+    candidates.slice(0, Math.min(20, count + 10)).map((it, idx) => fetchImageUnder20MB(it.url, idx, deadline, it.fallbackUrl || ''))
+  );
   const validFiles = downloaded.filter(Boolean).slice(0, count)
     .map((f, i) => ({ filename: `found_image_${i + 1}${path.extname(f.filename)}`, base64: f.base64, mimeType: f.mimeType, sourceUrl: f.sourceUrl }));
   if (!validFiles.length) return { error: 'לא נמצאו תמונות תקינות להורדה, ולכן דבר לא נשלח' };
@@ -4656,6 +4709,7 @@ function markPlayed(s, entry) {
   return updateCallerMemory(s.ph, mem => {
     const e = mem.library.find(x => x.dir === entry.dir);
     if (e) { e.lastPlayedAt = Date.now(); e.resume = null; }
+    mem.lastActivity = { type: 'media', entryId: entry.id, title: entry.title, at: Date.now() };
     if (entry.showId) {
       mem.episodeProgress[entry.showId] = {
         showName: entry.showName || entry.title, lastEpisodeTitle: entry.title, guid: entry.guid,
@@ -5475,7 +5529,7 @@ const REGISTER_TZINTUK_DECL = {
 };
 
 const GROUP_PATTERNS = {
-  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|סירי|siri|לוח(?:ות)? זמנים|מתי (?:יוצא|מגיע)|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/i,
+  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|סירי|siri|לוח(?:ות)? זמנים|לו["״]?ז|כל כמה זמן|אוטובוס (?:ראשון|אחרון)|שעות פעילות|מתי (?:יוצא|מגיע|יש קו)|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/i,
   media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תלחין|להלחין|ליריה|lyria|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|תיקיי?ה|תיקיות|מועדפים|סימני|מעקב|תעקוב|יוטיוב|טלגרם|t\.me|סאונדקלאוד|audius|archive|dailymotion|peertube|וידאו|סרטון|תוריד|להוריד|הורדה|צנתוק|צנתוקים|התרעה|צלצול|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי|הקלט|להקליט|תזמן|לתזמן/i,
   production: /מייל|דוא"?ל|תשלח|שלח|וורד|מסמך|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר|html|תמונ|אינסטגרם|instagram|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|חשב|תכתוב|כתוב לי|לכתוב|סכם|ברקע|צנתוק|תבנה|לבנות|יוטיוב|ניאון|קרבון|neon|carbon|בתשלום|גוגל סרץ|רנדר|render|מודל חדש|עדכן מודל|תערוך|ערוך|שנה שם/i
 };
@@ -6458,11 +6512,11 @@ async function ensureElevatorMusicClip(dir = '/' + CHAT_EXT) {
   return sysReady[key] ? 'f-' + key : '';
 }
 
-const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לתחזית מזג האוויר 6, לקיצורי מקשים 8, להיסטוריה 9, לנגן ההשמעות השמורות 0, ולתפריט הראשי של הקו הקש כוכבית סולמית';
-const MENU = 'להקלטה הקש 1, להקלדה 2, לחדשות 5, לתחזית 6, לקיצורים 8, לנגן השמורות 0';
-const KB_MORE = 'לבקשה נוספת, הקש 1 להקלטה או 2 להקלדה';
+const MENU_OPEN = 'להקלטת בקשה הקש 1, לחזרה למקום האחרון הקש 2, להקלדה 3, לחדשות 5, לתחזית מזג האוויר 6, לקיצורי מקשים 8, להיסטוריה 9, לנגן ההשמעות השמורות 0, ולתפריט הראשי של הקו הקש כוכבית סולמית';
+const MENU = 'להקלטה הקש 1, לחזרה למקום האחרון 2, להקלדה 3, לחדשות 5, לתחזית 6, לקיצורים 8, לנגן השמורות 0';
+const KB_MORE = 'לבקשה נוספת, הקש 1 להקלטה, 2 לחזרה למקום האחרון, או 3 להקלדה';
 const KB_START = 'הקלד את הבקשה. מקש 1 מפריד בין אותיות באותו מקש, 11 ומעלה לסימנים, פעמיים כוכבית למספרים, ובסיום הקש סולמית';
-const BACK_FROM_PLAYER = 'חזרת מההשמעה. להמשך ההאזנה הקש 3, להקלטה 1, להקלדה 2';
+const BACK_FROM_PLAYER = 'חזרת מההשמעה. לחזרה למקום האחרון הקש 2, להקלטה 1, להקלדה 3';
 const BG_OFFER = 'המשימה ארוכה ועדיין בעיבוד. להמשך המתנה אל תקיש כלום, או הקש 2 להעברה לרקע עם צנתוק בסיום והמשך שיחה';
 const BG_MOVED = 'העברתי את הפעולה לביצוע ברקע ואשלח לך צנתוק בסיום. אפשר להמשיך לשוחח כרגיל';
 
@@ -6471,7 +6525,7 @@ const FIXED_PROMPTS = new Set([
   ...WAIT_PHRASES,
   `${KB_MORE}. ${MENU}`, `${ERR}. ${MENU}`, `${BACK_FROM_PLAYER}`,
   'דבר אחרי הצליל', 'רגע אחד', 'קיבלתי, רגע אחד', 'עוד רגע', 'הבקשה בוטלה', 'לא הוקלד כלום. ' + MENU,
-  'מעבירה אותך לשידור החי', 'מעבירה אותך לנגן ההשמעות השמורות', 'חזרת אליי. ' + MENU, 'אין עדיין השמעה קודמת. ' + MENU,
+  'מעבירה אותך לשידור החי', 'מעבירה אותך לנגן ההשמעות השמורות', 'חזרת אליי. ' + MENU, 'אין עדיין מקום אחרון שמור. ' + MENU, 'אין עדיין השמעה קודמת. ' + MENU,
   'שליחת המייל בוטלה. ' + MENU, `${AGAIN}. ${MENU}`, 'הבקשה בוטלה. ' + MENU,
   `${BG_MOVED}. ${MENU}`, 'לא הספקתי להשלים את הבקשה בזמן. ' + MENU,
   // הברכה נטענת מהדיסק בכל שיחה ולא מופקת מחדש
@@ -7314,8 +7368,92 @@ async function handleShortcutsKey(s, q) {
 }
 
 // ============================================================================
-// פתיחת שיחה, חזרה מהנגן וניתוב מקשים
+// פתיחת שיחה, חזרה למקום האחרון (מקש 2 תמיד), חזרה מהנגן וניתוב מקשים
 // ============================================================================
+function describeLastActivity(mem) {
+  if (!mem) return '';
+  const act = mem.lastActivity && typeof mem.lastActivity === 'object' ? mem.lastActivity : null;
+  if (act) {
+    if (act.type === 'radio' && act.stationSub) {
+      const st = LIVE_RADIO_STATIONS.find(x => x.sub === act.stationSub);
+      const stName = (st && st.name) || act.stationName || 'השידור החי';
+      return `המקום האחרון שלך הוא השידור של ${clip(stName, 45)}, לחזרה הקש 2`;
+    }
+    if (act.type === 'media') {
+      const entry = (mem.library || []).find(e => e.id === act.entryId) || lastPlayedEntry(mem);
+      if (entry) return `המקום האחרון שלך הוא ההשמעה ${clip(entry.title, 55)}, להמשך הקש 2`;
+    }
+    if (act.type === 'chat') {
+      const conv = (mem.conversations || []).find(c => c.id === act.convId) || (mem.conversations && mem.conversations[0]);
+      if (conv) return `המקום האחרון שלך הוא השיחה בנושא ${clip(conv.title, 50)}, לחזרה הקש 2`;
+    }
+  }
+  const playing = lastPlayedEntry(mem);
+  const conv = mem.conversations && mem.conversations[0];
+  const pMs = playing ? (playing.lastPlayedMs || playing.savedMs || 0) : 0;
+  const cMs = conv ? (conv.updatedMs || 0) : 0;
+  if (playing && pMs >= cMs) return `להמשך ההאזנה ל${clip(playing.title, 55)} הקש 2`;
+  if (conv && Date.now() - cMs < 24 * 3600000) return `להמשך השיחה האחרונה בנושא ${clip(conv.title, 50)} הקש 2`;
+  return '';
+}
+
+async function resumeLastPlace(s) {
+  if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
+  const mem = s.callerMem;
+  if (!mem) return await tapAny(s, 'אין עדיין מקום אחרון שמור');
+
+  const act = mem.lastActivity && typeof mem.lastActivity === 'object' ? mem.lastActivity : null;
+
+  // 1. רדיו / ערוץ חדשות חי אחרון
+  if (act && act.type === 'radio' && act.stationSub) {
+    const st = LIVE_RADIO_STATIONS.find(x => x.sub === act.stationSub);
+    if (st && LIVE_STREAM_EXT) {
+      ensureStationStreamer(st);
+      if (s.ph) {
+        pendingRadioTarget.set(s.ph, {
+          station: st.sub,
+          view: act.view || (st.category === 'tv' ? 'tv' : 'radio'),
+          at: Date.now()
+        });
+      }
+      s.inOtherExt = true;
+      const ref = await sysClip(s, `חוזרים לשידור של ${st.name}`);
+      return `id_list_message=${ref}&go_to_folder=/${LIVE_STREAM_EXT}`;
+    }
+  }
+
+  // 2. קובץ שמע / השמעה אחרונה (מהנקודה המדויקת)
+  if (act && act.type === 'media') {
+    const entry = (mem.library || []).find(e => e.id === act.entryId) || lastPlayedEntry(mem);
+    if (entry) return await startDirectPlay(s, entry, entry.resume || entry.bookmark || null);
+  }
+
+  // 3. שיחה אחרונה עם תהילה
+  if (act && act.type === 'chat') {
+    const conv = (mem.conversations || []).find(c => c.id === act.convId) || (mem.conversations && mem.conversations[0]);
+    if (conv) {
+      s.convId = conv.id;
+      s.h = historyFromConversation(conv);
+      return await tapAny(s, `חוזרים לשיחה האחרונה בנושא ${clip(conv.title, 55)}`);
+    }
+  }
+
+  // 4. חלופה אוטומטית אם lastActivity ריק או שהפריט נמחק: הפריט החדש ביותר בין שמע לשיחה
+  const playing = lastPlayedEntry(mem);
+  const conv = mem.conversations && mem.conversations[0];
+  const pMs = playing ? (playing.lastPlayedMs || playing.savedMs || 0) : 0;
+  const cMs = conv ? (conv.updatedMs || 0) : 0;
+  if (playing && pMs >= cMs) {
+    return await startDirectPlay(s, playing, playing.resume || playing.bookmark || null);
+  }
+  if (conv) {
+    s.convId = conv.id;
+    s.h = historyFromConversation(conv);
+    return await tapAny(s, `חוזרים לשיחה האחרונה בנושא ${clip(conv.title, 55)}`);
+  }
+  return await tapAny(s, 'אין עדיין מקום אחרון שמור');
+}
+
 async function greet(s) {
   const mem = s.callerMem;
   if (s.resumeTitle) {
@@ -7343,10 +7481,8 @@ async function greet(s) {
       if (x) x.heard = true;
     }).catch(() => {});
   }
-  const playing = lastPlayedEntry(mem);
-  if (playing) options.push(`להמשך ההאזנה ל${clip(playing.title, 60)} הקש 3`);
-  const conv = mem && mem.conversations && mem.conversations[0];
-  if (conv && Date.now() - (conv.updatedMs || 0) < 24 * 3600000) options.push('להמשך השיחה האחרונה הקש 4');
+  const lastHint = describeLastActivity(mem);
+  if (lastHint) options.push(lastHint);
   const alert = mem && mem.alerts && mem.alerts[0];
   if (alert) options.push(`יצא שיר חדש של ${alert.artist}: ${clip(alert.item.title, 70)}. להשמעה הקש 7`);
 
@@ -7412,15 +7548,18 @@ async function handleBgResume(s, q) {
     s.awaitingEmailConfirm = true;
     return await speakAndReturn(s, `${task.resultSpeech} כתובת המייל לאישור: ${email.spelled}. לאישור ושליחה הקש 1, לתיקון 2, לביטול 0.`, Date.now() + 55000, 'email_confirm', '');
   }
-  return await speakAndReturn(s, `בנושא ${task.title}: ${task.resultSpeech} להמשך אותה שיחה הקש 1 להקלטה או 2 להקלדה.`, Date.now() + 55000, 'ans', '');
+  return await speakAndReturn(s, `בנושא ${task.title}: ${task.resultSpeech} להמשך אותה שיחה הקש 1 להקלטה או 3 להקלדה.`, Date.now() + 55000, 'ans', '');
 }
 
 // ============================================================================
-// מוקד חדשות מקיף, רחב, טכנולוגי ונקי מספורט (מקש 5 — כולל הרחבת חדשות AI במקש 8)
+// מוקד חדשות מקיף (מקש 5):
+// - ראשי + הרחבה (3): חדשות ישראל ועולם מפורטות ללא הטיה טכנולוגית ואפס ספורט!
+// - מקש 8: חדשות טכנולוגיה ובינה מלאכותית (AI & Tech)
+// - מקש 9: חדשות פיננסים, כלכלה ושוק ההון
 // ============================================================================
 let newsBriefCache = { at: 0, mainSpeech: '', moreSpeech: '' };
 let aiNewsBriefCache = { at: 0, speech: '' };
-let econTechNewsCache = { at: 0, speech: '' };
+let financeNewsCache = { at: 0, speech: '' };
 
 const SPORTS_FILTER_RE = /(?:^|[\s"'״׳,.\-\/()])(ספורט|כדורגל|כדורסל|כדוריד|כדורעף|טניס|ג'ודו|ג׳ודו|שחייה תחרותית|אגרוף|פורמולה\s*1|ליגת\s+העל|ליגת\s+האלופות|ליגה\s+לאומית|הליגה\s+האירופית|יורוליג|יורוקאפ|מונדיאל|אליפות\s+אירופה|גביע\s+המדינה|גביע\s+הטוטו|מכבי\s+(?:חיפה|תל\s*אביב|נתניה|פתח\s*תקווה)|הפועל\s+(?:באר\s*שבע|תל\s*אביב|ירושלים|חיפה|חולון)|בית["״׳']?ר\s+ירושלים|בני\s+סכנין|עירוני\s+קריית\s+שמונה|המאמן|החלוץ|הקשר|השוער|הבלם|פנדל|כרטיס\s+אדום|שער\s+ניצחון|מחצית\s+ראשונה|דרבי|אצטדיון\s+(?:בלומפילד|סמי\s+עופר|טדי)|(?:nba|wnba|nfl|nhl|mlb|fifa|uefa|premier\s+league|la\s+liga|champions\s+league|euroleague|formula\s*1|wimbledon|roland\s+garros|football|soccer|basketball|tennis\s+open))(?=$|[\s"'״׳,.\-\/()!?:;])/i;
 const SPORTS_URL_RE = /(\/sport[s]?\/|one\.co\.il|sport5\.co\.il|walla\.co\.il\/category\/3|ynet\.co\.il\/sport|maariv\.co\.il\/sport)/i;
@@ -7442,7 +7581,7 @@ function cleanNewsDescription(raw) {
     .trim();
 }
 
-function parseRssOrAtomFeed(xml, sourceName, topic = 'general', maxItems = 10) {
+function parseRssOrAtomFeed(xml, sourceName, topic = 'general', maxItems = 12) {
   const out = [];
   const rssItems = [...String(xml || '').matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)];
   const atomEntries = rssItems.length ? [] : [...String(xml || '').matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)];
@@ -7451,7 +7590,7 @@ function parseRssOrAtomFeed(xml, sourceName, topic = 'general', maxItems = 10) {
     const block = m[1];
     const title = stripHtml((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(block) || [])[1] || '').replace(/\s+/g, ' ').trim();
     const descRaw = (/<(?:description|summary|content:encoded|content)[^>]*>([\s\S]*?)<\/(?:description|summary|content:encoded|content)>/i.exec(block) || [])[1] || '';
-    const desc = cleanNewsDescription(descRaw).slice(0, 300);
+    const desc = cleanNewsDescription(descRaw).slice(0, 420);
     const pubRaw = stripHtml((/<(?:pubDate|published|updated)[^>]*>([\s\S]*?)<\/(?:pubDate|published|updated)>/i.exec(block) || [])[1] || '');
     const linkMatch = /<link[^>]+href=["']([^"']+)["']/i.exec(block) || /<link[^>]*>([\s\S]*?)<\/link>/i.exec(block);
     const link = stripHtml((linkMatch && linkMatch[1]) || '').trim();
@@ -7465,7 +7604,7 @@ function parseRssOrAtomFeed(xml, sourceName, topic = 'general', maxItems = 10) {
   return out;
 }
 
-function dedupeNewsArticles(raw, limit = 24) {
+function dedupeNewsArticles(raw, limit = 28) {
   const deduped = [];
   const seenSets = [];
   for (const art of raw) {
@@ -7485,25 +7624,24 @@ function dedupeNewsArticles(raw, limit = 24) {
   return deduped;
 }
 
+// חדשות ישראל כלליות, ביטחון, פוליטיקה, פנים וחוץ — מאומתים HTTP 200, ללא הטיה טכנולוגית וללא ספורט
 const GENERAL_NEWS_FEEDS = [
   { name: 'Ynet', topic: 'general', url: 'https://www.ynet.co.il/Integration/StoryRss2.xml' },
-  { name: 'מעריב', topic: 'general', url: 'https://www.maariv.co.il/Rss/RssFeedsAllNews' },
-  { name: 'וואלה', topic: 'general', url: 'https://rss.walla.co.il/feed/1?type=main' },
   { name: 'N12', topic: 'general', url: 'https://rcs.mako.co.il/rss/31750a2610f26110VgnVCM1000005201000aRCRD.xml' },
+  { name: 'וואלה', topic: 'general', url: 'https://rss.walla.co.il/feed/1?type=main' },
+  { name: 'מעריב', topic: 'general', url: 'https://www.maariv.co.il/Rss/RssFeedsAllNews' },
+  { name: 'ערוץ 7', topic: 'general', url: 'https://www.inn.co.il/Rss.aspx' },
   { name: 'קול חי', topic: 'general', url: 'https://www.93fm.co.il/feed/' },
   { name: 'אמס', topic: 'general', url: 'https://www.emess.co.il/feed' },
-  { name: 'כלכליסט', topic: 'economy', url: 'https://www.calcalist.co.il/GeneralRSS/0,16335,L-8,00.xml' },
-  { name: 'גלובס', topic: 'economy', url: 'https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=2' },
-  { name: 'כלכליסט טכנולוגיה', topic: 'tech', url: 'https://www.calcalist.co.il/GeneralRSS/0,16335,L-3778,00.xml' },
-  { name: 'Ynet דיגיטל', topic: 'tech', url: 'https://www.ynet.co.il/Integration/StoryRss544.xml' },
-  { name: 'גיקטיים', topic: 'ai_tech', url: 'https://www.geektime.co.il/feed/' },
-  { name: 'TechCrunch AI', topic: 'ai_tech', url: 'https://techcrunch.com/category/artificial-intelligence/feed/' }
+  { name: 'בחדרי חרדים', topic: 'general', url: 'https://www.bhol.co.il/rss/index.xml' },
+  { name: 'JDN', topic: 'general', url: 'https://www.jdn.co.il/feed/' }
 ];
 
+// מקש 8: טכנולוגיה ובינה מלאכותית (AI & Tech)
 const AI_TECH_FEEDS = [
   { name: 'גיקטיים', topic: 'ai_tech', url: 'https://www.geektime.co.il/feed/' },
-  { name: 'כלכליסט טכנולוגיה', topic: 'ai_tech', url: 'https://www.calcalist.co.il/GeneralRSS/0,16335,L-3778,00.xml' },
   { name: 'Ynet דיגיטל', topic: 'ai_tech', url: 'https://www.ynet.co.il/Integration/StoryRss544.xml' },
+  { name: 'N12 דיגיטל', topic: 'ai_tech', url: 'https://rcs.mako.co.il/rss/cd0c4e8fc83b8310VgnVCM2000002a0c10acRCRD.xml' },
   { name: 'TechCrunch AI', topic: 'ai_tech', url: 'https://techcrunch.com/category/artificial-intelligence/feed/' },
   { name: 'VentureBeat AI', topic: 'ai_tech', url: 'https://venturebeat.com/category/ai/feed/' },
   { name: 'Google AI Blog', topic: 'ai_tech', url: 'https://blog.google/technology/ai/rss/' },
@@ -7513,79 +7651,81 @@ const AI_TECH_FEEDS = [
   { name: 'Hacker News', topic: 'ai_tech', url: 'https://hnrss.org/frontpage' }
 ];
 
-const ECONOMY_TECH_FEEDS = [
-  { name: 'כלכליסט', topic: 'economy', url: 'https://www.calcalist.co.il/GeneralRSS/0,16335,L-8,00.xml' },
-  { name: 'כלכליסט טכנולוגיה', topic: 'tech', url: 'https://www.calcalist.co.il/GeneralRSS/0,16335,L-3778,00.xml' },
-  { name: 'גלובס', topic: 'economy', url: 'https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=2' },
-  { name: 'גיקטיים', topic: 'tech', url: 'https://www.geektime.co.il/feed/' },
-  { name: 'TechCrunch', topic: 'tech', url: 'https://techcrunch.com/feed/' }
+// מקש 9: פיננסים, כלכלה, שוק ההון, בורסה ונדל"ן — מאומתים HTTP 200
+const FINANCE_NEWS_FEEDS = [
+  { name: 'גלובס ראשי', topic: 'finance', url: 'https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=2' },
+  { name: 'גלובס שוק ההון', topic: 'finance', url: 'https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=585' },
+  { name: 'גלובס נדל"ן', topic: 'finance', url: 'https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=607' },
+  { name: 'Ynet כלכלה', topic: 'finance', url: 'https://www.ynet.co.il/Integration/StoryRss6.xml' },
+  { name: 'וואלה כסף', topic: 'finance', url: 'https://rss.walla.co.il/feed/3?type=main' },
+  { name: 'מעריב עסקים', topic: 'finance', url: 'https://www.maariv.co.il/Rss/RssFeedsAsakim' },
+  { name: 'Ice כלכלה', topic: 'finance', url: 'https://www.ice.co.il/rss' }
 ];
 
-async function fetchFeedsBatch(feeds, maxPerFeed = 8) {
+async function fetchFeedsBatch(feeds, maxPerFeed = 9) {
   const results = await Promise.allSettled(feeds.map(async f => {
     const r = await safeFetch(f.url, { timeoutMs: 6500 });
     if (!r.ok) return [];
     const xml = await readTextLimited(r, 1024 * 1024);
     return parseRssOrAtomFeed(xml, f.name, f.topic, maxPerFeed);
   }));
-  const raw = [];
+  const bySource = [];
   for (const res of results) {
-    if (res.status === 'fulfilled' && Array.isArray(res.value)) raw.push(...res.value);
+    if (res.status === 'fulfilled' && Array.isArray(res.value) && res.value.length) {
+      bySource.push(res.value);
+    }
   }
-  raw.sort((a, b) => {
-    const descScoreA = a.desc.length > 35 ? 1 : 0;
-    const descScoreB = b.desc.length > 35 ? 1 : 0;
-    if (b.ms !== a.ms) return (b.ms || 0) - (a.ms || 0);
-    return descScoreB - descScoreA;
-  });
-  return raw;
+  // ערבוב הוגן בין מקורות כך שכל אתרי החדשות בישראל יקבלו ייצוג מאוזן
+  const interleaved = [];
+  const maxLen = bySource.reduce((mx, arr) => Math.max(mx, arr.length), 0);
+  for (let i = 0; i < maxLen; i++) {
+    const round = [];
+    for (const arr of bySource) {
+      if (arr[i]) round.push(arr[i]);
+    }
+    round.sort((a, b) => (b.ms || 0) - (a.ms || 0) || (b.desc.length - a.desc.length));
+    interleaved.push(...round);
+  }
+  return interleaved;
 }
 
-async function fetchComprehensiveNewsArticles(limit = 22) {
-  const raw = await fetchFeedsBatch(GENERAL_NEWS_FEEDS, 7);
-  // שילוב מאוזן: מבטיח ייצוג עשיר של טכנולוגיה/AI וכלכלה לצד חדשות ישראל והעולם (אפס ספורט)
-  const techRaw = raw.filter(a => a.topic === 'ai_tech' || a.topic === 'tech');
-  const econRaw = raw.filter(a => a.topic === 'economy');
-  const genRaw = raw.filter(a => a.topic === 'general');
-  const merged = [
-    ...genRaw.slice(0, 12),
-    ...techRaw.slice(0, 10),
-    ...econRaw.slice(0, 8),
-    ...raw
-  ];
-  return dedupeNewsArticles(merged, limit);
+async function fetchComprehensiveNewsArticles(limit = 28) {
+  const raw = await fetchFeedsBatch(GENERAL_NEWS_FEEDS, 9);
+  return dedupeNewsArticles(raw, limit);
 }
 
-const NEWS_HUB_TAIL_MAIN = ' לחדשות בינה מלאכותית AI וטכנולוגיה הקש 8, להרחבה וכתבות עומק נוספות הקש 3, לכלכלה הייטק ושווקים הקש 9, למהדורת השעה של כאן רשת ב הקש 1, לגלי צהל הקש 2, לערוצי החדשות בשידור חי הקש 4, לרענון הקש 5, לתחזית מזג האוויר הקש 6, ולחזרה לשיחה הקש 0.';
-const NEWS_HUB_TAIL_SUB = ' לחדשות AI וטכנולוגיה הקש 8, להרחבה כללית הקש 3, לכלכלה והייטק הקש 9, למהדורת כאן רשת ב הקש 1, לגלי צהל הקש 2, לערוצי החדשות חי הקש 4, לרענון הקש 5, למזג האוויר הקש 6, ולחזרה לשיחה הקש 0.';
+const NEWS_HUB_TAIL_MAIN = ' להרחבת חדשות ישראל והעולם הקש 3, לחדשות טכנולוגיה ובינה מלאכותית AI הקש 8, לחדשות פיננסים כלכלה ושוק ההון הקש 9, למהדורת השעה של כאן רשת ב הקש 1, לגלי צהל הקש 2, לערוצי החדשות בשידור חי הקש 4, לרענון הקש 5, לתחזית מזג האוויר הקש 6, ולחזרה לשיחה הקש 0.';
+const NEWS_HUB_TAIL_SUB = ' להרחבת חדשות ישראל הקש 3, לטכנולוגיה ו-AI הקש 8, לפיננסים וכלכלה הקש 9, למהדורת כאן רשת ב הקש 1, לגלי צהל הקש 2, לערוצי החדשות חי הקש 4, לרענון הקש 5, למזג האוויר הקש 6, ולחזרה לשיחה הקש 0.';
 
 async function fetchComprehensiveNewsBriefing(forceRefresh = false) {
   if (!forceRefresh && newsBriefCache.mainSpeech && Date.now() - newsBriefCache.at < 180000) {
     return newsBriefCache;
   }
-  const articles = await fetchComprehensiveNewsArticles(22);
+  const articles = await fetchComprehensiveNewsArticles(28);
   let mainBody = '';
   let moreBody = '';
 
   if (articles.length && KEYS.length) {
     try {
       const digestInput = articles.map((a, i) =>
-        `[${i + 1}] (${a.source} | ${a.topic}${a.hhmm ? ' | ' + a.hhmm : ''}) כותרת: ${a.title}\nפירוט: ${a.desc || 'אין תקציר נוסף'}`
+        `[${i + 1}] (${a.source}${a.hhmm ? ' | ' + a.hhmm : ''}) כותרת: ${a.title}\nפירוט: ${a.desc || 'אין תקציר נוסף'}`
       ).join('\n\n');
       const prompt = [
-        `אתה עורך ומגיש מהדורת חדשות מקיפה, עשירה ואינטליגנטית בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
-        'כלל ברזל: לעולם אל תכלול שום ידיעת ספורט (לא כדורגל, לא כדורסל, לא ליגות, לא משחקים).',
-        'שלב באופן בולט ומעמיק גם ידיעות טכנולוגיה, הייטק, בינה מלאכותית (AI) וכלכלה לצד ביטחון, ישראל וחדשות עולם.',
-        'אל תקריא טיזרים קצרים — תן הקשר אמיתי, מספרים, שמות, חברות ופרטים ממשיים.',
+        `אתה עורך ומגיש מהדורת חדשות ישראל מרכזית, מפורטת ומאוזנת בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
+        'כללי ברזל:',
+        '1. התמקד באופן רחב ומעמיק בחדשות ישראל המרכזיות: ביטחון וצה"ל, מדיניות וחוץ, פוליטיקה וכנסת, חברה, פנים, משפט, עורף ואירועי עולם בולטים.',
+        '2. אל תטה את המהדורה לטכנולוגיה או להייטק (לטכנולוגיה ו-AI יש שלוחה נפרדת במקש 8, ולפיננסים שלוחה נפרדת במקש 9).',
+        '3. לעולם אל תכלול שום ידיעת ספורט (לא כדורגל, לא כדורסל, לא ליגות, לא משחקים).',
+        '4. אל תקריא כותרות שטחיות או טיזרים קצרים — לכל ידיעה תן 3 עד 4 משפטים עשירים ומפורטים עם שמות, מקומות, מספרים, ציטוטים, רקע והתפתחויות.',
         'החזר שני חלקים מדויקים בפורמט הבא בלבד (עברית מדוברת טבעית להשמעה בקו טלפון, בלי מרקדאון, בלי כוכביות, בלי אימוג׳ים):',
         '===MAIN===',
-        'מהדורה ראשית רחבה של 7 עד 9 ידיעות מרכזיות (מתוכן לפחות 2-3 ידיעות טכנולוגיה, AI והייטק, לצד ביטחון, ישראל, עולם וכלכלה — לכל ידיעה 2-3 משפטים ברורים ועשירים).',
+        'מהדורה ראשית מפורטת של 8 עד 10 ידיעות מרכזיות מחדשות ישראל והעולם (לכל ידיעה 3-4 משפטים מלאים וברורים).',
         '===MORE===',
-        'הרחבת עומק של 6 עד 8 כתבות נוספות מהרשימה (מדע, טכנולוגיה, עולם, כלכלה ומדיניות — אפס ספורט).',
+        'הרחבת עומק של 7 עד 9 ידיעות ישראליות ובינלאומיות נוספות מהרשימה שטרם הוקראו — מפורטות ועשירות, אפס ספורט.',
         '',
         digestInput
       ].join('\n');
-      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }, Date.now() + 18000, 'minimal');
+      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }, Date.now() + 20000, 'minimal');
       const txt = responseText(r);
       const m = /===MAIN===([\s\S]*?)===MORE===([\s\S]*)/i.exec(txt);
       if (m) {
@@ -7600,12 +7740,12 @@ async function fetchComprehensiveNewsBriefing(forceRefresh = false) {
   }
 
   if (!mainBody && articles.length) {
-    mainBody = 'עדכון החדשות הרחב: ' + articles.slice(0, 8).map((a, i) =>
+    mainBody = 'מהדורת חדשות ישראל המפורטת: ' + articles.slice(0, 10).map((a, i) =>
       `ידיעה ${i + 1}: ${a.title}.${a.desc && a.desc !== a.title ? ' ' + a.desc : ''}`
     ).join(' ');
-    moreBody = articles.length > 8
-      ? 'כתבות עומק נוספות: ' + articles.slice(8, 16).map((a, i) => `ידיעה ${i + 9}: ${a.title}.${a.desc ? ' ' + a.desc : ''}`).join(' ')
-      : 'אין כרגע כתבות נוספות מעבר לעדכון המרכזי.';
+    moreBody = articles.length > 10
+      ? 'הרחבת חדשות ישראל והעולם: ' + articles.slice(10, 19).map((a, i) => `ידיעה ${i + 11}: ${a.title}.${a.desc ? ' ' + a.desc : ''}`).join(' ')
+      : 'אין כרגע ידיעות נוספות מעבר למהדורה המרכזית.';
   } else if (!mainBody) {
     try {
       const feed = await fetchShowEpisodes('https://www.spreaker.com/show/6095076/episodes/feed', 3);
@@ -7615,12 +7755,12 @@ async function fetchComprehensiveNewsBriefing(forceRefresh = false) {
   }
 
   if (!mainBody) {
-    mainBody = 'לא הצלחתי לטעון כתבות כתובות כרגע, אך ניתן להאזין למהדורות השעה המוקלטות או לחדשות הבינה המלאכותית.';
+    mainBody = 'לא הצלחתי לטעון כתבות כתובות כרגע, אך ניתן להאזין למהדורות השעה המוקלטות, לטכנולוגיה ו-AI במקש 8 או לפיננסים במקש 9.';
   }
   if (!moreBody) {
-    moreBody = articles.length > 8
-      ? 'כתבות עומק נוספות: ' + articles.slice(8, 16).map((a, i) => `ידיעה ${i + 9}: ${a.title}.${a.desc ? ' ' + a.desc : ''}`).join(' ')
-      : 'כל הכתבות המרכזיות כבר הוקראו. ניתן לשמוע את מהדורת חדשות הבינה המלאכותית והטכנולוגיה במקש 8.';
+    moreBody = articles.length > 10
+      ? 'הרחבת חדשות ישראל והעולם: ' + articles.slice(10, 19).map((a, i) => `ידיעה ${i + 11}: ${a.title}.${a.desc ? ' ' + a.desc : ''}`).join(' ')
+      : 'כל הידיעות המרכזיות כבר הוקראו. ניתן לשמוע טכנולוגיה ו-AI במקש 8 או פיננסים וכלכלה במקש 9.';
   }
 
   const res = {
@@ -7637,7 +7777,7 @@ async function fetchAiTechNewsBriefing(forceRefresh = false) {
     return aiNewsBriefCache.speech;
   }
   const raw = await fetchFeedsBatch(AI_TECH_FEEDS, 7);
-  const articles = dedupeNewsArticles(raw, 18);
+  const articles = dedupeNewsArticles(raw, 20);
   let body = '';
   if (articles.length && KEYS.length) {
     try {
@@ -7645,8 +7785,8 @@ async function fetchAiTechNewsBriefing(forceRefresh = false) {
         `[${i + 1}] (${a.source}${a.hhmm ? ' | ' + a.hhmm : ''}) ${a.title}\n${a.desc || ''}`
       ).join('\n\n');
       const prompt = [
-        `אתה עורך ומגיש מהדורת "חדשות בינה מלאכותית וטכנולוגיה" (AI & Tech) מקיפה ומקצועית בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
-        'תרגם, סכם והסבר בעברית מדוברת צלולה וזורמת את 7 עד 9 הידיעות הכי מעניינות וחדשות בתחום ה-AI, מודלי שפה חדשים (Google, OpenAI, Anthropic, Meta, xAI, קוד פתוח), סייבר, חומרה, סטארטאפים וטכנולוגיה.',
+        `אתה עורך ומגיש מהדורת "חדשות טכנולוגיה ובינה מלאכותית (AI & Tech)" מקיפה ומקצועית בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
+        'תרגם, סכם והסבר בעברית מדוברת צלולה וזורמת את 8 עד 10 הידיעות הכי חדשות וחשובות בתחום ה-AI, מודלי שפה חדשים (Google, OpenAI, Anthropic, Meta, xAI, קוד פתוח), הייטק ישראלי, סייבר, חומרה וסטארטאפים.',
         'לכל ידיעה תן 2-3 משפטים עם פרטים קונקרטיים — מה הושק, מה השתנה ולמה זה חשוב. בלי מרקדאון, בלי כוכביות, בלי ספורט בכלל.',
         '',
         input
@@ -7658,60 +7798,64 @@ async function fetchAiTechNewsBriefing(forceRefresh = false) {
     }
   }
   if (!body && articles.length) {
-    body = 'מהדורת חדשות הבינה המלאכותית והטכנולוגיה: ' + articles.slice(0, 8).map((a, i) =>
-      `ידיעה ${i + 1} מ${a.source}: ${a.title}.`
+    body = 'מהדורת חדשות הטכנולוגיה והבינה המלאכותית: ' + articles.slice(0, 9).map((a, i) =>
+      `ידיעה ${i + 1} מ${a.source}: ${a.title}.${a.desc ? ' ' + clip(a.desc, 140) : ''}`
     ).join(' ');
   }
-  if (!body) body = 'לא הצלחתי לטעון כרגע את מקורות חדשות הבינה המלאכותית והטכנולוגיה. נסה לרענן בעוד רגע.';
+  if (!body) body = 'לא הצלחתי לטעון כרגע את מקורות חדשות הטכנולוגיה והבינה המלאכותית. נסה לרענן בעוד רגע.';
   const speech = `${body}${NEWS_HUB_TAIL_SUB}`;
   if (articles.length) aiNewsBriefCache = { at: Date.now(), speech };
   return speech;
 }
 
-async function fetchEconomyTechNewsBriefing(forceRefresh = false) {
-  if (!forceRefresh && econTechNewsCache.speech && Date.now() - econTechNewsCache.at < 240000) {
-    return econTechNewsCache.speech;
+async function fetchFinanceNewsBriefing(forceRefresh = false) {
+  if (!forceRefresh && financeNewsCache.speech && Date.now() - financeNewsCache.at < 240000) {
+    return financeNewsCache.speech;
   }
-  const raw = await fetchFeedsBatch(ECONOMY_TECH_FEEDS, 7);
-  const articles = dedupeNewsArticles(raw, 16);
+  const raw = await fetchFeedsBatch(FINANCE_NEWS_FEEDS, 8);
+  const articles = dedupeNewsArticles(raw, 20);
   let body = '';
   if (articles.length && KEYS.length) {
     try {
       const input = articles.map((a, i) =>
-        `[${i + 1}] (${a.source}) ${a.title}\n${a.desc || ''}`
+        `[${i + 1}] (${a.source}${a.hhmm ? ' | ' + a.hhmm : ''}) ${a.title}\n${a.desc || ''}`
       ).join('\n\n');
       const prompt = [
-        `אתה מגיש מהדורת כלכלה, הייטק, סייבר ושווקים בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
-        'סכם ב-6 עד 8 ידיעות ברורות ומעמיקות בעברית מדוברת את עיקרי חדשות הכלכלה, ההייטק, הגיוסים, הרגולציה, השווקים והטכנולוגיה. אפס ספורט, בלי מרקדאון ובלי כוכביות.',
+        `אתה מגיש מהדורת "פיננסים, כלכלה ושוק ההון" מקצועית בעברית. השעה כעת בישראל: ${nowIsraelInfo().humanHe}.`,
+        'סכם ב-7 עד 9 ידיעות מפורטות וברורות בעברית מדוברת את עיקרי חדשות הפיננסים, הבורסה בתל אביב ובוול סטריט, מט"ח וריבית בנק ישראל, נדל"ן, יוקר המחיה, תקציב המדינה ועסקים גדולים.',
+        'לכל ידיעה תן 2-3 משפטים עם נתונים, מספרים והשלכות. אפס ספורט, בלי מרקדאון ובלי כוכביות.',
         '',
         input
       ].join('\n');
-      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }, Date.now() + 16000, 'minimal');
+      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }, Date.now() + 18000, 'minimal');
       body = responseText(r).replace(/[*#_\[\]]/g, '').replace(/\s+/g, ' ').trim();
     } catch (e) {
-      console.warn('econ tech news synthesis fallback:', e.message);
+      console.warn('finance news synthesis fallback:', e.message);
     }
   }
   if (!body && articles.length) {
-    body = 'עדכון כלכלה והייטק: ' + articles.slice(0, 7).map((a, i) => `ידיעה ${i + 1}: ${a.title}.`).join(' ');
+    body = 'מהדורת הפיננסים, הכלכלה ושוק ההון: ' + articles.slice(0, 8).map((a, i) =>
+      `ידיעה ${i + 1} מ${a.source}: ${a.title}.${a.desc ? ' ' + clip(a.desc, 140) : ''}`
+    ).join(' ');
   }
-  if (!body) body = 'לא הצלחתי לטעון כרגע את מהדורת הכלכלה וההייטק.';
+  if (!body) body = 'לא הצלחתי לטעון כרגע את מהדורת הפיננסים והכלכלה.';
   const speech = `${body}${NEWS_HUB_TAIL_SUB}`;
-  if (articles.length) econTechNewsCache = { at: Date.now(), speech };
+  if (articles.length) financeNewsCache = { at: Date.now(), speech };
   return speech;
 }
+const fetchEconomyTechNewsBriefing = fetchFinanceNewsBriefing;
 
 async function enterNewsHub(s, forceRefresh = false) {
   if (forceRefresh) {
     newsBriefCache.at = 0;
     aiNewsBriefCache.at = 0;
-    econTechNewsCache.at = 0;
+    financeNewsCache.at = 0;
   }
   startJob(s, async t => {
     const dl = Date.now() + 50000;
     const brief = await fetchComprehensiveNewsBriefing(forceRefresh);
     return { pending: await synthesizeReply(t, brief.mainSpeech, dl, 'news_hub', ''), text: brief.mainSpeech };
-  }, 'מושכת ועורכת את עדכון החדשות הרחב כולל טכנולוגיה וכלכלה ללא ספורט');
+  }, 'מושכת ועורכת את מהדורת חדשות ישראל המפורטת ללא ספורט');
   return await holdStep(s, null);
 }
 
@@ -7739,7 +7883,7 @@ async function handleNewsHubKey(s, q) {
       const dl = Date.now() + 45000;
       const brief = await fetchComprehensiveNewsBriefing(false);
       return { pending: await synthesizeReply(t, brief.moreSpeech, dl, 'news_hub', ''), text: brief.moreSpeech };
-    }, 'מכינה את ההרחבה וכתבות העומק הנוספות');
+    }, 'מכינה את הרחבת חדשות ישראל והעולם');
     return await holdStep(s, null);
   }
   if (d === '8') {
@@ -7747,15 +7891,15 @@ async function handleNewsHubKey(s, q) {
       const dl = Date.now() + 50000;
       const speech = await fetchAiTechNewsBriefing(false);
       return { pending: await synthesizeReply(t, speech, dl, 'news_hub', ''), text: speech };
-    }, 'אוספת ועורכת את מהדורת חדשות הבינה המלאכותית והטכנולוגיה');
+    }, 'אוספת ועורכת את מהדורת הטכנולוגיה והבינה המלאכותית');
     return await holdStep(s, null);
   }
   if (d === '9') {
     startJob(s, async t => {
       const dl = Date.now() + 50000;
-      const speech = await fetchEconomyTechNewsBriefing(false);
+      const speech = await fetchFinanceNewsBriefing(false);
       return { pending: await synthesizeReply(t, speech, dl, 'news_hub', ''), text: speech };
-    }, 'אוספת ועורכת את מהדורת הכלכלה, ההייטק והסייבר');
+    }, 'אוספת ועורכת את מהדורת הפיננסים, הכלכלה ושוק ההון');
     return await holdStep(s, null);
   }
   if (d === '4' && LIVE_STREAM_EXT) {
@@ -7990,16 +8134,12 @@ async function handleMenuKey(s, q) {
   const d = digitsOf(q[s.p]);
   if (isRootMenuKey(d)) return 'go_to_folder=/';
   if (d === '1') return await askFor(s, 'דבר אחרי הצליל');
-  if (d === '2') { s.buf = ''; return await kbAsk(s, KB_START); }
+  if (d === '2') return await resumeLastPlace(s);
+  if (d === '3') { s.buf = ''; return await kbAsk(s, KB_START); }
   if (d === '5') return await enterNewsHub(s, false);
-  if (d === '3' || d === '4' || d === '7') {
+  if (d === '4' || d === '7') {
     if (s.ph) s.callerMem = await loadCallerMemory(s.ph);
     const mem = s.callerMem;
-    if (d === '3') {
-      const entry = lastPlayedEntry(mem);
-      if (!entry) return await tapAny(s, 'אין עדיין השמעה קודמת');
-      return await startDirectPlay(s, entry, entry.resume);
-    }
     if (d === '4') {
       const conv = mem && mem.conversations && mem.conversations[0];
       if (!conv) return await tapAny(s, 'אין עדיין שיחה שמורה');
@@ -8047,7 +8187,7 @@ async function turnStep(s, q) {
   if (s.mode === 'ans') {
     const d = digitsOf(q[s.p]);
     if (!/^[0123456789]$/.test(d)) return await tapAny(s, KB_MORE);
-    if (d === '1' || d === '2') s.interruptedLast = true;
+    if (d === '1' || d === '3') s.interruptedLast = true;
     return await handleMenuKey(s, q);
   }
   if (s.mode === 'menu') return await handleMenuKey(s, q);
@@ -8146,7 +8286,6 @@ const mediaPlayerSessions = {};
 async function handlePlayer(req, res) {
   const q = { ...req.query, ...req.body };
   res.type('text/plain');
-  if (q.hangup === 'yes') return res.send('noop');
 
   const ph = phoneOf(q);
   const what = String(q.what || '').replace(/^ivr2:/i, '').replace(/^\/*/, '/');
@@ -8156,12 +8295,27 @@ async function handlePlayer(req, res) {
   const key = String(q.PressKey || '').trim();
   const position = ms > 0 ? { file, ms } : null;
 
+  if (q.hangup === 'yes') {
+    if (ph && dir && position) {
+      await updateCallerMemory(ph, mem => {
+        const entry = mem.library.find(e => e.dir === dir);
+        if (!entry) return;
+        entry.resume = position;
+        entry.lastPlayedMs = Date.now();
+        mem.lastActivity = { type: 'media', entryId: entry.id, title: entry.title, at: Date.now() };
+      }).catch(e => console.error('player hangup position:', e.message));
+    }
+    return res.send('noop');
+  }
+
   if (ph && ['4', '6', '7', '8', '9'].includes(key)) {
     await updateCallerMemory(ph, mem => {
       const entry = mem.library.find(e => e.dir === dir);
       if (!entry) return;
       if (key === '9') { entry.favorite = true; entry.bookmark = position; }
       else if (position) entry.resume = position;
+      entry.lastPlayedMs = Date.now();
+      mem.lastActivity = { type: 'media', entryId: entry.id, title: entry.title, at: Date.now() };
     }).catch(e => console.error('player position:', e.message));
   }
 
@@ -11452,6 +11606,19 @@ async function handleLiveRadio(req, res) {
     return res.send(`read=${menuRef}=${rs.p},no,1,1,9${TAP_EMPTY}`);
   }
 
+  if (ph && rs.lastSavedStation !== st.sub) {
+    rs.lastSavedStation = st.sub;
+    updateCallerMemory(ph, mem => {
+      mem.lastActivity = {
+        type: 'radio',
+        stationSub: st.sub,
+        stationName: st.name,
+        view: rs.view || (st.category === 'tv' ? 'tv' : 'radio'),
+        at: Date.now()
+      };
+    }).catch(() => {});
+  }
+
   const streamer = ensureStationStreamer(st);
   // בוחר עד 2 מקטעים רצופים מתוך מאגר 8 המקטעים להשמעה רציפה חלקה ללא דילוגים
   const pickNextBatch = () => {
@@ -11749,7 +11916,8 @@ module.exports = {
     activeLiveRecordings, recordingBitrateProfile, startLiveRecordingJob, stopLiveRecordingJob,
     scheduleLiveRecording, cancelScheduledRecording, checkScheduledRecordings, hasUpcomingScheduledRecording,
     runRecordLiveStream, handleLiveRadio, handleMediaPlayer, handlePlayer, parseCtl, MENU_OPEN,
-    isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchEconomyTechNewsBriefing,
+    resumeLastPlace, describeLastActivity, GENERAL_NEWS_FEEDS, AI_TECH_FEEDS, FINANCE_NEWS_FEEDS,
+    isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchFinanceNewsBriefing, fetchEconomyTechNewsBriefing,
     needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, mediaPlayerSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,
     WAIT_PHRASES, KB_KEYS, canUseYoutubeDownload, markYoutubeDownloadUsed, DAILY_DOWNLOAD_LIMIT, ytDaily
