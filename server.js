@@ -109,7 +109,7 @@ const {
   deepFindDocuments
 } = require('./deepMediaSearch');
 
-const VERSION = '6.3.0';
+const VERSION = '6.3.1';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -6778,7 +6778,7 @@ async function askModel(t, contents, deadline, opts = {}) {
 }
 
 // ============================================================================
-// מנוע הקול: Google Cloud TTS (Chirp3-HD שדרני אולפני!) -> Wavenet -> Gemini TTS
+// מנוע הקול: Google Cloud TTS (he-IL-Wavenet-D עברית מדויקת, מהיר וזול) -> Standard -> Gemini TTS
 // ============================================================================
 function wav(pcm, rate) {
   const h = Buffer.alloc(44);
@@ -6792,11 +6792,11 @@ function wav(pcm, rate) {
 const CLOUD_TTS_KEY = String(process.env.CLOUD_TTS_API_KEY || MAPS_KEY || '').trim();
 const TTS_ENGINE = String(process.env.TTS_ENGINE || (CLOUD_TTS_KEY ? 'cloud' : 'gemini')).toLowerCase();
 const CLOUD_VOICES = {
-  // Chirp3-HD-Charon: קול שדרן רדיו גברי עמוק, חם, סמכותי ואנושי (ללא רובוטיות!)
-  premium: { male: 'he-IL-Chirp3-HD-Charon', female: 'he-IL-Chirp3-HD-Kore' },
-  standard: { male: 'he-IL-Wavenet-B', female: 'he-IL-Wavenet-A' }
+  // Wavenet-D (גבר) / Wavenet-A (אישה): עברית מדויקת ביותר בגוגל, מהיר פי 2 (~480ms), זול פי 2 (1M תווים חינם/חודש), ללא עיוות pitch!
+  premium: { male: 'he-IL-Wavenet-D', female: 'he-IL-Wavenet-A' },
+  standard: { male: 'he-IL-Standard-D', female: 'he-IL-Standard-A' }
 };
-// אחרי מספר תווים זה בחודש עוברים לקול Wavenet החסכוני יותר
+// אחרי מספר תווים זה בחודש עוברים לקול Standard החסכוני יותר
 const CLOUD_PREMIUM_CHARS = intEnv('CLOUD_TTS_PREMIUM_CHARS', 900000, 0, 100000000);
 const ttsMonth = { month: '', chars: 0 };
 let cloudDownUntil = 0;
@@ -6811,22 +6811,22 @@ function cloudCharsThisMonth() {
 }
 
 function cloudVoiceName(voice) {
-  // ברירת מחדל: קול שדרני גברי חם וטבעי של נחום (he-IL-Chirp3-HD-Charon), אלא אם המתקשר ביקש במפורש קול נשי
+  // ברירת מחדל: קול גברי נקי ומדויק בעברית של נחום (he-IL-Wavenet-D), אלא אם המתקשר ביקש במפורש קול נשי (he-IL-Wavenet-A)
   const gender = voice === VOICE_BY.female ? 'female' : 'male';
   const chosen = gender === 'male' ? process.env.CLOUD_TTS_VOICE_MALE : process.env.CLOUD_TTS_VOICE;
   if (chosen) return chosen;
   return CLOUD_VOICES[cloudCharsThisMonth() < CLOUD_PREMIUM_CHARS ? 'premium' : 'standard'][gender];
 }
 
-// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול (_nahum9_chirp_fast_clean) מחליף אוטומטית את כל ההקלטות לגרסה נקייה ללא ניקוד ובקצב מהיר
-const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum9_chirp_fast_clean';
+// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול (_nahum10_wavenet_d_fast) מחליף אוטומטית את כל ההקלטות ל-Wavenet-D הנקי והמהיר
+const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum10_wavenet_d_fast';
 
-const DEFAULT_SPEAKING_RATE = Number(process.env.CLOUD_TTS_RATE || 1.16) || 1.16;
-const SPEAKING_RATE = { slow: 0.94, normal: DEFAULT_SPEAKING_RATE, fast: 1.32 };
+const DEFAULT_SPEAKING_RATE = Number(process.env.CLOUD_TTS_RATE || 1.12) || 1.12;
+const SPEAKING_RATE = { slow: 0.92, normal: DEFAULT_SPEAKING_RATE, fast: 1.28 };
 
 function normalizeForTts(str) {
   return String(str || '')
-    // הסרת סימני ניקוד עבריים (Chirp3-HD הוגה עברית נקייה בכתיב מלא הרבה יותר טוב מאשר טקסט מנוקד!)
+    // עברית נקייה בכתיב מלא (ללא סימני ניקוד מיותרים)
     .replace(/[\u0591-\u05C7]/g, '')
     .replace(/\b103FM\b/gi, '103 אף אם')
     .replace(/\bFM\b/gi, 'אף אם')
@@ -6839,9 +6839,8 @@ function normalizeForTts(str) {
 }
 
 async function synthCloudPart(part, voiceName, pace, deadline) {
-  const isChirp = /Chirp3-HD/i.test(voiceName);
   const rate = SPEAKING_RATE[pace] || DEFAULT_SPEAKING_RATE;
-  // ב-Chirp3-HD אסור לשלוח pitch (מחזיר 400), אבל speakingRate נתמך מלא ומעניק קצב שדרני מהיר וחד!
+  // ללא שינוי pitch (מונע צליל רובוטי לחלוטין ושומר על קול טבעי וחד ב-8kHz!)
   const audioConfig = {
     audioEncoding: 'LINEAR16',
     sampleRateHertz: 8000,
@@ -6860,7 +6859,6 @@ async function synthCloudPart(part, voiceName, pace, deadline) {
   if (!r.ok || !j.audioContent) {
     const e = new Error('Cloud TTS ' + r.status + ' ' + ((j.error && j.error.message) || '').slice(0, 200));
     e.status = r.status;
-    e.isChirp = isChirp;
     throw e;
   }
   const buf = Buffer.from(j.audioContent, 'base64');
@@ -6879,8 +6877,8 @@ async function cloudTts(text, deadline, o = {}) {
     try {
       pcm = await synthCloudPart(part, name, o.pace, deadline);
     } catch (e) {
-      // גיבוי שקוף אם קול Chirp3-HD לא זמין רגעית -> מעבר מיידי ל-Wavenet בלי להפיל שיחה
-      if (/Chirp3-HD/i.test(name)) {
+      // גיבוי שקוף לקול Standard אם קול Premium לא זמין רגעית
+      if (/Chirp3-HD|Wavenet/i.test(name)) {
         const fbName = CLOUD_VOICES.standard[gender];
         console.warn(`Cloud TTS ${name} failed (${e.message}), falling back to ${fbName}`);
         name = fbName;
