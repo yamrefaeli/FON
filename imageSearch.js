@@ -485,25 +485,105 @@ async function openverseImageUrls(query, { timeoutMs = 7500, limit = 8 } = {}) {
   }
 }
 
-// מנוע חיפוש תמונות מאוחד רב-מקורות עם Wikidata + אינסטגרם אמיתי + זיקוק שאילתות
+// חילוץ שם קובץ מקורי מתוך URL התמונה או כותרת הפוסט/כתבה (במקום found_image_1.jpg גנרי)
+function extractOriginalImageFilename(url, title = '', fallbackSubject = 'image', idx = 0, ext = 'jpg', usedNames = null) {
+  const cleanExt = String(ext || 'jpg').replace(/^\.+/, '').toLowerCase() || 'jpg';
+  const sanitize = (raw) => String(raw || '')
+    .replace(/\.[^.\/]{2,5}$/, '')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/^[_.\-]+|[_.\-]+$/g, '')
+    .slice(0, 72);
+
+  let chosenBase = '';
+
+  // 1. מנסה לחלץ את שם הקובץ המקורי האמיתי מתוך ה-URL (למשל Noa_Kirel_Eurovision_2023.jpg)
+  try {
+    const u = new URL(String(url || ''));
+    const seg = decodeURIComponent((u.pathname || '').split('/').filter(Boolean).pop() || '');
+    const stripped = seg.replace(/\.(?:jpe?g|png|webp|gif|avif)$/i, '').trim();
+    // מתעלם משמות CDN אקראיים/גנריים כמו OIP.abc, th, image, photo, 123456789_n, hash-32-chars
+    const isOpaqueHash = !stripped ||
+      stripped.length < 4 ||
+      /^(?:th|img|image|photo|pic|media|file|thumb|thumbnail|default|unnamed|download|oip\.[a-z0-9_-]+)$/i.test(stripped) ||
+      /^[0-9_\-x]+$/.test(stripped) ||
+      /^[0-9a-f]{16,}$/i.test(stripped) ||
+      /^\d{6,}_[0-9a-f_]+_n$/i.test(stripped) ||
+      /^[A-Za-z0-9_-]{24,}$/.test(stripped) && !/[-_ ]/.test(stripped);
+    if (!isOpaqueHash) {
+      chosenBase = sanitize(stripped);
+    }
+  } catch (e) {}
+
+  // 2. אם ה-URL הוא CDN hash (כמו אינסטגרם/Bing), מפיק שם קובץ מקורי קריא מכותרת הפוסט/כתבה!
+  if (!chosenBase && title) {
+    const cleanTitle = String(title)
+      .replace(/\s*[-|•·–—]\s*(?:Instagram|אינסטגרם|Walla|Ynet|Mako|N12|Wikipedia|ויקיפדיה).*$/i, '')
+      .replace(/https?:\/\/\S+/g, '')
+      .trim();
+    if (cleanTitle.length >= 3) chosenBase = sanitize(cleanTitle);
+  }
+
+  // 3. חלופה נקייה מבוססת נושא החיפוש
+  if (!chosenBase) {
+    chosenBase = sanitize(fallbackSubject) || 'image';
+  }
+
+  let finalName = `${chosenBase}.${cleanExt}`;
+  if (usedNames instanceof Set) {
+    let n = 2;
+    while (usedNames.has(finalName.toLowerCase())) {
+      finalName = `${chosenBase}_${n}.${cleanExt}`;
+      n++;
+    }
+    usedNames.add(finalName.toLowerCase());
+  }
+  return finalName;
+}
+
+// מנוע חיפוש תמונות מאוחד רב-מקורות עם Wikidata + מפה ישראלית + אינסטגרם באנגלית + תמיכה בכמות גדולה (עד 40+ תמונות)
 async function searchWebImagesMultiEngine({
   query,
   queryEnglish = '',
   instagramHandle = '',
   sourceUrl = '',
   preferInstagram = false,
+  webSearchFn = null,
   limit = 16
 }) {
+  const targetPool = Math.min(80, Math.max(20, limit * 2));
   const distilled = distillImageSubject(query, queryEnglish, instagramHandle);
   const isIg = Boolean(preferInstagram || distilled.isInstagram);
 
-  // שלב 0: זיהוי ישות ב-Wikidata כדי לקבל שם אנגלי רשמי + @handle רשמי באינסטגרם (למשל "נועה קירל" -> Noa Kirel + @noakirel, "ישי ריבו" -> @ishayribo_official)!
-  const wd = await lookupWikidataEntity(distilled.subjectHe || distilled.subjectEn).catch(() => null);
-  if (wd) {
-    if (wd.enLabel && (!distilled.subjectEn || /[א-ת]/.test(distilled.subjectEn))) distilled.subjectEn = wd.enLabel;
-    if (wd.igHandle && !distilled.explicitHandle) distilled.handle = wd.igHandle;
-    distilled.wikiTitleHe = wd.heWikiTitle || '';
-    distilled.wikiTitleEn = wd.enWikiTitle || '';
+  // שלב 0: זיהוי ישות (מילון ישראלי + Wikidata P2003 + גיבוי חיפוש) לקבלת שם באנגלית ו-@handle באנגלית באינסטגרם!
+  // (שמות משתמש באינסטגרם הם תמיד באנגלית ASCII בלבד!)
+  try {
+    const { resolveSocialHandles } = require('./deepMediaSearch');
+    const resolved = await resolveSocialHandles(distilled.subjectHe || distilled.subjectEn, {
+      webSearchFn: isIg ? webSearchFn : null,
+      needInstagram: isIg
+    }).catch(() => null);
+    if (resolved) {
+      if (resolved.enName && (!distilled.subjectEn || /[א-ת]/.test(distilled.subjectEn))) distilled.subjectEn = resolved.enName;
+      if (resolved.instagramHandle && !distilled.explicitHandle) distilled.handle = resolved.instagramHandle;
+      if (resolved.wikiTitleHe) distilled.wikiTitleHe = resolved.wikiTitleHe;
+      if (resolved.wikiTitleEn) distilled.wikiTitleEn = resolved.wikiTitleEn;
+    }
+  } catch (e) {}
+
+  if (!distilled.wikiTitleHe && !distilled.handle) {
+    const wd = await lookupWikidataEntity(distilled.subjectHe || distilled.subjectEn).catch(() => null);
+    if (wd) {
+      if (wd.enLabel && (!distilled.subjectEn || /[א-ת]/.test(distilled.subjectEn))) distilled.subjectEn = wd.enLabel;
+      if (wd.igHandle && !distilled.explicitHandle) distilled.handle = wd.igHandle;
+      distilled.wikiTitleHe = wd.heWikiTitle || '';
+      distilled.wikiTitleEn = wd.enWikiTitle || '';
+    }
+  }
+
+  // אימות נוסף: handle באינסטגרם חייב להיות ASCII בלבד (אחרת מתעלמים ומחפשים לפי שם)
+  if (distilled.handle && !/^[a-zA-Z0-9._]{2,32}$/.test(distilled.handle)) {
+    distilled.handle = '';
   }
 
   const subjectTokens = [
@@ -536,57 +616,60 @@ async function searchWebImagesMultiEngine({
     pushItems(direct, 'חילוץ ישיר מהקישור');
   }
 
-  // 2. DuckDuckGo מדורג (שאילתה אחת-שתיים נקיות ומדויקות עם ה-@handle הרשמי!)
+  // 2. DuckDuckGo מדורג — משיכת עד 50+ מועמדים בעזרת שאילתות מדויקות (עם @handle באנגלית לאינסטגרם!)
   const runDdgChain = async () => {
     const collected = [];
     const ddgQueries = [];
+    const perQueryLim = Math.min(45, Math.max(18, Math.ceil(targetPool * 0.75)));
     if (isIg) {
       if (distilled.handle) ddgQueries.push({ q: `site:instagram.com ${distilled.handle}`, igOnly: true, locale: 'il-he', src: `Instagram (@${distilled.handle})` });
       if (distilled.subjectHe) ddgQueries.push({ q: `${distilled.subjectHe} אינסטגרם`, igOnly: false, locale: 'il-he', src: 'תמונות אינסטגרם (עברית)' });
+      if (distilled.subjectEn) ddgQueries.push({ q: `site:instagram.com "${distilled.subjectEn}"`, igOnly: true, locale: 'wt-wt', src: 'Instagram (English)' });
     } else {
       if (distilled.subjectHe) ddgQueries.push({ q: distilled.subjectHe, igOnly: false, locale: 'il-he', src: 'DuckDuckGo Images (עברית)' });
-      else if (distilled.subjectEn) ddgQueries.push({ q: distilled.subjectEn, igOnly: false, locale: 'wt-wt', src: 'DuckDuckGo Images' });
+      if (distilled.subjectEn && distilled.subjectEn.toLowerCase() !== distilled.subjectHe.toLowerCase()) {
+        ddgQueries.push({ q: distilled.subjectEn, igOnly: false, locale: 'wt-wt', src: 'DuckDuckGo Images (English)' });
+      }
     }
     for (let i = 0; i < ddgQueries.length; i++) {
-      if (i > 0) await new Promise(r => setTimeout(r, 350));
+      if (i > 0) await new Promise(r => setTimeout(r, 380));
       const spec = ddgQueries[i];
-      const res = await ddgImageSearch(spec.q, { limit: 16, locale: spec.locale, instagramOnly: spec.igOnly, subjectTokens });
+      const res = await ddgImageSearch(spec.q, { limit: perQueryLim, locale: spec.locale, instagramOnly: spec.igOnly, subjectTokens });
       if (res.length) collected.push({ prio: i + 1, src: spec.src, list: res });
-      if (collected.reduce((sum, c) => sum + c.list.length, 0) >= Math.max(8, limit)) break;
+      if (collected.reduce((sum, c) => sum + c.list.length, 0) >= targetPool) break;
     }
     return collected;
   };
 
-  // 3. מקורות מקבילים אמינים ללא חסימות:
-  // Bing News RSS + og:image מאתרי חדשות ובידור בישראל, גלריית ויקיפדיה (עברית+אנגלית), ו-Bing Images מסונן רלוונטיות!
+  // 3. מקורות מקבילים אמינים ללא חסימות (מותאמים לכמות המבוקשת):
   const newsQuery = isIg
     ? `${distilled.subjectHe || distilled.subjectEn} אינסטגרם`
     : (distilled.subjectHe || distilled.subjectEn);
 
   const parallelJobs = [
     runDdgChain(),
-    bingNewsAndMediaImages(newsQuery, { limit: 10, mkt: /[א-ת]/.test(newsQuery) ? 'he-IL' : 'en-US' })
+    bingNewsAndMediaImages(newsQuery, { limit: Math.min(18, Math.max(10, Math.ceil(limit * 0.6))), mkt: /[א-ת]/.test(newsQuery) ? 'he-IL' : 'en-US' })
       .then(r => [{ prio: 3, src: isIg ? 'תמונות אינסטגרם ותקשורת' : 'תמונות מהרשת והתקשורת', list: r }]),
     wikimediaAndWikiImageUrls(distilled.subjectEn || distilled.subjectHe, {
       hebrew: true,
       wikiTitleHe: distilled.wikiTitleHe || '',
       wikiTitleEn: distilled.wikiTitleEn || '',
-      limit: 10
+      limit: Math.min(20, Math.max(10, Math.ceil(limit * 0.5)))
     }).then(r => [{ prio: 5, src: 'ויקיפדיה וויקישיתוף', list: r }])
   ];
 
   if (distilled.subjectEn) {
     parallelJobs.push(
-      bingImageUrls(isIg ? `${distilled.subjectEn} instagram` : distilled.subjectEn, { limit: 12, subjectTokens })
+      bingImageUrls(isIg ? `${distilled.subjectEn} instagram` : distilled.subjectEn, { limit: Math.min(28, Math.max(12, limit)), subjectTokens })
         .then(r => [{ prio: 4, src: 'Bing Images', list: r }])
     );
     if (!isIg) {
       parallelJobs.push(
-        openverseImageUrls(distilled.subjectEn, { limit: 8 })
+        openverseImageUrls(distilled.subjectEn, { limit: Math.min(18, Math.max(8, Math.ceil(limit * 0.5))) })
           .then(r => [{ prio: 6, src: 'Openverse', list: r }])
       );
       parallelJobs.push(
-        flickrPublicImageUrls(distilled.subjectEn, { limit: 8 })
+        flickrPublicImageUrls(distilled.subjectEn, { limit: Math.min(16, Math.max(8, Math.ceil(limit * 0.5))) })
           .then(r => [{ prio: 7, src: 'Flickr', list: r }])
       );
     }
@@ -602,7 +685,7 @@ async function searchWebImagesMultiEngine({
   buckets.sort((a, b) => a.prio - b.prio);
   for (const b of buckets) pushItems(b.list, b.src);
 
-  const finalItems = items.slice(0, Math.max(limit, 24));
+  const finalItems = items.slice(0, Math.max(limit, 30));
   return {
     urls: finalItems.map(x => x.url),
     items: finalItems,
@@ -614,6 +697,7 @@ async function searchWebImagesMultiEngine({
 module.exports = {
   WIKI_UA,
   distillImageSubject,
+  extractOriginalImageFilename,
   lookupWikidataEntity,
   ddgImageSearch,
   bingNewsAndMediaImages,

@@ -530,8 +530,8 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
         <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:720px;width:100%;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 6px 24px rgba(15,23,42,0.08);direction:rtl;">
           <tr>
             <td dir="rtl" align="right" style="background-color:#1e3a8a;background:linear-gradient(135deg,#1e3a8a 0%,#2563eb 60%,#0ea5e9 100%);padding:24px 28px;color:#ffffff;direction:rtl;text-align:right;">
-              <div dir="rtl" style="display:inline-block;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.28);border-radius:999px;padding:3px 12px;font-size:12px;font-weight:600;color:#ffffff;margin-bottom:10px;">✨ ${escXml(badgeText || 'קו AI הסוכנותי • תהילה')}</div>
-              <h1 dir="rtl" align="right" style="margin:0;font-size:22px;font-weight:700;line-height:1.4;color:#ffffff;direction:rtl;text-align:right;unicode-bidi:embed;">${escXml(subject || 'סיכום ומסמכים מקו AI')}</h1>
+              <div dir="rtl" style="display:inline-block;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.28);border-radius:999px;padding:3px 12px;font-size:12px;font-weight:600;color:#ffffff;margin-bottom:10px;">✨ ${escXml(badgeText || 'נחום AI • העוזר האישי שלך')}</div>
+              <h1 dir="rtl" align="right" style="margin:0;font-size:22px;font-weight:700;line-height:1.4;color:#ffffff;direction:rtl;text-align:right;unicode-bidi:embed;">${escXml(subject || 'סיכום ומסמכים מאת נחום AI')}</h1>
             </td>
           </tr>
           <tr>
@@ -542,7 +542,7 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
           </tr>
           <tr>
             <td dir="rtl" align="center" style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:12.5px;color:#64748b;text-align:center;direction:rtl;">
-              ${escXml(footerNote || 'נשלח אוטומטית על ידי תהילה — מערכת קו AI הסוכנותית • ימות המשיח')}
+              ${escXml(footerNote || 'נשלח על ידי נחום AI — העוזר האישי החכם שלך • ימות המשיח')}
             </td>
           </tr>
         </table>
