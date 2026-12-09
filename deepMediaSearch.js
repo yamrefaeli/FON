@@ -303,6 +303,186 @@ async function deepScrapeTelegramChannel(channelOrName, {
   return { channel: ch, items: collected.slice(0, limit), resolved: resolvedInfo };
 }
 
+// ערוצי מפתח ישראליים גדולים בטלגרם לחיפוש כללי מקביל (?q=) כשאין שם ערוץ מדויק
+const TELEGRAM_GLOBAL_SEARCH_CHANNELS = [
+  'yinonews',
+  'amitsegal',
+  'abualiexpress',
+  'now14_israel',
+  'N12Updates',
+  'kann_news',
+  'ynetalerts',
+  'bhol_news'
+];
+
+// שאיבת פוסט בודד מכל ערוץ טלגרם ציבורי בעולם (וידאו ישיר + טקסט פוסט מלא + תאריך)
+async function fetchSingleTelegramPost(postUrl, timeoutMs = 8500) {
+  const m = /(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?([a-zA-Z0-9_]{3,64})\/(\d+)/i.exec(String(postUrl || ''));
+  if (!m) return null;
+  const channel = m[1];
+  const postId = Number(m[2]) || 0;
+  const candidates = [
+    `https://t.me/${channel}/${postId}?embed=1&single=1`,
+    `https://t.me/s/${channel}/${postId}`
+  ];
+  for (const target of candidates) {
+    try {
+      const html = await fetchTextQuick(target, timeoutMs);
+      if (!html || !html.includes('tgme_widget_message')) continue;
+      const { posts } = parseTelegramHtmlPosts(html, channel);
+      const exact = posts.find(p => p.postId === postId) || posts[0];
+      if (exact) return exact;
+    } catch (e) {}
+  }
+  return null;
+}
+
+function cleanGeneralMediaQuery(raw) {
+  let s = String(raw || '')
+    .replace(/(?<![א-תa-zA-Z])(?:תוריד|תמשוך|משוך|תמצא|תחפש|חפש|שלח|לי|סרטונים|סרטון|וידאו|קליפים|קליפ|רילס|ריל|אחרונים|האחרונים|ספציפיים|מטלגרם|בטלגרם|טלגרם|מאינסטגרם|באינסטגרם|אינסטגרם|עם\s+הפוסט(?:ים)?|למייל|\d+)(?![א-תa-zA-Z])/gi, ' ')
+    .replace(/[?"'״׳,!.:;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // הסרת מילות יחס פותחות/סוגרות (כמו "על ירושלים" -> "ירושלים", "של נאום נתניהו" -> "נאום נתניהו")
+  for (let i = 0; i < 3; i++) {
+    s = s.replace(/^(?:על|של|את|עם|לגבי|בנושא|אודות|ל|מ|ב|ה)\s+/i, '').replace(/\s+(?:על|של|את|עם|לגבי|בנושא|אודות)$/i, '').trim();
+  }
+  return s;
+}
+
+// חיפוש כללי וחופשי בטלגרם לפי שם/נושא/אירוע (גם בלי שם ערוץ מדויק!) — מחזיר סרטונים + הפוסטים המלאים
+async function searchTelegramGlobalVideos({
+  query = '',
+  mediaType = 'video',
+  limit = 6,
+  webSearchFn = null
+} = {}) {
+  const raw = String(query || '').trim();
+  const cleanKw = cleanGeneralMediaQuery(raw) || raw;
+  if (!cleanKw) return { query: '', items: [], channelsSearched: [] };
+
+  const want = String(mediaType || 'video').toLowerCase();
+  const matchesWant = (p) => {
+    if (!p) return false;
+    if (want === 'video') return !!(p.hasDirectVideo || p.hasVideoTag);
+    if (want === 'audio') return !!(p.type === 'audio' || p.hasDirectVideo);
+    if (want === 'photo') return !!(p.photos && p.photos.length);
+    return true;
+  };
+
+  const collected = [];
+  const seen = new Set();
+  const channelsUsed = new Set();
+  const addPost = (p) => {
+    if (!p || !matchesWant(p)) return;
+    const key = p.postSlug || `${p.channel}_${p.postId}_${(p.title || '').slice(0, 24)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (p.channel) channelsUsed.add(p.channel);
+    collected.push(p);
+  };
+
+  // פונקציית עזר: סריקה מקבילה של ערוצי המפתח בטלגרם עם ?q=<keyword>
+  const searchChannelsParallel = async (kw, chList) => {
+    const res = await Promise.allSettled(chList.map(async ch => {
+      const url = `https://t.me/s/${encodeURIComponent(ch)}?q=${encodeURIComponent(kw)}`;
+      const html = await fetchTextQuick(url, 8000);
+      if (!html || !html.includes('tgme_widget_message')) return [];
+      const { posts } = parseTelegramHtmlPosts(html, ch);
+      return posts.filter(matchesWant).slice(0, 4);
+    }));
+    for (const r of res) {
+      if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+        for (const p of r.value) addPost(p);
+      }
+    }
+  };
+
+  // אם המשתמש הזין רק שם של ערוץ מוכר (למשל "ינון מגל" בלבד) -> נסרוק את הערוץ עצמו ישירות + גם נבדוק אם יש עוד מילות נושא
+  const matchedMapRow = ISRAELI_SOCIAL_MAP.find(row => row.tg && row.match.test(cleanKw));
+  const extraAfterChannel = matchedMapRow ? cleanGeneralMediaQuery(cleanKw.replace(matchedMapRow.match, ' ')) : '';
+
+  if (matchedMapRow && !extraAfterChannel) {
+    const directRes = await deepScrapeTelegramChannel(matchedMapRow.tg, {
+      mediaType: want,
+      limit,
+      maxPages: 4,
+      webSearchFn
+    }).catch(() => ({ items: [] }));
+    for (const p of (directRes.items || [])) addPost(p);
+    if (collected.length >= limit) {
+      return { query: cleanKw, channel: matchedMapRow.tg, items: collected.slice(0, limit), channelsSearched: [...channelsUsed] };
+    }
+  }
+
+  // שכבה 1: סריקה מקבילה על 8 ערוצי החדשות והסרטונים המובילים בטלגרם (חיפוש מובנה ?q= של טלגרם!)
+  const kwToUse = extraAfterChannel || cleanKw;
+  const primaryChannels = matchedMapRow && matchedMapRow.tg
+    ? [matchedMapRow.tg, ...TELEGRAM_GLOBAL_SEARCH_CHANNELS.filter(c => c !== matchedMapRow.tg)]
+    : TELEGRAM_GLOBAL_SEARCH_CHANNELS;
+  await searchChannelsParallel(kwToUse, primaryChannels);
+
+  // שכבה 2: חיפוש פתוח בכל טלגרם הציבורי דרך webSearchFn (מוצא ערוצים ופוסטים ספציפיים מכל העולם!)
+  if (typeof webSearchFn === 'function' && collected.length < limit) {
+    const webQueries = [
+      `"t.me/" "${kwToUse}"`,
+      `site:t.me "${kwToUse}"`
+    ];
+    const directPostUrls = new Set();
+    const extraChannels = new Set();
+    for (const wq of webQueries) {
+      try {
+        const txt = await webSearchFn(wq);
+        for (const m of String(txt || '').matchAll(/https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,40})\/(\d+)/gi)) {
+          directPostUrls.add(`https://t.me/${m[1]}/${m[2]}`);
+          extraChannels.add(m[1]);
+        }
+        for (const m of String(txt || '').matchAll(/https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,40})(?:[/?#\s]|$)/gi)) {
+          if (!/^(?:joinchat|addstickers|share|iv|proxy|socks|s|c)$/i.test(m[1])) extraChannels.add(m[1]);
+        }
+      } catch (e) {}
+      if (directPostUrls.size >= limit) break;
+    }
+
+    if (directPostUrls.size) {
+      const fetched = await Promise.allSettled([...directPostUrls].slice(0, 8).map(u => fetchSingleTelegramPost(u, 8000)));
+      for (const r of fetched) {
+        if (r.status === 'fulfilled' && r.value) addPost(r.value);
+      }
+    }
+    const newChans = [...extraChannels].filter(c => !primaryChannels.includes(c)).slice(0, 4);
+    if (newChans.length && collected.length < limit) {
+      await searchChannelsParallel(kwToUse, newChans);
+    }
+  }
+
+  // שכבה 3: Query Relaxation — אם השאילתה מורכבת מכמה מילים וחזרו מעט מדי תוצאות, מפשטים למילות המפתח המהותיות!
+  const words = kwToUse.split(/\s+/).filter(w => w.length >= 2 && !/^(?:של|על|את|עם|אל|מן|לגבי|בנושא|אודות|הכי|חדש|אחרון|היום|אתמול)$/i.test(w));
+  if (collected.length < Math.min(limit, 3) && words.length >= 2) {
+    const shortKw = words.length >= 3 ? words.slice(0, 2).join(' ') : words[words.length - 1];
+    if (shortKw && shortKw !== kwToUse) await searchChannelsParallel(shortKw, primaryChannels.slice(0, 6));
+    if (collected.length < Math.min(limit, 2) && words.length >= 2) {
+      const longestWord = [...words].sort((a, b) => b.length - a.length)[0];
+      if (longestWord && longestWord !== shortKw && longestWord !== kwToUse) {
+        await searchChannelsParallel(longestWord, primaryChannels.slice(0, 6));
+      }
+    }
+  }
+
+  // מיון חכם: סרטוני MP4 ישירים קודם, ובתוכם לפי תאריך פרסום (החדשים ביותר קודם!)
+  collected.sort((a, b) => {
+    if (Boolean(b.hasDirectVideo) !== Boolean(a.hasDirectVideo)) return b.hasDirectVideo ? 1 : -1;
+    return (b.publishedAtMs || 0) - (a.publishedAtMs || 0);
+  });
+
+  return {
+    query: kwToUse,
+    channel: channelsUsed.size === 1 ? [...channelsUsed][0] : '',
+    items: collected.slice(0, limit),
+    channelsSearched: [...channelsUsed]
+  };
+}
+
 // חילוץ מטא-דאטה וכיתוב פוסט מלא מעמוד אינסטגרם ציבורי (embed/captioned או og:description)
 async function extractInstagramPostMeta(url, timeoutMs = 8000) {
   const m = /instagram\.com\/(?:[a-zA-Z0-9_.]+\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})/i.exec(String(url || ''));
@@ -353,9 +533,10 @@ async function extractInstagramPostMeta(url, timeoutMs = 8000) {
   return null;
 }
 
-// חיפוש וידאו/Reels באינסטגרם (תמיד עם שם משתמש באנגלית + חיפוש רב-שכבתי + שמירת הקשר הפוסט!)
+// חיפוש וידאו/Reels באינסטגרם — גם לפי חשבון (@handle) וגם חיפוש כללי חופשי לפי שם/נושא!
 async function searchInstagramVideos({ query = '', instagramHandle = '', limit = 6, webSearchFn = null } = {}) {
   const rawQ = String(query || '').trim();
+  const cleanTopic = cleanGeneralMediaQuery(rawQ) || rawQ;
   const reels = [];
   const postsFallback = [];
   const seen = new Set();
@@ -381,10 +562,14 @@ async function searchInstagramVideos({ query = '', instagramHandle = '', limit =
     };
   }
 
-  if (!handle && rawQ) {
-    const info = await resolveSocialHandles(rawQ, { webSearchFn, needInstagram: true });
-    handle = info.instagramHandle || '';
-    enName = info.enName || '';
+  // מנסים לזהות חשבון מוכר רק אם החיפוש מזכיר ישות/אדם מוכר (לא נכשלים אם זה חיפוש כללי לפי נושא!)
+  const isLikelyGeneralTopic = cleanTopic.split(/\s+/).length >= 3 && !instagramHandle;
+  if (!handle && cleanTopic) {
+    const info = await resolveSocialHandles(cleanTopic, { webSearchFn: isLikelyGeneralTopic ? null : webSearchFn, needInstagram: !isLikelyGeneralTopic }).catch(() => null);
+    if (info) {
+      if (!isLikelyGeneralTopic && info.instagramHandle) handle = info.instagramHandle;
+      if (info.enName) enName = info.enName;
+    }
   }
 
   const pushCandidate = (kindRaw, code, titleHint = '', postTextHint = '') => {
@@ -398,7 +583,7 @@ async function searchInstagramVideos({ query = '', instagramHandle = '', limit =
       kind,
       url: canonical,
       handle: handle || '',
-      title: cleanTitle ? cleanTitle.slice(0, 110) : (handle ? `סרטון אינסטגרם של @${handle} (${code})` : `סרטון אינסטגרם (${enName || rawQ} - ${code})`),
+      title: cleanTitle ? cleanTitle.slice(0, 110) : (handle ? `סרטון אינסטגרם של @${handle} (${code})` : `סרטון אינסטגרם (${enName || cleanTopic} - ${code})`),
       postText: String(postTextHint || cleanTitle || '').trim().slice(0, 1500)
     };
     if (kind === 'reel' || kind === 'tv') reels.push(entry);
@@ -412,15 +597,21 @@ async function searchInstagramVideos({ query = '', instagramHandle = '', limit =
     }
   };
 
-  // שכבה 1: חיפוש רשת חי (Groq browser_search) — הכי טוב למציאת קישורי /reel/ ישירים
+  // שכבה 1: חיפוש רשת חי (Groq browser_search) — תומך גם בחשבון וגם בחיפוש חופשי לפי שם/נושא!
   if (typeof webSearchFn === 'function') {
     const queries = [];
     if (handle) {
       queries.push(`"instagram.com/reel" "${handle}" OR "instagram.com/${handle}/reel"`);
-      queries.push(`site:instagram.com "${handle}" reel`);
+      if (cleanTopic && cleanTopic.toLowerCase() !== handle.toLowerCase()) {
+        queries.push(`"instagram.com/reel" "${cleanTopic}"`);
+      }
+    } else {
+      queries.push(`"instagram.com/reel" "${cleanTopic}"`);
+      if (enName && enName.toLowerCase() !== cleanTopic.toLowerCase()) {
+        queries.push(`"instagram.com/reel" "${enName}"`);
+      }
+      queries.push(`site:instagram.com "${cleanTopic}" reel`);
     }
-    const qBase = enName || rawQ;
-    if (qBase) queries.push(`"instagram.com/reel" "${qBase}"`);
     for (const q of queries.slice(0, 3)) {
       try {
         const resTxt = await webSearchFn(q);
@@ -430,15 +621,15 @@ async function searchInstagramVideos({ query = '', instagramHandle = '', limit =
     }
   }
 
-  // שכבה 2: מנוע החיפוש הפנימי של imageSearch (DDG Images) ששולף URLs אמיתיים של פוסטים ורילס עם כותרות/כיתובים!
+  // שכבה 2: מנוע החיפוש הפנימי של imageSearch (DDG Images) — גם לפי handle וגם לפי נושא כללי חופשי!
   if (reels.length < limit) {
     try {
       const imgSearch = require('./imageSearch.js');
       if (imgSearch && typeof imgSearch.ddgImageSearch === 'function') {
         const ddgQueries = handle
-          ? [`site:instagram.com ${handle} reel`, `site:instagram.com ${handle}`]
-          : [`site:instagram.com ${enName || rawQ} reel`, `site:instagram.com ${rawQ}`];
-        for (const dq of ddgQueries) {
+          ? [`site:instagram.com ${handle} reel`, `site:instagram.com ${cleanTopic} reel`, `site:instagram.com ${handle}`]
+          : [`site:instagram.com ${cleanTopic} reel`, ...(enName ? [`site:instagram.com ${enName} reel`] : []), `site:instagram.com ${cleanTopic}`];
+        for (const dq of [...new Set(ddgQueries)].slice(0, 3)) {
           const hits = await imgSearch.ddgImageSearch(dq, { limit: Math.max(25, limit * 4), locale: 'il-he', instagramOnly: true }).catch(() => []);
           for (const h of hits) {
             const m = /instagram\.com\/(?:[a-zA-Z0-9_.]+\/)?(reel|reels|p|tv)\/([a-zA-Z0-9_-]{6,22})/i.exec(h.pageUrl || '');
@@ -766,6 +957,8 @@ module.exports = {
   resolveSocialHandles,
   parseTelegramHtmlPosts,
   deepScrapeTelegramChannel,
+  fetchSingleTelegramPost,
+  searchTelegramGlobalVideos,
   extractInstagramPostMeta,
   searchInstagramVideos,
   splitPdfBuffer,

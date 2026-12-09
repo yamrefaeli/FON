@@ -101,6 +101,7 @@ const {
 const {
   resolveSocialHandles,
   deepScrapeTelegramChannel,
+  searchTelegramGlobalVideos,
   extractInstagramPostMeta,
   searchInstagramVideos,
   splitPdfBuffer,
@@ -108,7 +109,7 @@ const {
   deepFindDocuments
 } = require('./deepMediaSearch');
 
-const VERSION = '6.2.1';
+const VERSION = '6.3.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -1282,8 +1283,8 @@ const GROUP_RULES = {
   media: [
     'מדיה, יוטיוב, טלגרם, אינסטגרם, ספרים והקלטות:',
     '- שיר או זמר: find_songs (מחפש ב-SoundCloud, Audius, Internet Archive, אתרי מוזיקה ויוטיוב).',
-    '- טלגרם ואינסטגרם עומק + הורדת סרטונים מרובים יחד (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם", "3 רילס מאינסטגרם של נועה קירל", או "10 תמונות מאינסטגרם ו-5 סרטונים מטלגרם"): email_media תומך ב-item_ids (עד 10 סרטונים!), וגם ב-count (1 עד 10) + source="telegram"|"instagram"|"youtube" + telegram_channel / instagram_handle / query! בכל שליחה מטלגרם או מאינסטגרם מצורף אוטומטית בגוף המייל גם הטקסט המלא של הפוסט שבו פורסם כל סרטון כדי להבין את ההקשר. אפשר להפעיל במקביל search_and_email_images וגם email_media באותו שלב — שתי המשימות מאושרות יחד בהקשה אחת על 1!',
-    '- לסריקת רשימת פוסטים/סרטונים בטלגרם או אינסטגרם לפני בחירה: search_global_media עם source="telegram" או source="instagram" (זכור: שמות משתמש באינסטגרם ובטלגרם הם תמיד באנגלית — הכלים מזהים אוטומטית מהשם בעברית!).',
+    '- טלגרם ואינסטגרם עומק + חיפוש כללי חופשי של סרטונים לפי נושא/שם (גם בלי שם ערוץ או חשבון מדויק! למשל "תמצא בטלגרם סרטונים על נאום נתניהו ותוריד עם הפוסט", "3 רילס מאינסטגרם על מתכון לחלה", "5 סרטונים אחרונים של ינון מגל", או "10 תמונות מאינסטגרם ו-5 סרטונים מטלגרם"): email_media תומך ב-item_ids (עד 10 סרטונים!), וגם ב-count (1 עד 10) + source="telegram"|"instagram"|"youtube" + telegram_channel / instagram_handle / query! בכל שליחה מטלגרם או אינסטגרם מצורף אוטומטית בגוף המייל הטקסט המלא של הפוסט שבו פורסם כל סרטון להבנת ההקשר. אפשר להפעיל במקביל search_and_email_images וגם email_media באותו שלב — שתי המשימות מאושרות יחד בהקשה אחת על 1!',
+    '- לסריקת רשימת פוסטים/סרטונים בטלגרם או אינסטגרם (לפי ערוץ/חשבון או חיפוש כללי חופשי לפי נושא/שם): search_global_media עם source="telegram" או source="instagram".',
     '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי): find_and_email_document.',
     '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד אחד או כמה סרטונים למייל (email_media עם item_id או item_ids).',
     '- נגן ההשמעות השמורות (שלוחה 8 או מקש 0 בתפריט): מאפשר ניווט, העברה לתתי-תיקיות (מקש 6 בהשמעה) ושליחה למייל תוך כדי השמעה (מקש 4 בהשמעה). גם my_library תומך בתיקיות, העברה ושליחה למייל.',
@@ -1297,7 +1298,7 @@ const GROUP_RULES = {
     '- פרויקט, קוד, תוכנה שלמה מרובת קבצים או ניתוח עומק חינמי: deep_reasoning_expert (task_prompt באנגלית).',
     '- רק כשמבקשים במפורש מודל Gemini בתשלום (ניאון / קרבון / גוגל סרץ\' רשמי): gemini_paid_expert. לבדיקת מודלים חדשים או עדכון משתנים ב-Render לבקשה מפורשת: manage_render_models.',
     '- חיפוש והורדת ספרים/מסמכי PDF (מהטלגרם ומהרשת, עם החלפת שאילתות אוטומטית ופיצול PDF לחלקים): find_and_email_document.',
-    '- הורדת אתרים ודפי HTML ושמירתם/שליחתם למייל (כנפרד או ב-ZIP): download_webpage.',
+    '- הורדת אתרים ודפי HTML נקיים ומלאים (mode="both"|"clean"|"full", כולל איתור אוטומטי של אתר לפי שם ב-query) וגם הורדת דוח HTML נקי ומלא של השרתים (servers_report=true) ושליחה למייל (כנפרד או ב-ZIP): download_webpage.',
     '- קבצים, תוכנות, Word ו-ZIP: create_and_email_files תומך בקבצים נפרדים, בפרויקט מלא, ב-session_file_ids קיימים ובאריזה ל-ZIP (bundle_as_zip=true).',
     '- תמונות: generate_image (תומך גם ב-prompts מרובים + bundle_as_zip) ו-search_and_email_images (תומך ב-1 עד 40 תמונות בדיוק לפי הכמות שהמשתמש ביקש, שומר שמות קבצים מקוריים, וממיר שמות ישראליים לשם המשתמש האנגלי באינסטגרם!).',
     '- קבצי השיחה הקיימים: manage_session_files (קריאה, עריכה, שינוי שם, אריזה ל-ZIP, המרה/חיתוך, השמעה ושליחה למייל בלי לייצר/להוריד מחדש).',
@@ -3464,15 +3465,18 @@ async function runGenerateAudio(args, s, deadline) {
 // ============================================================================
 const DOWNLOAD_WEBPAGE_DECL = {
   name: 'download_webpage',
-  description: 'Download 1 to 5 websites/webpages as complete standalone HTML files, save them in sessionFiles, and optionally email them separately or packed in a .zip archive.',
+  description: 'Download 1 to 5 websites/webpages as CLEAN readable HTML, FULL original server HTML, or BOTH ("both"|"clean"|"full"), OR generate a complete clean HTML status/diagnostics report of the Nahum AI & downloader servers (servers_report=true)! Also supports searching a site URL automatically by name via "query" if caller did not dictate an exact URL.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מורידה את עמוד האינטרנט כקובץ HTML"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד את ה-HTML הנקי והמלא ושולח למייל"' },
       url: { type: 'STRING', description: 'Primary http/https URL to download as HTML' },
       urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional list of up to 5 URLs' },
-      send_email: { type: 'BOOLEAN', description: 'If true, email the downloaded HTML file(s) immediately (with email confirmation)' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack the HTML page(s) into a .zip archive' },
+      query: { type: 'STRING', description: 'Optional website name or search query (e.g. "כלכליסט", "ויקיפדיה מודיעין עילית") when caller did not give an exact URL' },
+      mode: { type: 'STRING', description: '"both" (saves/emails BOTH clean readable HTML and full raw HTML!), "clean" (clean ad-free/script-free readable HTML), or "full" (complete raw HTML with <base>, default)' },
+      servers_report: { type: 'BOOLEAN', description: 'Set true when caller asks for a clean & full HTML report of the servers (Nahum main server, fon-downloader, edge cache, Yemot, models & health)' },
+      send_email: { type: 'BOOLEAN', description: 'If true (default), email the downloaded HTML file(s) immediately (with email confirmation)' },
+      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack the HTML file(s) into a .zip archive' },
       zip_filename: { type: 'STRING', description: 'Optional ZIP filename' },
       recipient_email: { type: 'STRING', description: 'Optional recipient email' }
     },
@@ -3480,12 +3484,160 @@ const DOWNLOAD_WEBPAGE_DECL = {
   }
 };
 
+// המרת דף HTML גולמי ל-HTML נקי, יפה, עצמאי וקריא (ללא סקריפטים, מעקבים ופרסומות)
+function buildCleanReadableHtml(rawHtml, sourceUrl, title) {
+  let body = String(rawHtml || '');
+  const articleM = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(body)
+    || /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(body)
+    || /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(body);
+  if (articleM) body = articleM[1];
+  // ניקוי תגיות מסוכנות/רועשות (scripts, styles, iframes, forms, nav/footer רועשים, תגובות HTML)
+  body = body
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style|noscript|iframe|object|embed|svg|canvas|template)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|iframe|embed|object|link|meta)\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
+    .replace(/href\s*=\s*["']\s*javascript:[^"']*["']/gi, 'href="#"');
+
+  const isHebrew = /[א-ת]/.test(title + body.slice(0, 2000));
+  const dir = isHebrew ? 'rtl' : 'ltr';
+  const lang = isHebrew ? 'he' : 'en';
+  const safeTitle = String(title || sourceUrl || 'עמוד נקי').replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  const safeUrl = String(sourceUrl || '').replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  const stamp = nowIsraelInfo().humanHe;
+
+  return `<!DOCTYPE html>
+<html lang="${lang}" dir="${dir}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  ${sourceUrl ? `<base href="${safeUrl}">` : ''}
+  <title>${safeTitle} — גרסה נקייה</title>
+  <style>
+    :root { color-scheme: light; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; background: #f4f6fa; color: #182230; margin: 0; padding: 24px 16px; line-height: 1.75; }
+    .sheet { max-width: 860px; margin: 0 auto; background: #fff; border-radius: 14px; box-shadow: 0 6px 24px rgba(15,23,42,0.08); overflow: hidden; }
+    .hdr { background: linear-gradient(135deg, #0f2942, #1d4e89); color: #fff; padding: 22px 28px; }
+    .hdr h1 { margin: 0 0 8px; font-size: 22px; line-height: 1.35; }
+    .hdr .meta { font-size: 13px; opacity: 0.9; word-break: break-all; }
+    .hdr a { color: #bae6fd; }
+    .content { padding: 26px 28px; font-size: 16px; overflow-wrap: anywhere; }
+    .content img { max-width: 100%; height: auto; border-radius: 8px; margin: 12px 0; }
+    .content table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }
+    .content th, .content td { border: 1px solid #d7e0ec; padding: 8px 10px; text-align: start; }
+    .content th { background: #f1f5f9; }
+    .content pre, .content code { background: #f1f5f9; border-radius: 6px; padding: 2px 6px; direction: ltr; unicode-bidi: embed; }
+    .content pre { padding: 12px; overflow-x: auto; }
+    .content blockquote { border-inline-start: 4px solid #1d4e89; margin: 14px 0; padding: 6px 14px; background: #f8fafc; }
+    .ftr { padding: 14px 28px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <header class="hdr">
+      <h1>${safeTitle}</h1>
+      <div class="meta">הורד ונוקה ע"י נחום AI • ${stamp}${safeUrl ? ` • <a href="${safeUrl}" target="_blank" rel="noopener">${safeUrl}</a>` : ''}</div>
+    </header>
+    <main class="content">${body}</main>
+    <footer class="ftr">גרסת HTML נקייה ללא סקריפטים ומעקבים • נחום AI ${VERSION}</footer>
+  </div>
+</body>
+</html>`;
+}
+
+// הפקת דוח HTML נקי ומלא של כל השרתים הפעילים (ללא שום סודות או טוקנים!)
+async function buildFullServersHtmlReport(deadline) {
+  const info = nowIsraelInfo();
+  const u = usageSummary();
+  const paidCfg = getPaidModelConfig();
+  const [dlHealth, edgeStats] = await Promise.all([
+    process.env.FON_DOWNLOADER_URL ? checkFonDownloaderHealth(Math.min(12000, Math.max(4000, deadline - Date.now()))).catch(e => ({ ok: false, error: e.message })) : Promise.resolve(null),
+    (process.env.EDGE_CACHE_URL || process.env.FON_DOWNLOADER_URL)
+      ? safeFetch(`${edgeCacheBase()}/cache/stats`, { timeoutMs: 9000, headers: downloaderHeaders(false) }).then(r => r.ok ? r.json() : null).catch(() => null)
+      : Promise.resolve(null)
+  ]);
+
+  const bodyMd = [
+    `## 1. שרת ראשי (נחום AI)`,
+    `- **כתובת שרת:** ${PUBLIC_URL || 'https://fon-lhp3.onrender.com'}`,
+    `- **גרסה פעילה:** \`${VERSION}\``,
+    `- **שעון ישראל:** ${info.humanHe}`,
+    `- **מודלי טקסט (חינמיים):** \`${TEXT_MODELS.join(', ')}\``,
+    `- **מודלי תשלום Opt-in:** ${getPaidGeminiKeys().length ? `מוגדר (${getPaidGeminiKeys().length} מפתחות • \`${paidCfg.neon}\`, \`${paidCfg.carbon}\`, \`${paidCfg.lyria}\`)` : 'כבוי'}`,
+    `- **מנוע קול (TTS):** ${TTS_ENGINE === 'cloud' ? `Google Cloud TTS (\`${cloudVoiceName(VOICE)}\`, קצב \`${DEFAULT_SPEAKING_RATE}\`)` : 'Gemini TTS'} | גיבוי: \`${TTS_LIST.join(', ')}\``,
+    `- **מנוע חשיבה עמוקה:** \`${GROQ_REASONING_MODELS.join(', ')}\``,
+    `- **שגיאת קול אחרונה:** ${cloudLastError || 'אין'}`,
+    ``,
+    `## 2. שרת ההורדות (fon-downloader)`,
+    `- **כתובת שרת:** ${process.env.FON_DOWNLOADER_URL || 'לא מוגדר'}`,
+    dlHealth ? `- **סטטוס בריאות:** ${dlHealth.ok ? 'תקין ופעיל (OK)' : `שגיאה (${dlHealth.error || 'לא זמין'})`}` : '- **סטטוס בריאות:** לא מוגדר',
+    dlHealth && dlHealth.ytdlp_version ? `- **גרסת yt-dlp:** \`${dlHealth.ytdlp_version}\` | **PO-Token Server:** ${dlHealth.pot_server_ok ? 'פעיל' : 'כבוי'} | **Cookies:** ${dlHealth.cookies_configured ? 'מוגדר' : 'ללא'}` : '',
+    ``,
+    `## 3. Edge Cache ומטמון`,
+    edgeStats && edgeStats.ok
+      ? `- **פעיל:** ${edgeStats.entries ?? 0} פריטים במטמון | פגיעות (hits): ${edgeStats.hits ?? 0} (${edgeStats.hit_rate_pct ?? 0}%)`
+      : '- **סטטוס:** פעיל/משולב בשרת ההורדות',
+    ``,
+    `## 4. פעילות, שלוחות וצריכה היום`,
+    `- **שלוחות פעילות:** שיחה ראשית \`/${CHAT_EXT}\`, חזרה למקום אחרון \`/${RESUME_EXT}\`, מזג אוויר \`/${WEATHER_EXT}\`, נגן השמעות שמורות \`/${MEDIA_PLAYER_EXT}\`, היסטוריה \`/${HISTORY_EXT}\``,
+    `- **שיחות פעילות כעת:** ${Object.keys(calls).length} | **משימות רקע:** ${Object.keys(bgTasksByPhone).length}`,
+    `- **הקלטות פעילות:** ${activeLiveRecordings.size} | **הקלטות מתוזמנות:** ${scheduledRecordingsCache.filter(x => x.status === 'pending').length}`,
+    `- **מאגר סינגלים:** ${musicStore.tracks.length} רצועות`,
+    `- **בקשות היום:** ${u.turns} | **תווי קול בענן החודש:** ${cloudCharsThisMonth()} | **הורדות יוטיוב היום:** ${getYtDailyState().count} / ${DAILY_DOWNLOAD_LIMIT}`,
+    ...u.lines
+  ].filter(Boolean).join('\n');
+
+  return buildRichRtlEmailHtml({
+    subject: `דוח HTML נקי ומלא של השרתים — נחום AI ${VERSION}`,
+    badgeText: `כל השרתים • ${info.humanHe}`,
+    bodyText: bodyMd
+  });
+}
+
 async function runDownloadWebpage(args, s, deadline) {
-  const targets = uniqueList([args.url, ...(Array.isArray(args.urls) ? args.urls : [])]).filter(u => /^https?:\/\//i.test(String(u || ''))).slice(0, 5);
-  if (!targets.length) return { error: 'יש לספק כתובת אתר תקינה (http/https) להורדה' };
+  const modeRaw = String(args.mode || '').toLowerCase();
+  const mode = ['clean', 'full', 'both'].includes(modeRaw) ? modeRaw : 'both';
+  let targets = uniqueList([args.url, ...(Array.isArray(args.urls) ? args.urls : [])])
+    .filter(u => /^https?:\/\//i.test(String(u || '')))
+    .slice(0, 5);
+  const queryStr = String(args.query || '').trim();
+  const wantsServersReport = Boolean(args.servers_report)
+    || (!targets.length && /שרתים|השרתים|שרת\s+הרנדר|שרת\s+הקו|דוח\s+שרת|סטטוס\s+שרת/i.test(queryStr));
 
   const downloaded = [];
   const errors = [];
+
+  // 1. הפקת HTML נקי ומלא של השרתים (נחום + fon-downloader + Edge Cache + שלוחות)
+  if (wantsServersReport) {
+    const html = await buildFullServersHtmlReport(deadline);
+    const fn = `nahum_servers_full_${nowIsraelInfo().parts.year}${nowIsraelInfo().parts.month}${nowIsraelInfo().parts.day}.html`;
+    const buf = Buffer.from(html, 'utf8');
+    const sf = registerSessionFile(s, {
+      filename: fn,
+      kind: 'html',
+      mimeType: 'text/html',
+      buffer: buf,
+      sourceUrl: PUBLIC_URL || 'https://fon-lhp3.onrender.com/status',
+      title: `דוח HTML מלא של השרתים (v${VERSION})`,
+      description: 'דוח HTML נקי ומלא של כל השרתים הפעילים'
+    });
+    downloaded.push({ file_id: sf ? sf.id : '', filename: fn, url: PUBLIC_URL || 'https://fon-lhp3.onrender.com/status', title: `דוח השרתים המלא (נחום AI v${VERSION})`, bytes: buf.length, buffer: buf });
+  }
+
+  // 2. אם לא סופק URL ישיר אך נמסר שם אתר/נושא ב-query -> מאתרים אוטומטית את כתובת האתר האמיתית!
+  if (!targets.length && queryStr && !wantsServersReport) {
+    const foundTxt = await quickWebSearchText(`${queryStr} official website url`, Math.min(deadline, Date.now() + 14000));
+    const foundUrls = [...String(foundTxt || '').matchAll(/https?:\/\/[^\s"'<>()[\]]+/gi)]
+      .map(m => m[0].replace(/[.,;:!?]+$/, ''))
+      .filter(u => !/google\.com\/search|bing\.com\/search|duckduckgo\.com/i.test(u));
+    if (foundUrls.length) targets = uniqueList(foundUrls).slice(0, 2);
+  }
+
+  if (!targets.length && !downloaded.length) {
+    return { error: 'יש לספק כתובת אתר תקינה (http/https), שם אתר לחיפוש ב-query, או לבקש דוח שרתים (servers_report=true)' };
+  }
+
   await Promise.all(targets.map(async (u, idx) => {
     try {
       const r = await safeFetch(u, {
@@ -3496,20 +3648,29 @@ async function runDownloadWebpage(args, s, deadline) {
       const raw = await readTextLimited(r, 5 * 1024 * 1024);
       const titleM = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
       const title = titleM ? stripHtml(titleM[1]).slice(0, 80) : new URL(u).hostname;
-      const standalone = buildStandaloneHtmlPage(raw, r.url || u, title);
       const hostSlug = safeFileName(new URL(u).hostname.replace(/^www\./, '') + (targets.length > 1 ? `_${idx + 1}` : ''));
-      const fn = `${hostSlug}.html`;
-      const buf = Buffer.from(standalone, 'utf8');
-      const sf = registerSessionFile(s, {
-        filename: fn,
-        kind: 'html',
-        mimeType: 'text/html',
-        buffer: buf,
-        sourceUrl: u,
-        title,
-        description: `עמוד HTML שהורד מ-${new URL(u).hostname}`
-      });
-      downloaded.push({ file_id: sf ? sf.id : '', filename: fn, url: u, title, bytes: buf.length, buffer: buf });
+
+      if (mode === 'clean' || mode === 'both') {
+        const cleanHtml = buildCleanReadableHtml(raw, r.url || u, title);
+        const fnClean = mode === 'both' ? `${hostSlug}_clean.html` : `${hostSlug}.html`;
+        const bufClean = Buffer.from(cleanHtml, 'utf8');
+        const sfClean = registerSessionFile(s, {
+          filename: fnClean, kind: 'html', mimeType: 'text/html', buffer: bufClean,
+          sourceUrl: u, title: `${title} (נקי)`, description: `HTML נקי וקריא מ-${new URL(u).hostname}`
+        });
+        downloaded.push({ file_id: sfClean ? sfClean.id : '', filename: fnClean, url: u, title: `${title} (גרסה נקייה)`, bytes: bufClean.length, buffer: bufClean });
+      }
+
+      if (mode === 'full' || mode === 'both') {
+        const standalone = buildStandaloneHtmlPage(raw, r.url || u, title);
+        const fnFull = mode === 'both' ? `${hostSlug}_full.html` : `${hostSlug}.html`;
+        const bufFull = Buffer.from(standalone, 'utf8');
+        const sfFull = registerSessionFile(s, {
+          filename: fnFull, kind: 'html', mimeType: 'text/html', buffer: bufFull,
+          sourceUrl: u, title: `${title} (מלא)`, description: `HTML מלא מקורי מ-${new URL(u).hostname}`
+        });
+        downloaded.push({ file_id: sfFull ? sfFull.id : '', filename: fnFull, url: u, title: `${title} (HTML מלא)`, bytes: bufFull.length, buffer: bufFull });
+      }
     } catch (e) {
       errors.push(`${u}: ${e.message}`);
     }
@@ -3519,7 +3680,7 @@ async function runDownloadWebpage(args, s, deadline) {
 
   let emailFiles = downloaded.map(d => ({ filename: d.filename, base64: d.buffer.toString('base64'), mimeType: 'text/html' }));
   if (args.bundle_as_zip) {
-    let zName = String(args.zip_filename || 'websites_html.zip').trim();
+    let zName = String(args.zip_filename || (wantsServersReport ? 'servers_html_report.zip' : 'websites_html.zip')).trim();
     if (!/\.zip$/i.test(zName)) zName += '.zip';
     const zBuf = createZipBuffer(downloaded.map(d => ({ name: d.filename, data: d.buffer })));
     const sfz = registerSessionFile(s, { filename: zName, kind: 'zip', mimeType: 'application/zip', buffer: zBuf, title: zName });
@@ -3529,8 +3690,10 @@ async function runDownloadWebpage(args, s, deadline) {
 
   if (args.send_email !== false) {
     const mailRes = await dispatchOrRequireEmailConfirmation(s, args.recipient_email, {
-      subject: downloaded.length === 1 ? `עמוד HTML שהורד: ${downloaded[0].title}` : `אתרים ודפי HTML שהורדו (${targets.length})`,
-      body: `מצורפים דפי ה-HTML שהורדת:\n${downloaded.filter(d => d.url).map(d => `- **${d.title}** (${d.filename}) — ${d.url}`).join('\n')}`,
+      subject: wantsServersReport
+        ? `דוח HTML נקי ומלא של השרתים — נחום AI ${VERSION}`
+        : (downloaded.length === 1 ? `עמוד HTML שהורד: ${downloaded[0].title}` : `קבצי HTML נקיים ומלאים שהורדו (${downloaded.filter(d => d.url).length})`),
+      body: `מצורפים קבצי ה-HTML שהופקו עבורך:\n${downloaded.filter(d => d.url).map(d => `- **${d.title}** (\`${d.filename}\`) — ${d.url}`).join('\n')}`,
       files: emailFiles
     }, deadline);
     return {
@@ -3898,33 +4061,49 @@ async function runSearchGlobalMedia(args, s, deadline) {
   let items = [];
   let resolvedMeta = {};
 
-  // 1. חיפוש עומק בטלגרם ציבורי (תומך בשמות עבריים כמו "ינון מגל" -> @yinonews וסורק עד 80 פוסטים אחרונים!)
+  // 1. חיפוש עומק בטלגרם ציבורי — גם לפי ערוץ מדויק וגם חיפוש כללי חופשי לפי שם/נושא/אירוע (למשל "נאום נתניהו", "הפגנה בירושלים")!
   if (src === 'telegram' || args.telegram_channel || /(?:t\.me|telegram\.me)\//i.test(q)) {
-    const targetCh = String(args.telegram_channel || q || '').trim();
-    const kw = String(args.keyword_filter || (args.telegram_channel && q && q !== args.telegram_channel ? q : '')).trim();
-    const tgRes = await deepScrapeTelegramChannel(targetCh, {
-      keyword: kw,
-      mediaType: mType === 'video' ? 'video' : (mType === 'photo' ? 'photo' : (mType === 'document' ? 'document' : 'all')),
-      limit,
-      maxPages: 4,
-      webSearchFn: webFn
-    });
-    if (tgRes.channel) resolvedMeta.telegram_channel = '@' + tgRes.channel;
-    for (const p of (tgRes.items || [])) {
+    const mediaFilter = mType === 'video' ? 'video' : (mType === 'photo' ? 'photo' : (mType === 'document' ? 'document' : 'all'));
+    let tgItems = [];
+    if (args.telegram_channel) {
+      const kw = String(args.keyword_filter || (q && q !== args.telegram_channel ? q : '')).trim();
+      const tgRes = await deepScrapeTelegramChannel(String(args.telegram_channel).trim(), {
+        keyword: kw,
+        mediaType: mediaFilter,
+        limit,
+        maxPages: 4,
+        webSearchFn: webFn
+      }).catch(() => ({ items: [] }));
+      if (tgRes.channel) resolvedMeta.telegram_channel = '@' + tgRes.channel;
+      tgItems = tgRes.items || [];
+    }
+    if (!tgItems.length && (q || args.telegram_channel)) {
+      const gRes = await searchTelegramGlobalVideos({
+        query: [args.telegram_channel, q, args.keyword_filter].filter(Boolean).join(' '),
+        mediaType: mediaFilter,
+        limit,
+        webSearchFn: webFn
+      }).catch(() => ({ items: [], channelsSearched: [] }));
+      if (gRes.channel) resolvedMeta.telegram_channel = '@' + gRes.channel;
+      else if (gRes.channelsSearched && gRes.channelsSearched.length) resolvedMeta.telegram_channels = gRes.channelsSearched.map(c => '@' + c);
+      tgItems = gRes.items || [];
+    }
+    for (const p of tgItems) {
+      const chName = p.channel || (resolvedMeta.telegram_channel ? resolvedMeta.telegram_channel.replace(/^@/, '') : 'telegram');
       items.push({
         id: itemIdFor('tg_' + (p.postSlug || p.title)),
         type: p.type === 'video' ? 'video' : (p.type === 'audio' ? 'song' : 'telegram_post'),
         title: p.title,
         text: p.text,
         postText: p.postText || p.text || '',
-        postAuthor: `@${tgRes.channel}`,
+        postAuthor: `@${chName}`,
         postDateHe: formatDateHe(p.publishedAtMs || 0),
         audioUrl: p.videoUrl || p.audioUrl || '',
         mediaUrl: p.videoUrl || p.audioUrl || '',
         imageUrl: (p.photos && p.photos[0]) || '',
         pageUrl: p.pageUrl,
         youtubeUrl: p.videoUrl || p.pageUrl, // direct MP4 from cdn*.telesco.pe when available, or t.me post URL!
-        source: `Telegram @${tgRes.channel}`,
+        source: `Telegram @${chName}`,
         durationText: p.durationText || '',
         publishedAtMs: p.publishedAtMs || 0,
         publishedHe: formatDateHe(p.publishedAtMs || 0),
@@ -5355,29 +5534,45 @@ async function resolveMediaItemsList(args, sOrTurn, deadline) {
     });
   }
 
-  // 3. חיפוש ישיר מטלגרם (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם")
+  // 3. חיפוש ישיר מטלגרם — גם לפי ערוץ (כמו "ינון מגל") וגם חיפוש כללי חופשי לפי שם/נושא/אירוע (למשל "סרטונים על נאום נתניהו מטלגרם")!
   if (!resolved.length && (srcHint === 'telegram' || tgChannel || /טלגרם|t\.me/i.test(query))) {
-    const chQuery = tgChannel || query.replace(/(?:תוריד|תמשוך|משוך|שלח|לי|סרטונים|סרטון|וידאו|אחרונים|האחרונים|מטלגרם|בטלגרם|טלגרם|למייל|\b\d+\b)/gi, ' ').replace(/\s+/g, ' ').trim() || query;
-    const tgRes = await deepScrapeTelegramChannel(chQuery, {
-      mediaType: mediaType === 'video' ? 'video' : 'all',
-      limit: Math.max(count, 5),
-      maxPages: 4,
-      webSearchFn: webFn
-    }).catch(() => ({ items: [] }));
-    for (const p of (tgRes.items || []).slice(0, count)) {
+    const wantType = mediaType === 'video' ? 'video' : 'all';
+    let tgItems = [];
+    if (tgChannel) {
+      const kw = query && query !== tgChannel ? query : '';
+      const tgRes = await deepScrapeTelegramChannel(tgChannel, {
+        keyword: kw,
+        mediaType: wantType,
+        limit: Math.max(count, 5),
+        maxPages: 4,
+        webSearchFn: webFn
+      }).catch(() => ({ items: [] }));
+      tgItems = tgRes.items || [];
+    }
+    if (!tgItems.length) {
+      const gRes = await searchTelegramGlobalVideos({
+        query: [tgChannel, query].filter(Boolean).join(' '),
+        mediaType: wantType,
+        limit: Math.max(count, 5),
+        webSearchFn: webFn
+      }).catch(() => ({ items: [] }));
+      tgItems = gRes.items || [];
+    }
+    for (const p of tgItems.slice(0, count)) {
+      const chName = p.channel || 'telegram';
       pushItem({
         id: itemIdFor('tg_' + (p.postSlug || p.title)),
         type: p.type === 'video' ? 'video' : 'song',
         title: p.title,
         text: p.text || '',
         postText: p.postText || p.text || '',
-        postAuthor: `@${tgRes.channel}`,
+        postAuthor: `@${chName}`,
         postDateHe: formatDateHe(p.publishedAtMs || 0),
         audioUrl: p.videoUrl || p.audioUrl || '',
         mediaUrl: p.videoUrl || p.audioUrl || '',
         pageUrl: p.pageUrl,
         youtubeUrl: p.videoUrl || p.pageUrl,
-        source: `Telegram @${tgRes.channel}`,
+        source: `Telegram @${chName}`,
         downloadAllowed: true
       });
     }
@@ -13019,9 +13214,9 @@ module.exports = {
     runRecordLiveStream, handleLiveRadio, handleMediaPlayer, handlePlayer, handleRootResume, parseCtl,
     MENU_OPEN, DEFAULT_GREET, RESUME_EXT, VOICE, VOICE_BY, cloudVoiceName, ttsVoiceKey,
     resumeLastPlace, describeLastActivity, GENERAL_NEWS_FEEDS, AI_TECH_FEEDS, FINANCE_NEWS_FEEDS,
-    runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia, runEmailMedia,
+    runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia, runEmailMedia, runDownloadWebpage,
     queuePendingEmailAction, downloadDirectMediaFast, resolveMediaItemsList, cloudTts,
-    normalizeForTts, buildMediaPostContextMarkdown, resolveAndFetchInstagramVideoFast, DEFAULT_SPEAKING_RATE,
+    normalizeForTts, buildMediaPostContextMarkdown, resolveAndFetchInstagramVideoFast, buildCleanReadableHtml, DEFAULT_SPEAKING_RATE,
     isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchFinanceNewsBriefing, fetchEconomyTechNewsBriefing,
     needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, mediaPlayerSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,
