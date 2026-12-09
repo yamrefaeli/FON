@@ -78,3 +78,16 @@ services:
         sync: false
       - key: RADIO_FEEDS
         sync: false
+      - key: GEMINI_PAID_API_KEYS
+        sync: false
+      - key: GEMINI_NEON_MODEL
+        value: "gemini-4-neon"
+      - key: GEMINI_CARBON_MODEL
+        value: "gemini-4-carbon"
+      - key: GEMINI_LYRIA_MODEL
+        value: "lyria-3.5"
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false
+

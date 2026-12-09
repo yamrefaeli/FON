@@ -209,6 +209,273 @@ function isYouTubeUrl(url) {
   return /(?:youtube\.com|youtu\.be|music\.youtube\.com)/i.test(String(url || ''));
 }
 
+function isTelegramUrl(url) {
+  return /(?:^https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(String(url || ''));
+}
+
+async function extractTelegramDirectMedia(url) {
+  try {
+    const clean = String(url || '').trim();
+    const m = /(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?([a-zA-Z0-9_]{3,64})\/(\d+)/i.exec(clean);
+    if (!m) return null;
+    const channel = m[1];
+    const postId = m[2];
+    const candidates = [
+      `https://t.me/${channel}/${postId}?embed=1&single=1`,
+      `https://t.me/s/${channel}/${postId}`
+    ];
+    for (const target of candidates) {
+      try {
+        const r = await fetch(target, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36' },
+          signal: AbortSignal.timeout(9000)
+        });
+        if (!r.ok) continue;
+        const html = await r.text();
+        const decode = s => String(s || '').replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&quot;/g, '"');
+        const vidM = /<video[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html) || /<source[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html);
+        const audM = /<audio[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html) || /data-audio-src=["'](https?:\/\/[^"']+)["']/i.exec(html);
+        const mediaUrl = decode((vidM && vidM[1]) || (audM && audM[1]) || '');
+        if (!mediaUrl) continue;
+        const titleM = /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(html)
+          || /<meta property="og:description" content="([^"]+)"/i.exec(html)
+          || /<meta property="og:title" content="([^"]+)"/i.exec(html);
+        const rawTitle = titleM ? decode(titleM[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : `${channel}_${postId}`;
+        return {
+          mediaUrl,
+          isVideo: !!vidM,
+          title: safeFilename(rawTitle.slice(0, 80) || `${channel}_${postId}`),
+          ext: vidM ? 'mp4' : 'ogg'
+        };
+      } catch (e) {}
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+let invidiousCache = { list: [], fetchedAt: 0 };
+async function getHealthyInvidiousInstances() {
+  const envCustom = String(process.env.INVIDIOUS_INSTANCES || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+  if (envCustom.length) return envCustom;
+  if (invidiousCache.list.length && Date.now() - invidiousCache.fetchedAt < 30 * 60 * 1000) {
+    return invidiousCache.list;
+  }
+  try {
+    const r = await fetch('https://api.invidious.io/instances.json?sort_by=type,users', {
+      headers: { 'User-Agent': 'FON-Downloader/2.0', Accept: 'application/json' },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (r.ok) {
+      const arr = await r.json().catch(() => []);
+      const picked = [];
+      for (const item of (Array.isArray(arr) ? arr : [])) {
+        const host = Array.isArray(item) ? item[0] : '';
+        const meta = Array.isArray(item) ? item[1] : null;
+        if (host && meta && meta.type === 'https' && meta.api === true && meta.uri) {
+          picked.push(String(meta.uri).replace(/\/+$/, ''));
+          if (picked.length >= 6) break;
+        }
+      }
+      if (picked.length) {
+        invidiousCache = { list: picked, fetchedAt: Date.now() };
+        return picked;
+      }
+    }
+  } catch (e) {}
+  return ['https://inv.nadeko.net', 'https://invidious.nerdvpn.de', 'https://yewtu.be'];
+}
+
+async function resolveViaCobaltOrInvidious(url, mode = 'audio', quality = '480') {
+  const cobaltEp = String(process.env.COBALT_API_URL || '').trim();
+  if (cobaltEp) {
+    try {
+      const r = await fetch(cobaltEp, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'FON-Downloader/2.0' },
+        body: JSON.stringify({
+          url,
+          downloadMode: mode === 'video' ? 'auto' : 'audio',
+          videoQuality: String(quality || '480'),
+          audioFormat: 'mp3'
+        }),
+        signal: AbortSignal.timeout(9000)
+      });
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.url) {
+          return {
+            ok: true,
+            strategy: 'mirror:cobalt',
+            title: j.filename || '',
+            durationSec: 0,
+            streamUrl: j.url,
+            ext: mode === 'video' ? 'mp4' : 'mp3',
+            mimeType: mode === 'video' ? 'video/mp4' : 'audio/mpeg',
+            webpageUrl: url
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  const vid = extractYtVideoId(url);
+  if (!vid || vid.length !== 11) return null;
+  const instances = await getHealthyInvidiousInstances();
+  for (const base of instances.slice(0, 4)) {
+    try {
+      const r = await fetch(`${base}/api/v1/videos/${encodeURIComponent(vid)}?local=true`, {
+        headers: { 'User-Agent': 'FON-Downloader/2.0', Accept: 'application/json' },
+        signal: AbortSignal.timeout(6500)
+      });
+      if (!r.ok) continue;
+      const j = await r.json().catch(() => null);
+      if (!j) continue;
+      if (mode === 'audio') {
+        const af = (j.adaptiveFormats || [])
+          .filter(f => f && f.url && String(f.type || '').startsWith('audio/'))
+          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+        if (af[0] && af[0].url) {
+          const streamUrl = af[0].url.startsWith('/') ? `${base}${af[0].url}` : af[0].url;
+          return {
+            ok: true,
+            strategy: `mirror:invidious:${new URL(base).hostname}`,
+            title: j.title || '',
+            durationSec: Math.round(Number(j.lengthSeconds) || 0),
+            streamUrl,
+            ext: String(af[0].container || 'm4a'),
+            mimeType: 'audio/mp4',
+            webpageUrl: url
+          };
+        }
+      } else {
+        const targetH = Number(quality) || 480;
+        const fmts = (j.formatStreams || [])
+          .filter(f => f && f.url && String(f.container || '').includes('mp4'))
+          .sort((a, b) => {
+            const ah = parseInt(String(a.resolution || a.qualityLabel || '360'), 10) || 360;
+            const bh = parseInt(String(b.resolution || b.qualityLabel || '360'), 10) || 360;
+            return Math.abs(ah - targetH) - Math.abs(bh - targetH);
+          });
+        if (fmts[0] && fmts[0].url) {
+          const streamUrl = fmts[0].url.startsWith('/') ? `${base}${fmts[0].url}` : fmts[0].url;
+          return {
+            ok: true,
+            strategy: `mirror:invidious:${new URL(base).hostname}`,
+            title: j.title || '',
+            durationSec: Math.round(Number(j.lengthSeconds) || 0),
+            streamUrl,
+            ext: 'mp4',
+            mimeType: 'video/mp4',
+            webpageUrl: url
+          };
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function resolveAudiusFallback(title) {
+  try {
+    const r = await fetch(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(title)}&limit=3`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'FON-Downloader/2.0' },
+      signal: AbortSignal.timeout(7000)
+    });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    const track = (j && Array.isArray(j.data) && j.data.find(t => t && t.id && (Number(t.duration) || 0) >= 45)) || (j && j.data && j.data[0]);
+    if (!track || !track.id) return null;
+    return {
+      ok: true,
+      strategy: 'fallback:audius',
+      fallbackSource: 'audius',
+      title: track.title || title,
+      durationSec: Math.round(Number(track.duration) || 0),
+      streamUrl: `https://api.audius.co/v1/tracks/${encodeURIComponent(track.id)}/stream`,
+      ext: 'mp3',
+      mimeType: 'audio/mpeg',
+      webpageUrl: track.permalink ? `https://audius.co${track.permalink}` : ''
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveInternetArchiveFallback(title, mode = 'audio') {
+  try {
+    const mt = mode === 'video' ? 'movies' : 'audio';
+    const q = `mediatype:(${mt}) AND title:(${String(title).replace(/["()]/g, ' ').trim()})`;
+    const r = await fetch(`https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}&fl[]=identifier&fl[]=title&rows=3&output=json`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'FON-Downloader/2.0' },
+      signal: AbortSignal.timeout(7000)
+    });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    const docs = (j && j.response && j.response.docs) || [];
+    for (const d of docs.slice(0, 2)) {
+      if (!d || !d.identifier) continue;
+      const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(d.identifier)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'FON-Downloader/2.0' },
+        signal: AbortSignal.timeout(6500)
+      });
+      if (!mr.ok) continue;
+      const mj = await mr.json().catch(() => null);
+      const files = (mj && Array.isArray(mj.files)) ? mj.files : [];
+      const wantedRe = mode === 'video' ? /\.mp4$/i : /\.(mp3|m4a|ogg)$/i;
+      const hit = files.find(f => f && f.name && wantedRe.test(f.name) && Number(f.size || 0) > 20000 && Number(f.size || 0) < 180 * 1024 * 1024);
+      if (hit) {
+        return {
+          ok: true,
+          strategy: 'fallback:archive_org',
+          fallbackSource: 'archive_org',
+          title: d.title || title,
+          durationSec: Math.round(Number(hit.length) || 0),
+          streamUrl: `https://archive.org/download/${encodeURIComponent(d.identifier)}/${encodeURIComponent(hit.name)}`,
+          ext: mode === 'video' ? 'mp4' : 'mp3',
+          mimeType: mode === 'video' ? 'video/mp4' : 'audio/mpeg',
+          webpageUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`
+        };
+      }
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function downloadDirectStreamToFile(streamUrl, outPath, job, headers = {}) {
+  const r = await fetch(streamUrl, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36', ...headers },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(10 * 60 * 1000)
+  });
+  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+  const totalBytes = Number(r.headers.get('content-length') || 0) || null;
+  if (job && totalBytes) job.totalBytesEst = totalBytes;
+  const ws = fs.createWriteStream(outPath);
+  const reader = r.body.getReader();
+  let got = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      got += value.length;
+      if (job) {
+        job.downloadedBytes = got;
+        job.lastActivityAt = Date.now();
+        if (totalBytes) job.percent = Math.min(99, Math.round((got / totalBytes) * 100));
+      }
+      if (!ws.write(value)) await new Promise(res => ws.once('drain', res));
+    }
+  } finally {
+    await new Promise(res => ws.end(res));
+  }
+  if (got < 2048) throw new Error('downloaded stream empty');
+  return got;
+}
+
 async function fetchYouTubeOEmbedTitle(url) {
   try {
     const u = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
@@ -246,6 +513,7 @@ function baseYtDlpArgs(extraClientArgs = null, useProxy = false, allowCookies = 
     '--no-warnings',
     '--no-check-certificates',
     '--force-ipv4',
+    '--concurrent-fragments', '1',
     '--js-runtimes', 'node',
     '--extractor-args', `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`
   ];
@@ -253,7 +521,7 @@ function baseYtDlpArgs(extraClientArgs = null, useProxy = false, allowCookies = 
     args.push('--extractor-args', extraClientArgs);
   }
   if (cookiesArgs.length) {
-    args.push('--sleep-requests', '1.25');
+    args.push('--sleep-requests', '1.5');
   }
   if (useProxy && WARP_PROXY) {
     args.push('--proxy', WARP_PROXY);
@@ -286,18 +554,10 @@ async function pingPotServer() {
   }
 }
 
-async function ensurePotReady(maxWaitMs = 8000) {
+async function ensurePotReady(maxWaitMs = 24000) {
   if (healthState.pot_server_ok) return true;
-  if (process.uptime() >= 45) {
-    const ping = await pingPotServer();
-    if (ping.ok) {
-      healthState.pot_server_ok = true;
-      healthState.pot_version = ping.version || healthState.pot_version || '';
-      return true;
-    }
-    return false;
-  }
-  const deadline = Date.now() + maxWaitMs;
+  const waitMs = process.uptime() < 45 ? Math.max(maxWaitMs, 24000) : Math.min(maxWaitMs, 5000);
+  const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     const ping = await pingPotServer();
     if (ping.ok) {
@@ -305,7 +565,7 @@ async function ensurePotReady(maxWaitMs = 8000) {
       healthState.pot_version = ping.version || healthState.pot_version || '';
       return true;
     }
-    await new Promise(r => setTimeout(r, 500));
+    await new Promise(r => setTimeout(r, 600));
   }
   return false;
 }
@@ -385,8 +645,10 @@ async function refreshHealthState() {
 }
 
 if (require.main === module) {
-  setTimeout(() => refreshHealthState().catch(() => {}), 1000).unref();
-  setTimeout(() => refreshHealthState().catch(() => {}), 8000).unref();
+  setTimeout(() => refreshHealthState().catch(() => {}), 2000).unref();
+  setTimeout(() => refreshHealthState().catch(() => {}), 10000).unref();
+  setTimeout(() => refreshHealthState().catch(() => {}), 22000).unref();
+  setTimeout(() => refreshHealthState().catch(() => {}), 35000).unref();
   setInterval(() => refreshHealthState().catch(() => {}), 60000).unref();
 }
 
@@ -398,30 +660,30 @@ async function buildYtDlpAttempts(url = '') {
   healthState.cookies_configured = cStat.configured;
   healthState.cookies_lines = cStat.lines;
 
-  // Retry cookies after 30 minutes in case YouTube rate-limit was transient
   const cookiesUsable = cStat.configured && (!cookiesInvalidatedAt || (Date.now() - cookiesInvalidatedAt > 30 * 60 * 1000));
   const useProxyAvailable = Boolean(WARP_PROXY && (healthState.warp_ok || healthState.proxy_configured));
 
-  // Non-YouTube URLs (SoundCloud, podcasts, direct media): simple clean attempt without YouTube client args
+  // Non-YouTube URLs (SoundCloud, Audius, Internet Archive, Dailymotion, PeerTube, Vimeo, Telegram, podcasts):
   if (url && !isYouTubeUrl(url)) {
     const simple = [{ label: 'direct:generic', spec: null, useProxy: false, allowCookies: false }];
     if (useProxyAvailable) simple.unshift({ label: 'proxy:generic', spec: null, useProxy: true, allowCookies: false });
     return simple;
   }
 
-  const clientSpecs = [];
-  if (cookiesUsable) {
-    clientSpecs.push(
-      { label: 'cookies_tv_safari', spec: 'youtube:player_client=tv,web_safari', allowCookies: true },
-      { label: 'cookies_mweb_web', spec: 'youtube:player_client=mweb,web', allowCookies: true }
-    );
-  }
-  // Always include cookie-less PO-Token fallbacks so rotated/expired cookies NEVER block downloads
-  clientSpecs.push(
-    { label: 'pot_mweb_safari', spec: 'youtube:player_client=mweb,web_safari', allowCookies: false },
-    { label: 'pot_tv_embedded', spec: 'youtube:player_client=tv,web_embedded;player_skip=webpage', allowCookies: false },
-    { label: 'pot_android_vr', spec: 'youtube:player_client=android_vr,ios', allowCookies: false }
-  );
+  // Cookie-less PO-Token clients FIRST to preserve account cookies and avoid bot-lock after 2 downloads
+  const potSpecs = [
+    { label: 'pot_mweb', spec: 'youtube:player_client=mweb;player_skip=webpage', allowCookies: false },
+    { label: 'pot_tv_simply', spec: 'youtube:player_client=tv_simply,tv_embedded;player_skip=webpage', allowCookies: false },
+    { label: 'pot_android_vr', spec: 'youtube:player_client=android_vr,ios;player_skip=webpage,configs', allowCookies: false },
+    { label: 'pot_web_safari', spec: 'youtube:player_client=web_safari,mweb', allowCookies: false }
+  ];
+  const cookieSpecs = cookiesUsable ? [
+    { label: 'cookies_tv_mweb', spec: 'youtube:player_client=tv,mweb', allowCookies: true },
+    { label: 'cookies_web_safari', spec: 'youtube:player_client=web_safari,web', allowCookies: true }
+  ] : [];
+
+  const preferCookies = String(process.env.PREFER_COOKIES_FIRST || '').toLowerCase() === 'true';
+  const clientSpecs = preferCookies ? [...cookieSpecs, ...potSpecs] : [...potSpecs, ...cookieSpecs];
 
   const attempts = [];
   if (useProxyAvailable) {
@@ -698,7 +960,23 @@ app.post('/resolve', checkAuth, async (req, res) => {
   const fmt = formatSelector(mode, quality);
   const sortArgs = sortArgsForMode(mode, quality);
 
-  if (isYouTubeUrl(url)) await ensurePotReady(8000);
+  if (isTelegramUrl(url)) {
+    const tg = await extractTelegramDirectMedia(url);
+    if (tg && tg.mediaUrl) {
+      return res.json({
+        ok: true,
+        strategy: 'direct:telegram_web',
+        title: tg.title || reqTitle || 'מדיה מטלגרם',
+        durationSec: 0,
+        streamUrl: tg.mediaUrl,
+        ext: tg.ext,
+        mimeType: tg.isVideo ? 'video/mp4' : 'audio/ogg',
+        webpageUrl: url
+      });
+    }
+  }
+
+  if (isYouTubeUrl(url)) await ensurePotReady(22000);
 
   const tryResolve = async (targetUrl, att) => {
     const args = [
@@ -759,16 +1037,30 @@ app.post('/resolve', checkAuth, async (req, res) => {
     errs.push(`DAILY_LIMIT_REACHED: ${quota.used}/${quota.limit}`);
   }
 
-  // Ironclad audio fallback: if YouTube blocked or hit daily limit, resolve exact track on SoundCloud via oEmbed title
-  if (mode === 'audio' && isYouTubeUrl(url)) {
+  // Cobalt / Invidious public mirror fallback for YouTube (both audio and video!)
+  if (isYouTubeUrl(url)) {
+    const mirror = await resolveViaCobaltOrInvidious(url, mode, quality);
+    if (mirror && mirror.streamUrl) {
+      return res.json(mirror);
+    }
+  }
+
+  // Multi-source global free media fallbacks if YouTube is blocked or hit daily limit
+  if (isYouTubeUrl(url)) {
     const fallbackTitle = reqTitle || await fetchYouTubeOEmbedTitle(url);
     if (fallbackTitle && fallbackTitle.length >= 3) {
-      try {
-        const scRes = await tryResolve(`scsearch1:${fallbackTitle}`, { label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false });
-        return res.json({ ...scRes, fallbackSource: 'soundcloud', originalTitle: fallbackTitle });
-      } catch (e) {
-        errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+      if (mode === 'audio') {
+        try {
+          const scRes = await tryResolve(`scsearch1:${fallbackTitle}`, { label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false });
+          return res.json({ ...scRes, fallbackSource: 'soundcloud', originalTitle: fallbackTitle });
+        } catch (e) {
+          errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+        }
+        const audRes = await resolveAudiusFallback(fallbackTitle);
+        if (audRes && audRes.streamUrl) return res.json({ ...audRes, originalTitle: fallbackTitle });
       }
+      const iaRes = await resolveInternetArchiveFallback(fallbackTitle, mode);
+      if (iaRes && iaRes.streamUrl) return res.json({ ...iaRes, originalTitle: fallbackTitle });
     }
   }
 
@@ -799,7 +1091,7 @@ function parseNumVal(raw) {
 
 function runFfmpegWithProgress(ffmpegArgs, durationSec, job, stallMs = JOB_STALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats', ...ffmpegArgs];
+    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-threads', '1', '-progress', 'pipe:1', '-nostats', ...ffmpegArgs];
     const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const startedAt = Date.now();
     let lastActivity = Date.now();
@@ -966,7 +1258,6 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
       feed(d);
     });
 
-    // Stall-only watchdog: kill only if silent > 6 min or total runtime > 90 min
     const watchdog = setInterval(() => {
       const now = Date.now();
       if (now - lastActivity > JOB_STALL_TIMEOUT_MS || now - startedAt > JOB_MAX_LIFETIME_MS) {
@@ -994,7 +1285,23 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
   };
 
   return (async () => {
-    if (isYouTubeUrl(url)) await ensurePotReady(8000);
+    // Public Telegram post direct media extraction
+    if (isTelegramUrl(url)) {
+      const tg = await extractTelegramDirectMedia(url);
+      if (tg && tg.mediaUrl) {
+        try {
+          job.phase = 'downloading';
+          job.phaseDetail = 'telegram_direct';
+          if ((!job.title || job.title === 'media') && tg.title) job.title = tg.title;
+          await downloadDirectStreamToFile(tg.mediaUrl, path.join(job.dir, `raw.${tg.ext}`), job);
+          return;
+        } catch (e) {
+          cleanRaw();
+        }
+      }
+    }
+
+    if (isYouTubeUrl(url)) await ensurePotReady(22000);
     const quota = checkYouTubeDailyQuota(url);
     const errs = [];
     if (quota.allowed) {
@@ -1026,21 +1333,72 @@ function runYtDlpDownload(job, url, mode, quality, format, outTemplate, maxDurat
       errs.push(`DAILY_LIMIT_REACHED: ${quota.used}/${quota.limit}`);
     }
 
-    // Ironclad audio fallback: download matching track from SoundCloud via YouTube oEmbed title
-    if (mode === 'audio' && isYouTubeUrl(url)) {
-      const fallbackTitle = (job.title && job.title !== 'media' ? job.title : '') || await fetchYouTubeOEmbedTitle(url);
-      if (fallbackTitle && fallbackTitle.length >= 3) {
+    // Cobalt / Invidious public mirror fallback for YouTube (audio & video)
+    if (isYouTubeUrl(url)) {
+      const mirror = await resolveViaCobaltOrInvidious(url, mode, quality);
+      if (mirror && mirror.streamUrl) {
         try {
           job.percent = 0;
-          job.etaSec = null;
           job.phase = 'downloading';
-          job.phaseDetail = 'soundcloud_fallback';
-          job.downloadStartedAt = Date.now();
-          await attemptOne({ label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false }, `scsearch1:${fallbackTitle}`);
+          job.phaseDetail = mirror.strategy;
+          if ((!job.title || job.title === 'media') && mirror.title) job.title = safeFilename(mirror.title);
+          await downloadDirectStreamToFile(mirror.streamUrl, path.join(job.dir, `raw.${mirror.ext || (mode === 'video' ? 'mp4' : 'm4a')}`), job);
           return;
         } catch (e) {
-          errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+          errs.push(`${mirror.strategy}: ${String(e.message || e).slice(0, 140)}`);
           cleanRaw();
+        }
+      }
+    }
+
+    // Multi-source global free media fallbacks: SoundCloud -> Audius -> Internet Archive
+    if (isYouTubeUrl(url)) {
+      const fallbackTitle = (job.title && job.title !== 'media' ? job.title : '') || await fetchYouTubeOEmbedTitle(url);
+      if (fallbackTitle && fallbackTitle.length >= 3) {
+        if (mode === 'audio') {
+          try {
+            job.percent = 0;
+            job.etaSec = null;
+            job.phase = 'downloading';
+            job.phaseDetail = 'soundcloud_fallback';
+            job.fallbackSource = 'soundcloud';
+            job.downloadStartedAt = Date.now();
+            await attemptOne({ label: 'fallback:soundcloud', spec: null, useProxy: false, allowCookies: false }, `scsearch1:${fallbackTitle}`);
+            return;
+          } catch (e) {
+            errs.push(`fallback:soundcloud: ${String(e.message || e).slice(0, 140)}`);
+            cleanRaw();
+          }
+
+          const aud = await resolveAudiusFallback(fallbackTitle);
+          if (aud && aud.streamUrl) {
+            try {
+              job.percent = 0;
+              job.phase = 'downloading';
+              job.phaseDetail = 'audius_fallback';
+              job.fallbackSource = 'audius';
+              await downloadDirectStreamToFile(aud.streamUrl, path.join(job.dir, 'raw.mp3'), job);
+              return;
+            } catch (e) {
+              errs.push(`fallback:audius: ${String(e.message || e).slice(0, 140)}`);
+              cleanRaw();
+            }
+          }
+        }
+
+        const ia = await resolveInternetArchiveFallback(fallbackTitle, mode);
+        if (ia && ia.streamUrl) {
+          try {
+            job.percent = 0;
+            job.phase = 'downloading';
+            job.phaseDetail = 'archive_org_fallback';
+            job.fallbackSource = 'archive_org';
+            await downloadDirectStreamToFile(ia.streamUrl, path.join(job.dir, `raw.${ia.ext}`), job);
+            return;
+          } catch (e) {
+            errs.push(`fallback:archive_org: ${String(e.message || e).slice(0, 140)}`);
+            cleanRaw();
+          }
         }
       }
     }
@@ -1297,6 +1655,7 @@ app.get('/jobs/:id', checkAuth, (req, res) => {
     partCount: job.parts.length,
     partCountEst: job.partCountEst,
     parts: job.parts.map(({ index, filename, size, mimeType }) => ({ index, filename, size, mimeType })),
+    fallbackSource: job.fallbackSource || '',
     error: job.error,
     errorHe,
     ...(code ? { code } : {})

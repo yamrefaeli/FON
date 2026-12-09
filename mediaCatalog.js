@@ -1495,7 +1495,22 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
   fastSongs = sortSongs(fastSongs).slice(0, limit + 3);
   let songs = (await Promise.all(fastSongs.map(probeAudio))).filter(Boolean).slice(0, limit);
 
-  // שלב 2 (גיבוי בלבד כשאין שיר מלא ב-SoundCloud או באתרי המוזיקה): חילוץ מ-YouTube
+  // שלב 1.5: מקורות מוזיקה חופשיים עולמיים (Audius + Internet Archive) אם אין עדיין תוצאות מספיקות
+  if (songs.length < Math.min(2, limit)) {
+    const gq = [...(names.length ? [names[0]] : []), songTitle].filter(Boolean).join(' ').trim();
+    if (gq) {
+      const [audList, iaList] = await Promise.all([
+        searchAudiusTracks(gq, 4).catch(() => []),
+        searchInternetArchiveMedia(gq, { mediaType: 'audio', limit: 3 }).catch(() => [])
+      ]);
+      if (audList.length) succeeded.add('Audius');
+      if (iaList.length) succeeded.add('Internet Archive');
+      const extra = [...audList, ...iaList].filter(it => !songs.some(s => s.audioUrl === it.audioUrl));
+      songs = [...songs, ...extra].slice(0, limit);
+    }
+  }
+
+  // שלב 2 (גיבוי כשאין שיר מלא במקורות החופשיים): חילוץ מ-YouTube
   if (!songs.length) {
     try {
       const ytSongs = await findYoutubeFullSongs(names, songTitle, limit);
@@ -1514,6 +1529,303 @@ async function findFullSongs({ artist = '', aliases = [], title = '', limit = 6,
     blocked_pages: blocked.slice(0, 4),
     commercial_releases: commercial
   };
+}
+
+// ============================================================================
+// שירותי הורדת שירים ווידאו עולמיים חופשיים (Audius, Internet Archive, Dailymotion, PeerTube, Telegram ציבורי)
+// ============================================================================
+async function searchAudiusTracks(query, limit = 5) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const raw = await fetchTextSafe(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&limit=${Math.min(12, limit + 3)}`, 7500);
+    const j = JSON.parse(raw || '{}');
+    const out = [];
+    for (const t of (Array.isArray(j.data) ? j.data : [])) {
+      if (!t || !t.id || !t.title) continue;
+      const artist = (t.user && (t.user.name || t.user.handle)) || '';
+      const fullTitle = artist && !String(t.title).toLowerCase().includes(artist.toLowerCase()) ? `${artist} - ${t.title}` : String(t.title);
+      if (BLOCKED_CONTENT_RE.test(fullTitle)) continue;
+      const dur = Math.round(Number(t.duration) || 0);
+      const streamUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(t.id)}/stream`;
+      const pageUrl = t.permalink ? `https://audius.co${t.permalink}` : streamUrl;
+      out.push({
+        id: itemIdFor('aud_' + t.id),
+        type: 'song',
+        title: fullTitle.slice(0, 120),
+        artist,
+        audioUrl: streamUrl,
+        pageUrl,
+        source: 'Audius',
+        durationSec: dur,
+        durationText: formatDurationSeconds(dur),
+        publishedAtMs: Date.parse(t.release_date || t.created_at || '') || 0,
+        publishedHe: formatDateHe(Date.parse(t.release_date || t.created_at || '') || 0),
+        downloadAllowed: true
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+async function searchInternetArchiveMedia(query, { mediaType = 'audio', limit = 5 } = {}) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const mt = mediaType === 'video' || mediaType === 'movies' ? 'movies' : 'audio';
+  try {
+    const safeQ = q.replace(/["()]/g, ' ').trim();
+    const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`mediatype:(${mt}) AND (${safeQ})`)}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=publicdate&rows=${Math.min(8, limit + 2)}&output=json`;
+    const raw = await fetchTextSafe(searchUrl, 8000);
+    const j = JSON.parse(raw || '{}');
+    const docs = (j.response && Array.isArray(j.response.docs)) ? j.response.docs : [];
+    const results = [];
+    await Promise.all(docs.slice(0, Math.min(5, limit + 1)).map(async d => {
+      if (!d || !d.identifier) return;
+      try {
+        const mRaw = await fetchTextSafe(`https://archive.org/metadata/${encodeURIComponent(d.identifier)}`, 6500);
+        const mj = JSON.parse(mRaw || '{}');
+        const files = Array.isArray(mj.files) ? mj.files : [];
+        const extRe = mt === 'movies' ? /\.mp4$/i : /\.(mp3|m4a|ogg)$/i;
+        const picked = files
+          .filter(f => f && f.name && extRe.test(f.name) && Number(f.size || 0) > 25000 && Number(f.size || 0) < 180 * 1024 * 1024)
+          .sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))[0];
+        if (!picked) return;
+        const title = String(d.title || d.identifier).slice(0, 120);
+        if (BLOCKED_CONTENT_RE.test(title)) return;
+        const dlUrl = `https://archive.org/download/${encodeURIComponent(d.identifier)}/${encodeURIComponent(picked.name)}`;
+        const dur = Math.round(Number(picked.length) || 0);
+        const pubMs = Date.parse(d.publicdate || '') || 0;
+        results.push({
+          id: itemIdFor('ia_' + d.identifier),
+          type: mt === 'movies' ? 'video' : 'song',
+          title,
+          artist: Array.isArray(d.creator) ? d.creator.join(', ') : String(d.creator || ''),
+          audioUrl: dlUrl,
+          mediaUrl: dlUrl,
+          pageUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+          source: 'Internet Archive',
+          durationSec: dur,
+          durationText: formatDurationSeconds(dur),
+          publishedAtMs: pubMs,
+          publishedHe: formatDateHe(pubMs),
+          downloadAllowed: true
+        });
+      } catch (e) {}
+    }));
+    return results.slice(0, limit);
+  } catch (e) {
+    return [];
+  }
+}
+
+async function searchDailymotionVideos(query, limit = 5) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const raw = await fetchTextSafe(`https://api.dailymotion.com/videos?search=${encodeURIComponent(q)}&fields=id,title,duration,url,owner.screenname,created_time&limit=${Math.min(10, limit + 2)}`, 7500);
+    const j = JSON.parse(raw || '{}');
+    const out = [];
+    for (const v of (Array.isArray(j.list) ? j.list : [])) {
+      if (!v || !v.id || !v.url) continue;
+      const title = decodeBasicEntities(v.title || '');
+      if (!title || BLOCKED_CONTENT_RE.test(title)) continue;
+      const dur = Math.round(Number(v.duration) || 0);
+      const pubMs = v.created_time ? Number(v.created_time) * 1000 : 0;
+      out.push({
+        id: itemIdFor('dm_' + v.id),
+        type: 'video',
+        title: title.slice(0, 120),
+        author: v['owner.screenname'] || 'Dailymotion',
+        pageUrl: v.url,
+        youtubeUrl: v.url, // compatible with fon-downloader yt-dlp pipeline
+        audioUrl: '',
+        source: 'Dailymotion',
+        durationSec: dur,
+        durationText: formatDurationSeconds(dur),
+        publishedAtMs: pubMs,
+        publishedHe: formatDateHe(pubMs),
+        downloadAllowed: true
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+async function searchPeerTubeVideos(query, limit = 5) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const raw = await fetchTextSafe(`https://sepiasearch.org/api/v1/search/videos?search=${encodeURIComponent(q)}&count=${Math.min(10, limit + 2)}&nsfw=false`, 7500);
+    const j = JSON.parse(raw || '{}');
+    const out = [];
+    for (const v of (Array.isArray(j.data) ? j.data : [])) {
+      if (!v || !v.url || !v.name) continue;
+      const title = decodeBasicEntities(v.name);
+      if (!title || BLOCKED_CONTENT_RE.test(title)) continue;
+      const dur = Math.round(Number(v.duration) || 0);
+      const pubMs = Date.parse(v.publishedAt || '') || 0;
+      out.push({
+        id: itemIdFor('pt_' + (v.shortUUID || v.uuid || v.url)),
+        type: 'video',
+        title: title.slice(0, 120),
+        author: (v.account && (v.account.displayName || v.account.name)) || 'PeerTube',
+        pageUrl: v.url,
+        youtubeUrl: v.url, // downloadable via fon-downloader yt-dlp
+        audioUrl: '',
+        source: 'PeerTube',
+        durationSec: dur,
+        durationText: formatDurationSeconds(dur),
+        publishedAtMs: pubMs,
+        publishedHe: formatDateHe(pubMs),
+        downloadAllowed: true
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+async function extractTelegramPostMedia(url) {
+  const clean = String(url || '').trim();
+  const m = /(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?([a-zA-Z0-9_]{3,64})\/(\d+)/i.exec(clean);
+  if (!m) return null;
+  const channel = m[1];
+  const postId = m[2];
+  for (const target of [`https://t.me/${channel}/${postId}?embed=1&single=1`, `https://t.me/s/${channel}/${postId}`]) {
+    try {
+      const html = await fetchTextSafe(target, 9000, 2 * 1024 * 1024, { 'User-Agent': BROWSER_UA });
+      const vidM = /<video[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html) || /<source[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html);
+      const audM = /<audio[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(html) || /data-audio-src=["'](https?:\/\/[^"']+)["']/i.exec(html);
+      const imgM = /background-image:url\(['"]?(https?:\/\/cdn[^'")\s]+)['"]?\)/i.exec(html);
+      const textM = /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(html)
+        || /<meta property="og:description" content="([^"]+)"/i.exec(html);
+      const rawText = textM ? decodeBasicEntities(textM[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : '';
+      const mediaUrl = decodeBasicEntities((vidM && vidM[1]) || (audM && audM[1]) || '');
+      const imageUrl = decodeBasicEntities((imgM && imgM[1]) || '');
+      if (!mediaUrl && !imageUrl && !rawText) continue;
+      return {
+        id: itemIdFor(`tg_${channel}_${postId}`),
+        type: vidM ? 'video' : (audM ? 'song' : 'telegram_post'),
+        channel,
+        postId,
+        title: (rawText || `פוסט ${postId} מערוץ ${channel}`).slice(0, 110),
+        text: rawText.slice(0, 2500),
+        audioUrl: mediaUrl,
+        mediaUrl,
+        imageUrl,
+        pageUrl: `https://t.me/${channel}/${postId}`,
+        youtubeUrl: `https://t.me/${channel}/${postId}`,
+        source: `Telegram @${channel}`,
+        downloadAllowed: !!mediaUrl
+      };
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function searchPublicTelegramChannel(channelOrUrl, query = '', limit = 6) {
+  let ch = String(channelOrUrl || '').trim();
+  const postHit = await extractTelegramPostMedia(ch);
+  if (postHit) return [postHit];
+
+  ch = ch.replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?/i, '')
+    .replace(/^@/, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+  if (!/^[a-zA-Z0-9_]{3,64}$/.test(ch)) return [];
+
+  const q = String(query || '').trim();
+  const target = `https://t.me/s/${encodeURIComponent(ch)}${q ? `?q=${encodeURIComponent(q)}` : ''}`;
+  try {
+    const html = await fetchTextSafe(target, 9500, 3 * 1024 * 1024, { 'User-Agent': BROWSER_UA });
+    const chunks = html.split(/<div class="tgme_widget_message_wrap/i).slice(1);
+    const items = [];
+    for (const blk of chunks.reverse()) {
+      const postM = /data-post="([^"]+)"/i.exec(blk);
+      const postSlug = postM ? postM[1] : '';
+      const vidM = /<video[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(blk) || /<source[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(blk);
+      const audM = /<audio[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(blk);
+      const docTitleM = /<div class="tgme_widget_message_document_title[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(blk);
+      const textM = /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(blk);
+      const imgM = /tgme_widget_message_photo_wrap[\s\S]{0,400}?background-image:url\(['"]?(https?:\/\/[^'")\s]+)['"]?\)/i.exec(blk);
+      const timeM = /<time[^>]+datetime="([^"]+)"/i.exec(blk);
+
+      const mediaUrl = decodeBasicEntities((vidM && vidM[1]) || (audM && audM[1]) || '');
+      const docTitle = docTitleM ? decodeBasicEntities(docTitleM[1].replace(/<[^>]+>/g, '').trim()) : '';
+      const msgText = textM ? decodeBasicEntities(textM[1].replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : '';
+      const imgUrl = imgM ? decodeBasicEntities(imgM[1]) : '';
+      if (!mediaUrl && !docTitle && !msgText && !imgUrl) continue;
+
+      const title = (docTitle || msgText || `פוסט ${postSlug || ch}`).slice(0, 110);
+      if (BLOCKED_CONTENT_RE.test(title)) continue;
+      const pubMs = timeM ? (Date.parse(timeM[1]) || 0) : 0;
+      const pageUrl = postSlug ? `https://t.me/${postSlug}` : `https://t.me/s/${ch}`;
+      items.push({
+        id: itemIdFor('tg_' + (postSlug || title)),
+        type: vidM ? 'video' : (audM ? 'song' : 'telegram_post'),
+        title,
+        text: msgText.slice(0, 600),
+        audioUrl: mediaUrl,
+        mediaUrl,
+        imageUrl: imgUrl,
+        pageUrl,
+        youtubeUrl: pageUrl,
+        source: `Telegram @${ch}`,
+        publishedAtMs: pubMs,
+        publishedHe: formatDateHe(pubMs),
+        hasMedia: !!(mediaUrl || imgUrl),
+        downloadAllowed: !!mediaUrl
+      });
+      if (items.length >= limit) break;
+    }
+    return items;
+  } catch (e) {
+    return [];
+  }
+}
+
+async function searchGlobalMedia({ query = '', mediaType = 'audio', source = 'all', telegramChannel = '', limit = 6 } = {}) {
+  const q = String(query || '').trim();
+  const src = String(source || 'all').toLowerCase();
+  const isVideo = /video|mp4|וידאו|סרטון/i.test(String(mediaType || ''));
+  const tasks = [];
+
+  if (telegramChannel || /^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i.test(q)) {
+    tasks.push(searchPublicTelegramChannel(telegramChannel || q, telegramChannel ? q : '', limit));
+  }
+  if (q && (!telegramChannel || src === 'all')) {
+    if (!isVideo) {
+      if (src === 'all' || src === 'audius') tasks.push(searchAudiusTracks(q, Math.min(4, limit)));
+      if (src === 'all' || src === 'soundcloud') tasks.push(findSoundCloudFullSongs([q], [], q, Math.min(4, limit)));
+      if (src === 'all' || src === 'archive') tasks.push(searchInternetArchiveMedia(q, { mediaType: 'audio', limit: Math.min(3, limit) }));
+    } else {
+      if (src === 'all' || src === 'dailymotion') tasks.push(searchDailymotionVideos(q, Math.min(4, limit)));
+      if (src === 'all' || src === 'peertube') tasks.push(searchPeerTubeVideos(q, Math.min(4, limit)));
+      if (src === 'all' || src === 'archive') tasks.push(searchInternetArchiveMedia(q, { mediaType: 'video', limit: Math.min(3, limit) }));
+    }
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const items = [];
+  const seen = new Set();
+  for (const r of settled) {
+    if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
+    for (const it of r.value) {
+      const k = it.audioUrl || it.pageUrl || it.id;
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      items.push(it);
+    }
+  }
+  return items.slice(0, limit);
 }
 
 // ============================================================================
@@ -1838,6 +2150,13 @@ module.exports = {
   getMusicCatalog,
   findFullSongs,
   findCommercialReleases,
+  searchAudiusTracks,
+  searchInternetArchiveMedia,
+  searchDailymotionVideos,
+  searchPeerTubeVideos,
+  searchPublicTelegramChannel,
+  extractTelegramPostMedia,
+  searchGlobalMedia,
   searchPodcastsDirectory,
   fetchShowEpisodes,
   pickEpisode,

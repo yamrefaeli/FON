@@ -1,14 +1,14 @@
 #!/bin/sh
 set -e
 
-# 1. Start bgutil PO-Token HTTP server on 127.0.0.1:4416
+# 1. Start bgutil PO-Token HTTP server on 127.0.0.1:4416 with strict low-RAM cap for Render Free Tier (512MB RAM / 0.1 CPU)
 (
   while true; do
-    echo "[bgutil] מפעיל שרת PO-Token על 127.0.0.1:4416..."
+    echo "[bgutil] מפעיל שרת PO-Token על 127.0.0.1:4416 (מגבלת RAM 128MB)..."
     if [ -n "$YTDLP_PROXY" ]; then
-      HTTP_PROXY="$YTDLP_PROXY" HTTPS_PROXY="$YTDLP_PROXY" node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 || true
+      NODE_OPTIONS="--max-old-space-size=128" HTTP_PROXY="$YTDLP_PROXY" HTTPS_PROXY="$YTDLP_PROXY" node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 || true
     else
-      node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 || true
+      NODE_OPTIONS="--max-old-space-size=128" node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 || true
     fi
     echo "[bgutil] השרת נעצר, מפעיל מחדש בעוד 2 שניות..."
     sleep 2
@@ -59,4 +59,5 @@ else
   echo "[warp] כבוי כברירת מחדל בענן (ENABLE_WARP!=true)"
 fi
 
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=200}"
 exec node /app/index.js

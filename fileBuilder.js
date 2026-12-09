@@ -1,7 +1,7 @@
 const zlib = require('zlib');
 
 // ============================================================================
-// 1. מחולל ארכיוני ZIP תקני בזיכרון (ללא תלויות חיצוניות) — לתוכנות מרובות קבצים
+// 1. מחולל ארכיוני ZIP תקני בזיכרון (ללא תלויות חיצוניות) — לקבצים בודדים, מרובים ותוכנות
 // ============================================================================
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -26,9 +26,26 @@ function createZipBuffer(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
+  const usedNames = new Set();
 
   for (const entry of entries) {
-    const cleanName = String(entry.name || 'file.txt').replace(/^\/+/, '').replace(/\\/g, '/');
+    let cleanName = String(entry.name || 'file.txt')
+      .replace(/^\/+/, '')
+      .replace(/\\/g, '/')
+      .replace(/\.\.\//g, '');
+    if (!cleanName) cleanName = 'file.txt';
+    if (usedNames.has(cleanName)) {
+      const dot = cleanName.lastIndexOf('.');
+      let idx = 2;
+      let cand = cleanName;
+      while (usedNames.has(cand)) {
+        cand = dot > 0 ? `${cleanName.slice(0, dot)}_${idx}${cleanName.slice(dot)}` : `${cleanName}_${idx}`;
+        idx++;
+      }
+      cleanName = cand;
+    }
+    usedNames.add(cleanName);
+
     const nameBuf = Buffer.from(cleanName, 'utf8');
     const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data || ''), 'utf8');
     const crc = crc32(rawBuf);
@@ -95,7 +112,7 @@ function createZipBuffer(entries) {
 function escXml(s) {
   return String(s ?? '')
     // תווי בקרה אסורים ב-XML והיו משחיתים את קובץ הוורד
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -104,7 +121,6 @@ function escXml(s) {
 }
 
 function buildDocxRuns(line, baseSizeHalfPt = 24, defaultColor = '1E293B') {
-  // תומך בהדגשות **טקסט** בתוך שורה
   const parts = String(line || '').split(/(\*\*[^*]+\*\*)/g).filter(Boolean);
   if (!parts.length) return '';
   return parts.map(part => {
@@ -292,13 +308,55 @@ function createRtlDocxBuffer({ title, content }) {
 }
 
 // ============================================================================
-// 3. עיצוב מייל HTML משודרג, עשיר ומודרני מימין לשמאל (RTL)
+// 3. עיצוב מייל HTML משודרג, עשיר ומודרני מימין לשמאל (RTL מלא ל-Gmail/Outlook/מובייל)
 // ============================================================================
+function fileIconForName(filename) {
+  const ext = String(filename || '').split('.').pop().toLowerCase();
+  if (/^(mp3|wav|m4a|ogg|aac|flac)$/.test(ext)) return '🎵';
+  if (/^(mp4|mkv|webm|mov)$/.test(ext)) return '🎬';
+  if (/^(jpg|jpeg|png|webp|gif|svg)$/.test(ext)) return '🖼️';
+  if (/^(zip|rar|7z|tar|gz)$/.test(ext)) return '📦';
+  if (/^(docx|doc|pdf|rtf)$/.test(ext)) return '📄';
+  if (/^(html|htm)$/.test(ext)) return '🌐';
+  if (/^(js|ts|py|java|go|rs|cpp|c|css|json|sql|sh)$/.test(ext)) return '💻';
+  return '📎';
+}
+
 function formatInlineHtml(text) {
-  return escXml(text)
-    .replace(/\*\*([^*]+)\*\*/g, '<strong style="color:#0f172a;">$1</strong>')
-    .replace(/`([^`]+)`/g, '<code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;font-family:Consolas,monospace;direction:ltr;display:inline-block;color:#0369a1;">$1</code>')
-    .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" style="color:#2563eb;text-decoration:underline;direction:ltr;display:inline-block;">$1</a>');
+  const raw = String(text || '');
+  // הגנה על בלוקי קוד פנימיים וקישורי Markdown לפני עיצוב טקסט
+  const placeholders = [];
+  const hold = html => {
+    const idx = placeholders.length;
+    placeholders.push(html);
+    return `\uE000PH${idx}\uE001`;
+  };
+
+  let s = raw
+    .replace(/`([^`]+)`/g, (_, code) => hold(
+      `<code dir="ltr" style="background:#f1f5f9;border:1px solid #e2e8f0;padding:2px 6px;border-radius:5px;font-family:Consolas,'Courier New',monospace;font-size:13px;direction:ltr;unicode-bidi:isolate;display:inline-block;color:#0369a1;">${escXml(code)}</code>`
+    ))
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => hold(
+      `<a href="${escXml(url)}" style="color:#1d4ed8;text-decoration:underline;font-weight:600;">${escXml(label)}</a>`
+    ));
+
+  s = escXml(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong style="color:#0f172a;font-weight:700;">$1</strong>')
+    .replace(/__([^_]+)__/g, '<u style="text-decoration-color:#3b82f6;">$1</u>')
+    .replace(/~~([^~]+)~~/g, '<del style="color:#64748b;">$1</del>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em style="color:#334155;">$2</em>')
+    .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" dir="ltr" style="color:#2563eb;text-decoration:underline;direction:ltr;unicode-bidi:isolate;display:inline-block;word-break:break-all;">$1</a>');
+
+  return s.replace(/\uE000PH(\d+)\uE001/g, (_, i) => placeholders[Number(i)] || '');
+}
+
+function formatRtlPlainText(bodyText) {
+  const RLM = '\u200F';
+  return String(bodyText || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => (/[א-ת]/.test(line) ? RLM + line : line))
+    .join('\n');
 }
 
 function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList, footerNote }) {
@@ -307,19 +365,65 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
   let inCode = false;
   let codeLang = '';
   let codeLines = [];
-  let listItems = [];
+  let ulItems = [];
+  let olItems = [];
+  let quoteLines = [];
+  let tableRows = [];
 
-  const flushList = () => {
-    if (listItems.length) {
-      htmlBlocks.push(`<ul style="margin:10px 0 16px 0;padding:0 22px 0 0;color:#334155;line-height:1.75;">${listItems.join('')}</ul>`);
-      listItems = [];
+  const flushLists = () => {
+    if (ulItems.length) {
+      htmlBlocks.push(
+        `<ul dir="rtl" style="margin:10px 0 16px 0;padding:0 24px 0 0;color:#1e293b;font-size:15px;line-height:1.8;direction:rtl;text-align:right;unicode-bidi:embed;">${ulItems.join('')}</ul>`
+      );
+      ulItems = [];
+    }
+    if (olItems.length) {
+      htmlBlocks.push(
+        `<ol dir="rtl" style="margin:10px 0 16px 0;padding:0 24px 0 0;color:#1e293b;font-size:15px;line-height:1.8;direction:rtl;text-align:right;unicode-bidi:embed;">${olItems.join('')}</ol>`
+      );
+      olItems = [];
     }
   };
+
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    htmlBlocks.push(
+      `<table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:14px 0;border-collapse:collapse;">
+        <tr>
+          <td dir="rtl" align="right" style="background:#f8fafc;border-right:4px solid #2563eb;border-radius:8px 0 0 8px;padding:12px 16px;color:#334155;font-size:14.5px;line-height:1.75;direction:rtl;text-align:right;unicode-bidi:embed;">
+            ${quoteLines.map(q => formatInlineHtml(q)).join('<br/>')}
+          </td>
+        </tr>
+      </table>`
+    );
+    quoteLines = [];
+  };
+
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const rowsHtml = tableRows.map((cells, rIdx) => {
+      const isHead = rIdx === 0;
+      const bg = isHead ? '#eff6ff' : (rIdx % 2 === 0 ? '#f8fafc' : '#ffffff');
+      const tag = isHead ? 'th' : 'td';
+      const cellStyle = isHead
+        ? 'padding:10px 12px;border:1px solid #cbd5e1;background:#eff6ff;color:#1e3a8a;font-weight:700;font-size:14px;text-align:right;direction:rtl;'
+        : `padding:9px 12px;border:1px solid #e2e8f0;background:${bg};color:#1e293b;font-size:14px;text-align:right;direction:rtl;`;
+      return `<tr>${cells.map(c => `<${tag} dir="rtl" align="right" style="${cellStyle}">${formatInlineHtml(c)}</${tag}>`).join('')}</tr>`;
+    }).join('');
+    htmlBlocks.push(
+      `<table dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:16px 0;border-collapse:collapse;border-radius:10px;overflow:hidden;border:1px solid #cbd5e1;direction:rtl;">
+        ${rowsHtml}
+      </table>`
+    );
+    tableRows = [];
+  };
+
+  const flushAll = () => { flushLists(); flushQuote(); flushTable(); };
 
   for (const raw of lines) {
     const t = raw.trim();
     if (t.startsWith('```')) {
-      flushList();
+      flushAll();
       if (!inCode) {
         inCode = true;
         codeLang = t.slice(3).trim();
@@ -327,10 +431,10 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
       } else {
         inCode = false;
         htmlBlocks.push(`
-          <div style="margin:14px 0;border-radius:10px;overflow:hidden;border:1px solid #cbd5e1;direction:ltr;text-align:left;background:#0f172a;">
-            ${codeLang ? `<div style="background:#1e293b;color:#94a3b8;padding:6px 14px;font-size:12px;font-family:Consolas,monospace;">${escXml(codeLang)}</div>` : ''}
-            <pre style="margin:0;padding:14px;color:#f8fafc;font-size:13px;line-height:1.55;font-family:Consolas,'Courier New',monospace;overflow-x:auto;">${escXml(codeLines.join('\n'))}</pre>
-          </div>`);
+          <table role="presentation" dir="ltr" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:14px 0;border-radius:10px;overflow:hidden;border:1px solid #334155;background:#0f172a;direction:ltr;text-align:left;">
+            ${codeLang ? `<tr><td dir="ltr" align="left" style="background:#1e293b;color:#94a3b8;padding:6px 14px;font-size:12px;font-family:Consolas,'Courier New',monospace;border-bottom:1px solid #334155;">${escXml(codeLang)}</td></tr>` : ''}
+            <tr><td dir="ltr" align="left" style="padding:14px;"><pre dir="ltr" style="margin:0;color:#f8fafc;font-size:13px;line-height:1.55;font-family:Consolas,'Courier New',monospace;white-space:pre-wrap;word-break:break-word;direction:ltr;text-align:left;">${escXml(codeLines.join('\n'))}</pre></td></tr>
+          </table>`);
         codeLines = [];
       }
       continue;
@@ -339,70 +443,122 @@ function buildRichRtlEmailHtml({ subject, bodyText, badgeText, attachedFilesList
       codeLines.push(raw);
       continue;
     }
-    if (!t) {
-      flushList();
+
+    if (/^\|.+\|$/.test(t)) {
+      flushLists();
+      flushQuote();
+      const cells = t.slice(1, -1).split('|').map(c => c.trim());
+      if (!cells.every(c => /^[-:\s]+$/.test(c))) tableRows.push(cells);
       continue;
     }
-    if (/^===+\s*(.+?)\s*===+$/.test(t) || /^##\s+(.+)/.test(t) || /^#\s+(.+)/.test(t)) {
-      flushList();
-      const heading = t.replace(/^===+\s*|\s*===+$/g, '').replace(/^#+\s+/, '');
-      htmlBlocks.push(`<h2 style="margin:22px 0 10px 0;font-size:18px;color:#1e3a8a;border-right:4px solid #3b82f6;padding-right:10px;">${formatInlineHtml(heading)}</h2>`);
+    flushTable();
+
+    if (/^>\s?(.*)/.test(t)) {
+      flushLists();
+      quoteLines.push(t.replace(/^>\s?/, ''));
+      continue;
+    }
+    flushQuote();
+
+    if (!t) {
+      flushLists();
+      continue;
+    }
+
+    if (/^===+\s*(.+?)\s*===+$/.test(t) || /^#\s+(.+)/.test(t)) {
+      flushLists();
+      const heading = t.replace(/^===+\s*|\s*===+$/g, '').replace(/^#\s+/, '');
+      htmlBlocks.push(
+        `<h2 dir="rtl" align="right" style="margin:24px 0 12px 0;font-size:19px;font-weight:700;color:#1e3a8a;border-right:4px solid #2563eb;padding-right:12px;line-height:1.45;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(heading)}</h2>`
+      );
+    } else if (/^##\s+(.+)/.test(t)) {
+      flushLists();
+      htmlBlocks.push(
+        `<h3 dir="rtl" align="right" style="margin:20px 0 10px 0;font-size:17px;font-weight:700;color:#1d4ed8;border-bottom:1px solid #e2e8f0;padding-bottom:6px;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(t.slice(3))}</h3>`
+      );
     } else if (/^###\s+(.+)/.test(t)) {
-      flushList();
-      htmlBlocks.push(`<h3 style="margin:16px 0 8px 0;font-size:16px;color:#0f172a;">${formatInlineHtml(t.slice(4))}</h3>`);
+      flushLists();
+      htmlBlocks.push(
+        `<h4 dir="rtl" align="right" style="margin:16px 0 8px 0;font-size:15.5px;font-weight:700;color:#0f172a;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(t.slice(4))}</h4>`
+      );
     } else if (/^[-*•]\s+(.+)/.test(t)) {
+      if (olItems.length) flushLists();
       const itemTxt = t.replace(/^[-*•]\s+/, '');
-      listItems.push(`<li style="margin-bottom:6px;">${formatInlineHtml(itemTxt)}</li>`);
+      ulItems.push(`<li dir="rtl" style="margin-bottom:7px;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(itemTxt)}</li>`);
+    } else if (/^\d+[.)]\s+(.+)/.test(t)) {
+      if (ulItems.length) flushLists();
+      const itemTxt = t.replace(/^\d+[.)]\s+/, '');
+      olItems.push(`<li dir="rtl" style="margin-bottom:7px;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(itemTxt)}</li>`);
     } else if (/^---+$/.test(t)) {
-      flushList();
-      htmlBlocks.push('<hr style="border:none;border-top:1px solid #e2e8f0;margin:18px 0;"/>');
+      flushLists();
+      htmlBlocks.push('<hr style="border:none;border-top:1px solid #e2e8f0;margin:20px 0;"/>');
     } else {
-      flushList();
-      htmlBlocks.push(`<p style="margin:0 0 12px 0;color:#1e293b;font-size:15px;line-height:1.8;">${formatInlineHtml(raw)}</p>`);
+      flushLists();
+      htmlBlocks.push(
+        `<p dir="rtl" align="right" style="margin:0 0 12px 0;color:#1e293b;font-size:15px;line-height:1.85;direction:rtl;text-align:right;unicode-bidi:embed;">${formatInlineHtml(raw)}</p>`
+      );
     }
   }
-  flushList();
+  flushAll();
   if (inCode && codeLines.length) {
-    htmlBlocks.push(`<pre style="direction:ltr;text-align:left;background:#0f172a;color:#f8fafc;padding:14px;border-radius:10px;overflow-x:auto;">${escXml(codeLines.join('\n'))}</pre>`);
+    htmlBlocks.push(`<pre dir="ltr" style="direction:ltr;text-align:left;background:#0f172a;color:#f8fafc;padding:14px;border-radius:10px;white-space:pre-wrap;word-break:break-word;">${escXml(codeLines.join('\n'))}</pre>`);
   }
 
-  const filesBadgeHtml = (attachedFilesList && attachedFilesList.length)
-    ? `<div style="margin-top:20px;padding:14px 16px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;">
-        <div style="font-weight:bold;color:#1d4ed8;margin-bottom:8px;font-size:14px;">📎 קבצים מצורפים להודעה זו (${attachedFilesList.length}):</div>
-        <ul style="margin:0;padding:0 20px 0 0;color:#1e40af;font-size:13.5px;">
-          ${attachedFilesList.map(fn => `<li style="margin-bottom:4px;"><span style="direction:ltr;display:inline-block;font-family:Consolas,monospace;">${escXml(fn)}</span></li>`).join('')}
-        </ul>
-      </div>`
+  const filesList = (attachedFilesList || []).filter(Boolean);
+  const filesBadgeHtml = filesList.length
+    ? `<table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;border-collapse:separate;">
+        <tr>
+          <td dir="rtl" align="right" style="padding:14px 18px;direction:rtl;text-align:right;">
+            <div dir="rtl" style="font-weight:700;color:#1e40af;margin-bottom:10px;font-size:14.5px;">📎 קבצים מצורפים להודעה זו (${filesList.length}):</div>
+            ${filesList.map(fn => `<div dir="rtl" style="margin-bottom:6px;padding:6px 10px;background:#ffffff;border:1px solid #dbeafe;border-radius:8px;font-size:13.5px;color:#0f172a;">${fileIconForName(fn)} <span dir="ltr" style="direction:ltr;unicode-bidi:isolate;display:inline-block;font-family:Consolas,'Courier New',monospace;color:#1e3a8a;">${escXml(fn)}</span></div>`).join('')}
+          </td>
+        </tr>
+      </table>`
     : '';
 
   return `<!DOCTYPE html>
 <html lang="he" dir="rtl">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
-<body dir="rtl" style="margin:0;padding:24px 12px;background-color:#f1f5f9;font-family:'Segoe UI',Arial,Helvetica,sans-serif;direction:rtl;text-align:right;">
-  <div dir="rtl" style="max-width:720px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 20px rgba(15,23,42,0.08);border:1px solid #e2e8f0;">
-    <div style="background:linear-gradient(135deg,#1e3a8a 0%,#2563eb 60%,#0ea5e9 100%);padding:24px 28px;color:#ffffff;">
-      <div style="font-size:12px;opacity:0.9;margin-bottom:6px;letter-spacing:0.4px;">${escXml(badgeText || 'קו AI החכם • תהילה גרסה 5.0')}</div>
-      <h1 style="margin:0;font-size:22px;font-weight:700;line-height:1.4;color:#ffffff;">${escXml(subject || 'סיכום ומסמכים מקו AI')}</h1>
-    </div>
-    <div style="padding:26px 28px;direction:rtl;text-align:right;">
-      ${htmlBlocks.join('\n')}
-      ${filesBadgeHtml}
-    </div>
-    <div style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 28px;font-size:12.5px;color:#64748b;text-align:center;">
-      ${escXml(footerNote || 'נשלח אוטומטית על ידי מערכת קו AI הסוכנותית (תהילה) • ימות המשיח')}
-    </div>
-  </div>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0">
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+</head>
+<body dir="rtl" style="margin:0;padding:0;background-color:#f1f5f9;font-family:'Segoe UI',Tahoma,Arial,Helvetica,sans-serif;direction:rtl;text-align:right;-webkit-font-smoothing:antialiased;">
+  <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#f1f5f9;padding:24px 12px;direction:rtl;">
+    <tr>
+      <td align="center" dir="rtl">
+        <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:720px;width:100%;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 6px 24px rgba(15,23,42,0.08);direction:rtl;">
+          <tr>
+            <td dir="rtl" align="right" style="background-color:#1e3a8a;background:linear-gradient(135deg,#1e3a8a 0%,#2563eb 60%,#0ea5e9 100%);padding:24px 28px;color:#ffffff;direction:rtl;text-align:right;">
+              <div dir="rtl" style="display:inline-block;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.28);border-radius:999px;padding:3px 12px;font-size:12px;font-weight:600;color:#ffffff;margin-bottom:10px;">✨ ${escXml(badgeText || 'קו AI הסוכנותי • תהילה')}</div>
+              <h1 dir="rtl" align="right" style="margin:0;font-size:22px;font-weight:700;line-height:1.4;color:#ffffff;direction:rtl;text-align:right;unicode-bidi:embed;">${escXml(subject || 'סיכום ומסמכים מקו AI')}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td dir="rtl" align="right" style="padding:26px 28px;direction:rtl;text-align:right;color:#1e293b;">
+              ${htmlBlocks.join('\n')}
+              ${filesBadgeHtml}
+            </td>
+          </tr>
+          <tr>
+            <td dir="rtl" align="center" style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:12.5px;color:#64748b;text-align:center;direction:rtl;">
+              ${escXml(footerNote || 'נשלח אוטומטית על ידי תהילה — מערכת קו AI הסוכנותית • ימות המשיח')}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
 </body>
 </html>`;
 }
 
 // ============================================================================
-// 4. הקראה ואיות ברור של כתובת מייל לאישור קולי בטלפון (סעיף 11)
+// 4. הקראה ואיות ברור של כתובת מייל לאישור קולי בטלפון
 // ============================================================================
 function normalizeSpokenEmailInput(raw) {
   if (!raw) return '';
   let s = String(raw).trim().toLowerCase();
-  // כתובת שכבר כתובה בשלמותה נלקחת כמות שהיא, בלי להדביק אליה מילים סמוכות
   const whole = /(?:^|[\s<(:"'])([a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})(?=$|[\s>),;"'!?]|\.(?:\s|$))/.exec(s);
   if (whole) return whole[1];
   s = s
@@ -432,7 +588,6 @@ function spellEmailForHebrewSpeech(email) {
     if (ch === '+') return 'פלוס';
     return ch;
   };
-  // הפרדה נוחה להקראה בין אותיות לספרות
   const tokens = userPart.match(/[a-z]+|[0-9]+|[^a-z0-9]/g) || [userPart];
   const spokenUser = tokens.map(tok => {
     if (/^[a-z]+$/.test(tok)) return tok.split('').map(c => c.toUpperCase()).join(' ');
@@ -453,6 +608,9 @@ function guessMimeByExt(filename) {
   const ext = String(filename || '').split('.').pop().toLowerCase();
   const map = {
     docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    pdf: 'application/pdf',
     zip: 'application/zip',
     html: 'text/html',
     htm: 'text/html',
@@ -461,15 +619,59 @@ function guessMimeByExt(filename) {
     json: 'application/json',
     csv: 'text/csv',
     js: 'text/javascript',
+    mjs: 'text/javascript',
+    cjs: 'text/javascript',
+    jsx: 'text/plain',
     ts: 'text/plain',
+    tsx: 'text/plain',
     py: 'text/x-python',
     sql: 'text/plain',
     css: 'text/css',
-    xml: 'application/xml'
+    xml: 'application/xml',
+    svg: 'image/svg+xml',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    m4a: 'audio/mp4',
+    ogg: 'audio/ogg',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    yaml: 'text/yaml',
+    yml: 'text/yaml',
+    ini: 'text/plain',
+    sh: 'text/plain',
+    bat: 'text/plain',
+    java: 'text/plain',
+    go: 'text/plain',
+    rs: 'text/plain',
+    c: 'text/plain',
+    cpp: 'text/plain',
+    php: 'text/plain'
   };
   return map[ext] || 'application/octet-stream';
 }
 
+// מכין עמוד אינטרנט שהורד לצפייה נוחה בקובץ HTML עצמאי (מוסיף תגית base לקישורים ותמונות יחסיים)
+function buildStandaloneHtmlPage(rawHtml, sourceUrl, titleHint = '') {
+  let html = String(rawHtml || '');
+  const safeBase = escXml(sourceUrl || '');
+  if (!html.trim()) return '';
+  if (!/<html[\s>]/i.test(html)) {
+    return `<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="UTF-8">${safeBase ? `<base href="${safeBase}">` : ''}<title>${escXml(titleHint || sourceUrl || 'עמוד שמור')}</title></head><body><pre style="white-space:pre-wrap;font-family:sans-serif;">${escXml(html)}</pre></body></html>`;
+  }
+  if (safeBase && !/<base\s/i.test(html)) {
+    if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, m => `${m}\n<base href="${safeBase}">`);
+    } else {
+      html = html.replace(/<html[^>]*>/i, m => `${m}\n<head><meta charset="UTF-8"><base href="${safeBase}"></head>`);
+    }
+  }
+  return html;
+}
 
 // עוטף קובץ ZIP (שמכיל קובצי .js שג'ימייל חוסם כצרופה ישירה) בדף HTML אינטראקטיבי להורדה בלחיצה אחת בדפדפן!
 function buildSelfExtractingZipHtml({ zipFilename, zipBuffer, title, fileNamesList }) {
@@ -483,7 +685,7 @@ function buildSelfExtractingZipHtml({ zipFilename, zipBuffer, title, fileNamesLi
   <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:16px;padding:32px;box-shadow:0 8px 28px rgba(15,23,42,0.1);border:1px solid #e2e8f0;">
     <h1 style="margin:0 0 12px 0;color:#1e3a8a;font-size:22px;">📦 ${escXml(title || 'חבילת קבצים מוכנה להורדה')}</h1>
     <p style="color:#475569;font-size:15px;line-height:1.7;margin-bottom:24px;">
-      כיוון שג'ימייל חוסם צירוף ישיר של קובצי JavaScript (<code>.js</code>) בתוך ZIP, המערכת ארזה עבורך את קובץ ה-ZIP המקורי והמלא בתוך דף הורדה מאובטח זה. לחץ על הכפתור למטה לשמירת קובץ ה-ZIP המלא במחשב:
+      כיוון שג'ימייל חוסם צירוף ישיר של קובצי סקריפט (<code>.js</code>) בתוך ZIP, המערכת ארזה עבורך את קובץ ה-ZIP המקורי והמלא בתוך דף הורדה מאובטח זה. לחץ על הכפתור למטה לשמירת קובץ ה-ZIP המלא במחשב:
     </p>
     <a id="dlBtn" download="${safeZipName}" href="data:application/zip;base64,${b64}"
        style="display:inline-block;background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;text-decoration:none;font-weight:bold;font-size:17px;padding:15px 32px;border-radius:12px;box-shadow:0 4px 14px rgba(37,99,235,0.35);">
@@ -500,9 +702,11 @@ function buildSelfExtractingZipHtml({ zipFilename, zipBuffer, title, fileNamesLi
 
 module.exports = {
   buildSelfExtractingZipHtml,
+  buildStandaloneHtmlPage,
   createZipBuffer,
   createRtlDocxBuffer,
   buildRichRtlEmailHtml,
+  formatRtlPlainText,
   normalizeSpokenEmailInput,
   spellEmailForHebrewSpeech,
   guessMimeByExt
