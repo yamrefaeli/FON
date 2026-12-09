@@ -107,7 +107,7 @@ const {
   deepFindDocuments
 } = require('./deepMediaSearch');
 
-const VERSION = '6.0.0';
+const VERSION = '6.1.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -1107,6 +1107,34 @@ function resolveContactEmail(s, rawInput) {
   return '';
 }
 
+// תור מאוחד לפעולות מייל/הורדה באותו תור (למשל 10 תמונות מאינסטגרם + 5 סרטונים מטלגרם יחד -> אישור אחד בהקשה על 1!)
+function queuePendingEmailAction(s, target, spelled, actionEntry) {
+  if (!s) return 1;
+  const existing = s.pendingEmail;
+  // אם כבר נוספה פעולה באותו תור (לפני אישור המשתמש), מצרפים לתור במקום לדרוס!
+  if (existing && Array.isArray(existing.queue) && existing.queue.length && existing.turnId === (s.job && s.job.id || s.replySeq || 'cur')) {
+    existing.to = target;
+    existing.spelled = spelled;
+    existing.queue.push(actionEntry);
+    s.awaitingEmailConfirm = true;
+    return existing.queue.length;
+  }
+  const base = {
+    to: target,
+    spelled,
+    turnId: (s.job && s.job.id) || s.replySeq || 'cur',
+    queue: [actionEntry]
+  };
+  // תאימות אחורה לשדות ישירים כשיש פעולה יחידה
+  if (actionEntry.payload) base.payload = actionEntry.payload;
+  if (actionEntry.mediaArgs) base.mediaArgs = actionEntry.mediaArgs;
+  if (actionEntry.recordingArgs) base.recordingArgs = actionEntry.recordingArgs;
+  if (actionEntry.saveAsDefault) base.saveAsDefault = true;
+  s.pendingEmail = base;
+  s.awaitingEmailConfirm = true;
+  return 1;
+}
+
 // שער אימות כתובת מייל קשיח (חובה תמיד להקריא ולאשר בהקשה לפני כל שליחה)
 async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPayload, deadline, opts = {}) {
   const requested = String(requestedRecipient || '').trim();
@@ -1128,15 +1156,17 @@ async function dispatchOrRequireEmailConfirmation(s, requestedRecipient, mailPay
     return { status: 'sent', ...res };
   }
   const spelled = spellEmailForHebrewSpeech(target);
-  if (s) {
-    s.pendingEmail = { to: target, spelled, payload: mailPayload };
-    s.awaitingEmailConfirm = true;
-  }
+  const queuedCount = queuePendingEmailAction(s, target, spelled, {
+    kind: 'payload',
+    label: clip(mailPayload && mailPayload.subject, 80) || 'קבצים',
+    payload: mailPayload
+  });
   return {
     status: 'awaiting_user_email_confirmation',
     detected_email: target,
     spelled_for_speech: spelled,
-    instruction_to_model: `המייל עדיין לא נשלח (חובה לקבל אישור בהקשה לפני כל שליחה). הקרא בבירור את הכתובת המלאה: "${spelled}" ובקש: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
+    queued_email_tasks: queuedCount,
+    instruction_to_model: `המייל מוכן וממתין לאישור (${queuedCount > 1 ? `יחד עם ${queuedCount} משימות שליחה בתור` : 'חובה לקבל אישור בהקשה לפני השליחה'}). הקרא בבירור את הכתובת המלאה: "${spelled}" ובקש: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
   };
 }
 
@@ -1166,17 +1196,16 @@ async function resolveOrConfirmEmailRecipient(s, requestedRecipient, pendingMedi
   }
   const isRecording = !!(opts && opts.recordingArgs);
   const spelled = spellEmailForHebrewSpeech(target);
-  if (s) {
-    s.pendingEmail = isRecording
-      ? { to: target, spelled, recordingArgs: opts.recordingArgs }
-      : { to: target, spelled, mediaArgs: cleanMediaArgs };
-    s.awaitingEmailConfirm = true;
-  }
+  const actionEntry = isRecording
+    ? { kind: 'recording', label: (opts.recordingArgs && opts.recordingArgs.stationName) || 'הקלטת שידור', recordingArgs: opts.recordingArgs }
+    : { kind: 'media', label: (cleanMediaArgs && cleanMediaArgs.title) || 'מדיה להורדה', mediaArgs: cleanMediaArgs };
+  const queuedCount = queuePendingEmailAction(s, target, spelled, actionEntry);
   return {
     status: 'awaiting_user_email_confirmation',
     detected_email: target,
     spelled_for_speech: spelled,
-    instruction_to_model: `${isRecording ? 'טרם התחלתי את ההקלטה (חובה לקבל אישור בהקשה לפני הקלטה ושליחה למייל)' : 'טרם הורדתי את הקובץ (חובה לקבל אישור בהקשה לפני ההורדה והשליחה)'}. הקרא בבירור את הכתובת המלאה: "${spelled}" ובקש: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
+    queued_email_tasks: queuedCount,
+    instruction_to_model: `${isRecording ? 'טרם התחלתי את ההקלטה' : 'טרם התחלתי את ההורדה'} (${queuedCount > 1 ? `מצורפות יחד ${queuedCount} משימות שליחה שיתבצעו מיד לאחר האישור` : 'חובה לקבל אישור בהקשה לפני ההורדה והשליחה'}). הקרא בבירור את הכתובת המלאה: "${spelled}" ובקש: "לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0."`
   };
 }
 
@@ -1252,10 +1281,10 @@ const GROUP_RULES = {
   media: [
     'מדיה, יוטיוב, טלגרם, אינסטגרם, ספרים והקלטות:',
     '- שיר או זמר: find_songs (מחפש ב-SoundCloud, Audius, Internet Archive, אתרי מוזיקה ויוטיוב).',
-    '- טלגרם עומק (סרטונים אחרונים מערוץ ישראלי כמו "ינון מגל" / "עמית סגל", חיפוש קבצים/פוסטים בערוץ ציבורי, או שאיבת וידאו/תמונות/אודיו): הפעל search_global_media עם source="telegram" (יודע לזהות לבד את הערוץ מעברית דרך Wikidata ומפה ישראלית ולסרוק עד 80 פוסטים אחרונים!), או ישירות email_media / play_media_item עם ה-item_id שחזר.',
-    '- וידאו/Reels מאינסטגרם: הפעל search_global_media עם source="instagram" ו-media_type="video" (זכור: שמות משתמש באינסטגרם הם תמיד באנגלית בלבד — הכלי מזהה אוטומטית את ה-@username האנגלי!).',
-    '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי אם גדול מדי למייל!): הפעל find_and_email_document.',
-    '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים + החלפת שאילתות אוטומטית) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד ולשלוח למייל (email_media). הצע בחירת אודיו/וידאו באמצעות [[CHOICES:...]].',
+    '- טלגרם עומק + הורדת כמה סרטונים יחד (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם" או "תוריד 10 תמונות מאינסטגרם ו-5 סרטונים מטלגרם"): email_media תומך כעת ב-item_ids (מערך של עד 10 סרטונים!), וגם ב-count (1 עד 10) + source="telegram"|"instagram"|"youtube" + telegram_channel / query! אפשר להפעיל במקביל search_and_email_images (לתמונות) וגם email_media (לכמה סרטונים) באותו שלב — שתי המשימות מצטרפות אוטומטית לתור מייל אחד ומאושרות יחד בהקשה אחת על 1!',
+    '- לסריקת רשימת פוסטים/סרטונים בטלגרם או אינסטגרם לפני בחירה: search_global_media עם source="telegram" או source="instagram" (זכור: שמות משתמש באינסטגרם ובטלגרם הם תמיד באנגלית — הכלים מזהים אוטומטית מהשם בעברית!).',
+    '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי): find_and_email_document.',
+    '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד אחד או כמה סרטונים למייל (email_media עם item_id או item_ids).',
     '- נגן ההשמעות השמורות (שלוחה 8 או מקש 0 בתפריט): מאפשר ניווט, העברה לתתי-תיקיות (מקש 6 בהשמעה) ושליחה למייל תוך כדי השמעה (מקש 4 בהשמעה). גם my_library תומך בתיקיות, העברה ושליחה למייל.',
     '- שידור חי של ערוצי החדשות (ערוץ 14, כאן 11, חדשות 12, חדשות 13) או רדיו חי: play_media_item עם live_radio=true ו-live_station.',
     '- הקלטת רדיו וטלוויזיה (מיידית או מתוזמנת לעתיד עם הערת שרת אוטומטית מימות, בשמע MP3 או וידאו MP4 באיכויות 360p/480p/720p/1080p/source): record_live_stream.',
@@ -4255,17 +4284,22 @@ const MY_LIBRARY_DECL = {
 
 const EMAIL_MEDIA_DECL = {
   name: 'email_media',
-  description: 'Download and email a song, podcast episode, YouTube / Dailymotion / PeerTube / Audius / Internet Archive / public Telegram audio (MP3) or video (MP4 with quality). Automatically reuses already-downloaded session files if present, supports bundle_as_zip=true, and splits >24MB cleanly.',
+  description: 'Download and email ONE or MULTIPLE (up to 10!) songs, podcasts, YouTube videos, Instagram Reels, or public Telegram videos (MP4) / audios (MP3) in a single call! Pass item_ids (array) OR count (1-10) + source ("telegram"/"instagram"/"youtube") + telegram_channel/query. Can run alongside search_and_email_images in the same turn (unified confirmation queue!). Direct Telegram MP4s download in parallel in seconds!',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING' },
-      item_id: { type: 'STRING', description: 'Optional if youtube_url or query is given' },
-      youtube_url: { type: 'STRING', description: 'Direct media URL (YouTube, Telegram t.me, SoundCloud, Dailymotion, PeerTube, Internet Archive, etc.)' },
-      query: { type: 'STRING', description: 'Song/video search query when item_id is not yet held' },
-      media_type: { type: 'STRING', description: '"audio" (MP3, default) or "video" (MP4)' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד 5 סרטונים אחרונים מטלגרם ושולח למייל"' },
+      item_id: { type: 'STRING', description: 'Single item_id if emailing 1 item' },
+      item_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Array of 2 to 10 item_id values to download and email multiple videos/audios together!' },
+      youtube_url: { type: 'STRING', description: 'Direct media URL (YouTube, Telegram t.me, Instagram reel, SoundCloud, etc.)' },
+      urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional array of direct media URLs (up to 10)' },
+      query: { type: 'STRING', description: 'Song/video/person search query (e.g. "ינון מגל" or "עומר אדם") when item_ids are not yet held' },
+      source: { type: 'STRING', description: 'Optional source hint when searching directly: "telegram", "instagram", "youtube", or "all"' },
+      telegram_channel: { type: 'STRING', description: 'Optional public Telegram channel username or Hebrew name (e.g. "ינון מגל" -> auto-resolves to @yinonews)' },
+      count: { type: 'INTEGER', description: 'Number of videos/audios to download and email: 1 to 10 (default 1, set 5 if caller asked for 5 videos!)' },
+      media_type: { type: 'STRING', description: '"video" (MP4) or "audio" (MP3, default unless caller asked for videos/סרטונים)' },
       quality: { type: 'STRING', description: 'For video: "360p", "480p" (default), "720p", or "1080p"' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, wrap the downloaded media file in a .zip archive before emailing' },
+      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, wrap downloaded files into a .zip archive before emailing' },
       recipient_email: { type: 'STRING', description: 'Only if explicitly requested' }
     },
     required: ['action_announcement']
@@ -5129,48 +5163,146 @@ async function runMyLibrary(args, s) {
 
 const safeFileName = name => (String(name || 'audio').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'audio');
 
-async function runEmailMedia(args, sOrTurn, deadline) {
-  const session = (sOrTurn && sOrTurn.session) || sOrTurn;
-  const job = (sOrTurn && sOrTurn.job) || (session && session.job);
-  const itemId = String(args.item_id || '').trim();
-  const rawYtUrl = String(args.youtube_url || '').trim();
-  const query = String(args.query || '').trim();
-  const mediaType = /video|mp4|וידאו|סרטון|קליפ/i.test(String(args.media_type || '')) ? 'video' : 'audio';
-  const qDigits = String(args.quality || '').replace(/\D/g, '');
-  const quality = ['360', '480', '720', '1080'].includes(qDigits) ? qDigits : '480';
-  const bundleAsZip = !!args.bundle_as_zip;
-
-  let item = itemId ? findMediaItem(sOrTurn, itemId) : null;
-  if (!item && rawYtUrl) {
-    const isTg = /(?:t\.me|telegram\.me)\//i.test(rawYtUrl);
-    if (isTg) {
-      const tgHit = await extractTelegramPostMedia(rawYtUrl).catch(() => null);
-      if (tgHit) { item = tgHit; rememberFoundItems(sOrTurn, [item]); }
+// הורדה ישירה מהירה של קובץ MP4/MP3 (במיוחד סרטוני טלגרם מ-cdn*.telesco.pe — בתוך 1-2 שניות במקום yt-dlp!)
+async function downloadDirectMediaFast(url, maxBytes = 18 * 1024 * 1024, timeoutMs = 25000) {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  try {
+    const r = await safeFetch(url, { timeoutMs, headers: { Accept: 'video/*,audio/*,*/*' } });
+    if (!r.ok) return null;
+    const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+    if (ctype.includes('text/html') || ctype.includes('application/json')) return null;
+    const clen = Number(r.headers.get('content-length') || 0);
+    if (clen > maxBytes) return { tooLarge: true, bytes: clen };
+    const reader = r.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) { reader.cancel().catch(() => {}); return { tooLarge: true, bytes: total }; }
+      chunks.push(value);
     }
-    if (!item) {
-      const vid = (/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(rawYtUrl) || [])[1] || crypto.randomBytes(4).toString('hex');
-      item = {
-        id: `yt_${vid}`,
-        type: 'youtube',
-        title: clip(args.title, 90) || (isTg ? 'מדיה מטלגרם' : 'סרטון מיוטיוב'),
-        youtubeUrl: rawYtUrl,
-        pageUrl: rawYtUrl,
-        audioUrl: '',
-        source: isTg ? 'Telegram' : 'YouTube',
+    if (total < 4096) return null;
+    const buf = Buffer.concat(chunks, total);
+    if (/^\s*(?:<!doctype|<html)/i.test(buf.subarray(0, 128).toString('utf8'))) return null;
+    const isVideo = ctype.includes('video') || /\.mp4(\?|$)/i.test(url);
+    const ext = isVideo ? 'mp4' : (ctype.includes('ogg') ? 'ogg' : (ctype.includes('wav') ? 'wav' : 'mp3'));
+    return {
+      buffer: buf,
+      bytes: total,
+      ext,
+      mimeType: isVideo ? 'video/mp4' : (ctype.split(';')[0].trim() || 'audio/mpeg'),
+      isVideo
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveMediaItemsList(args, sOrTurn, deadline) {
+  const count = Math.min(10, Math.max(1, parseInt(args.count, 10) || 1));
+  const srcHint = String(args.source || '').toLowerCase();
+  const tgChannel = String(args.telegram_channel || '').trim();
+  const query = String(args.query || '').trim();
+  const mediaType = /video|mp4|וידאו|סרטון|קליפ/i.test(String(args.media_type || query || '')) ? 'video' : 'audio';
+  const webFn = q => quickWebSearchText(q, Math.min(deadline, Date.now() + 14000));
+
+  const resolved = [];
+  const seenIds = new Set();
+  const pushItem = (it) => {
+    if (!it || !it.id || seenIds.has(it.id)) return;
+    seenIds.add(it.id);
+    resolved.push(it);
+  };
+
+  // 1. מערך item_ids או item_id בודד
+  const rawIds = [
+    ...(Array.isArray(args.item_ids) ? args.item_ids : []),
+    ...(args.item_id ? [args.item_id] : [])
+  ].map(x => String(x || '').trim()).filter(Boolean);
+  for (const id of rawIds.slice(0, 10)) {
+    const found = findMediaItem(sOrTurn, id);
+    if (found) pushItem(found);
+  }
+
+  // 2. מערך urls או youtube_url בודד
+  const rawUrls = [
+    ...(Array.isArray(args.urls) ? args.urls : []),
+    ...(args.youtube_url ? [args.youtube_url] : [])
+  ].map(x => String(x || '').trim()).filter(u => /^https?:\/\//i.test(u));
+  for (const u of rawUrls.slice(0, 10)) {
+    const isTg = /(?:t\.me|telegram\.me)\//i.test(u);
+    if (isTg) {
+      const tgHit = await extractTelegramPostMedia(u).catch(() => null);
+      if (tgHit) { pushItem(tgHit); continue; }
+    }
+    const vid = (/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(u) || [])[1] || crypto.randomBytes(4).toString('hex');
+    pushItem({
+      id: `url_${vid}`,
+      type: isTg ? 'video' : 'youtube',
+      title: clip(args.title, 90) || (isTg ? 'מדיה מטלגרם' : (/instagram\.com/i.test(u) ? 'סרטון אינסטגרם' : 'סרטון מיוטיוב')),
+      youtubeUrl: u,
+      pageUrl: u,
+      audioUrl: /\.mp4(\?|$)/i.test(u) ? u : '',
+      mediaUrl: /\.mp4(\?|$)/i.test(u) ? u : '',
+      source: isTg ? 'Telegram' : (/instagram\.com/i.test(u) ? 'Instagram' : 'YouTube'),
+      downloadAllowed: true
+    });
+  }
+
+  // 3. חיפוש ישיר מטלגרם (למשל "5 סרטונים אחרונים של ינון מגל מטלגרם")
+  if (!resolved.length && (srcHint === 'telegram' || tgChannel || /טלגרם|t\.me/i.test(query))) {
+    const chQuery = tgChannel || query.replace(/(?:תוריד|תמשוך|משוך|שלח|לי|סרטונים|סרטון|וידאו|אחרונים|האחרונים|מטלגרם|בטלגרם|טלגרם|למייל|\b\d+\b)/gi, ' ').replace(/\s+/g, ' ').trim() || query;
+    const tgRes = await deepScrapeTelegramChannel(chQuery, {
+      mediaType: mediaType === 'video' ? 'video' : 'all',
+      limit: Math.max(count, 5),
+      maxPages: 4,
+      webSearchFn: webFn
+    }).catch(() => ({ items: [] }));
+    for (const p of (tgRes.items || []).slice(0, count)) {
+      pushItem({
+        id: itemIdFor('tg_' + (p.postSlug || p.title)),
+        type: p.type === 'video' ? 'video' : 'song',
+        title: p.title,
+        audioUrl: p.videoUrl || p.audioUrl || '',
+        mediaUrl: p.videoUrl || p.audioUrl || '',
+        pageUrl: p.pageUrl,
+        youtubeUrl: p.videoUrl || p.pageUrl,
+        source: `Telegram @${tgRes.channel}`,
         downloadAllowed: true
-      };
-      rememberFoundItems(sOrTurn, [item]);
+      });
     }
   }
-  if (!item && query) {
+
+  // 4. חיפוש ישיר מאינסטגרם (וידאו / Reels)
+  if (!resolved.length && (srcHint === 'instagram' || /אינסטגרם|instagram|רילס/i.test(query))) {
+    const cleanIgQ = query.replace(/(?:תוריד|תמשוך|שלח|לי|סרטונים|סרטון|וידאו|רילס|מאינסטגרם|באינסטגרם|אינסטגרם|למייל|\b\d+\b)/gi, ' ').replace(/\s+/g, ' ').trim() || query;
+    const igRes = await searchInstagramVideos({ query: cleanIgQ, limit: count, webSearchFn: webFn }).catch(() => ({ items: [] }));
+    for (const v of (igRes.items || []).slice(0, count)) {
+      pushItem({
+        id: itemIdFor('ig_' + v.code),
+        type: 'video',
+        title: v.title,
+        audioUrl: '',
+        mediaUrl: '',
+        pageUrl: v.url,
+        youtubeUrl: v.url,
+        source: igRes.handle ? `Instagram @${igRes.handle}` : 'Instagram',
+        downloadAllowed: true
+      });
+    }
+  }
+
+  // 5. חיפוש יוטיוב (אחד או עד count סרטונים!)
+  if (!resolved.length && query) {
     try {
-      const ytHits = await searchYoutubeVideos(query, 3);
-      if (ytHits && ytHits.length) {
-        const hit = ytHits[0];
+      const ytHits = await searchYoutubeVideos(query, { limit: Math.max(count, 3), newestFirst: /אחרונ|חדש/i.test(query) });
+      for (const hit of (ytHits || []).slice(0, count)) {
         const hitUrl = hit.youtubeUrl || hit.url || '';
         const hitVid = hit.videoId || hit.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(hitUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
         const resolvedUrl = hitUrl || `https://www.youtube.com/watch?v=${hitVid}`;
-        item = {
+        pushItem({
           id: `yt_${hitVid}`,
           type: 'youtube',
           title: clip(hit.title || query, 90),
@@ -5179,24 +5311,160 @@ async function runEmailMedia(args, sOrTurn, deadline) {
           audioUrl: '',
           source: hit.channel || hit.author || 'YouTube',
           downloadAllowed: true
-        };
-        rememberFoundItems(sOrTurn, [item]);
+        });
       }
     } catch (e) {}
-    if (!item && mediaType === 'audio') {
+    if (!resolved.length && mediaType === 'audio') {
       try {
-        const sr = await findFullSongs({ title: query, limit: 2 });
-        if (sr && sr.songs && sr.songs.length) {
-          item = sr.songs[0];
-          rememberFoundItems(sOrTurn, [item]);
-        }
+        const sr = await findFullSongs({ title: query, limit: count });
+        for (const song of (sr && sr.songs || []).slice(0, count)) pushItem(song);
       } catch (e) {}
     }
   }
-  if (!item) return { error: 'הפריט לא נמצא, ולכן דבר לא נשלח' };
 
+  if (resolved.length) await rememberFoundItems(sOrTurn, resolved);
+  return resolved;
+}
+
+async function runEmailMedia(args, sOrTurn, deadline) {
+  const session = (sOrTurn && sOrTurn.session) || sOrTurn;
+  const job = (sOrTurn && sOrTurn.job) || (session && session.job);
+  const query = String(args.query || '').trim();
+  const mediaType = /video|mp4|וידאו|סרטון|קליפ/i.test(String(args.media_type || '')) ? 'video' : 'audio';
+  const qDigits = String(args.quality || '').replace(/\D/g, '');
+  const quality = ['360', '480', '720', '1080'].includes(qDigits) ? qDigits : '480';
+  const bundleAsZip = !!args.bundle_as_zip;
+
+  const resolvedList = await resolveMediaItemsList(args, sOrTurn, deadline);
+  if (!resolvedList.length) return { error: 'הפריט או הסרטונים לא נמצאו, ולכן דבר לא נשלח' };
+
+  // ==== מסלול אצווה מרובת-פריטים (2 עד 10 סרטונים/קבצי שמע במכה אחת!) ====
+  if (resolvedList.length > 1) {
+    const batchLabel = `${resolvedList.length} ${mediaType === 'video' ? 'סרטונים' : 'קבצי שמע'}${resolvedList[0].source ? ` (${resolvedList[0].source})` : ''}`;
+    const recip = await resolveOrConfirmEmailRecipient(sOrTurn, args.recipient_email, {
+      item_ids: resolvedList.map(x => x.id),
+      title: batchLabel,
+      media_type: mediaType,
+      quality,
+      bundle_as_zip: bundleAsZip || undefined,
+      _confirmedByKey: !!args._confirmedByKey
+    });
+    if (recip.status !== 'ok') return recip;
+
+    if (job) {
+      job.noTimeLimit = true;
+      job.budgetMs = Math.max(job.budgetMs || BUDGET, 90 * 60 * 1000);
+    }
+    pushJobProgress(job, sOrTurn, `מוריד כעת ${batchLabel} לשליחה למייל`, { force: true, kind: 'phase' });
+
+    const directCandidates = [];
+    const downloaderCandidates = [];
+    for (const it of resolvedList) {
+      const directU = String(it.mediaUrl || it.audioUrl || '').trim();
+      const isDirectCdn = /^https?:\/\/cdn\d*\.telesco\.pe\//i.test(directU) || /\.(?:mp4|mp3|m4a|ogg)(\?|$)/i.test(directU);
+      if (isDirectCdn) directCandidates.push({ it, directU });
+      else downloaderCandidates.push(it);
+    }
+
+    const readyFiles = [];
+    const sfIds = [];
+    const usedNames = new Set();
+    let totalSent = 0;
+    let totalMessages = 0;
+    let failedCount = 0;
+
+    // 1. הורדה ישירה מהירה במקביל (עד 4 בו-זמנית) לכל סרטוני הטלגרם הישירים!
+    const maxDirectBytes = Math.min(18 * 1024 * 1024, Math.max(10 * 1024 * 1024, MAIL_MAX_BYTES - 2 * 1024 * 1024));
+    for (let i = 0; i < directCandidates.length; i += 4) {
+      const slice = directCandidates.slice(i, i + 4);
+      const resArr = await Promise.all(slice.map(x => downloadDirectMediaFast(x.directU, maxDirectBytes, 28000)));
+      for (let j = 0; j < slice.length; j++) {
+        const { it } = slice[j];
+        const dl = resArr[j];
+        if (dl && dl.buffer) {
+          const base = safeFileName(it.title || `video_${i + j + 1}`).slice(0, 62);
+          let fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}.${dl.ext}`;
+          while (usedNames.has(fname.toLowerCase())) fname = `${String(readyFiles.length + 1).padStart(2, '0')}_${base}_${crypto.randomBytes(2).toString('hex')}.${dl.ext}`;
+          usedNames.add(fname.toLowerCase());
+          const sf = registerSessionFile(sOrTurn, {
+            filename: fname,
+            kind: dl.isVideo ? 'video' : 'audio',
+            mimeType: dl.mimeType,
+            buffer: dl.buffer,
+            sourceUrl: it.pageUrl || it.mediaUrl,
+            itemId: it.id,
+            title: it.title
+          });
+          if (sf) sfIds.push(sf.id);
+          readyFiles.push({ filename: fname, buffer: dl.buffer, base64: dl.buffer.toString('base64'), mimeType: dl.mimeType, title: it.title });
+        } else {
+          // קובץ גדול מ-18MB או שנכשל ישירות -> מועבר ל-fon-downloader שיפצל אותו נקי!
+          downloaderCandidates.push(it);
+        }
+      }
+    }
+
+    if (readyFiles.length) {
+      let mailFiles = readyFiles.map(({ filename, base64, mimeType }) => ({ filename, base64, mimeType }));
+      if (bundleAsZip) {
+        const zName = `${safeFileName(batchLabel)}.zip`;
+        const zipBuf = createZipBuffer(readyFiles.map(f => ({ name: f.filename, data: f.buffer })));
+        registerSessionFile(sOrTurn, { filename: zName, kind: 'zip', mimeType: 'application/zip', buffer: zipBuf, title: zName });
+        mailFiles = [{ filename: zName, base64: zipBuf.toString('base64'), mimeType: 'application/zip' }];
+      }
+      const listBullets = readyFiles.map((f, idx) => `${idx + 1}. **${f.title || f.filename}**`).join('\n');
+      const mailRes = await sendViaGasEmail({
+        to: recip.to,
+        subject: `${batchLabel} (${readyFiles.length} קבצים)`,
+        body: `שלום,\nמצורפים **${readyFiles.length} קבצים** שהורדו עבורך:\n\n${listBullets}`,
+        files: mailFiles
+      }, Date.now() + 240000);
+      totalSent += readyFiles.length;
+      totalMessages += (mailRes && mailRes.messages) || 1;
+    }
+
+    // 2. פריטים שדורשים fon-downloader (יוטיוב / אינסטגרם Reels / סרטונים מעל 18MB)
+    for (let k = 0; k < downloaderCandidates.length; k++) {
+      const it = downloaderCandidates[k];
+      pushJobProgress(job, sOrTurn, `מוריד ושולח קובץ ${totalSent + 1} מתוך ${resolvedList.length}: ${clip(it.title, 40)}`, { force: true, kind: 'phase' });
+      try {
+        const oneRes = await runEmailMedia({
+          item_id: it.id,
+          recipient_email: recip.to,
+          media_type: mediaType,
+          quality,
+          bundle_as_zip: bundleAsZip,
+          _confirmedByKey: true
+        }, sOrTurn, Date.now() + 12 * 60 * 1000);
+        if (oneRes && oneRes.status === 'sent') {
+          totalSent++;
+          totalMessages += oneRes.parts_count || 1;
+          if (Array.isArray(oneRes.session_file_ids)) sfIds.push(...oneRes.session_file_ids);
+        } else {
+          failedCount++;
+        }
+      } catch (e) {
+        failedCount++;
+      }
+    }
+
+    if (!totalSent) return { error: `לא הצלחתי להוריד אף אחד מ-${resolvedList.length} הפריטים המבוקשים` };
+    return {
+      status: 'sent',
+      sent_to: recip.to,
+      title: batchLabel,
+      sent_count: totalSent,
+      total_requested: resolvedList.length,
+      failed_count: failedCount,
+      parts_count: totalMessages,
+      session_file_ids: sfIds
+    };
+  }
+
+  // ==== מסלול פריט יחיד (כולל קיצור דרך מהיר לסרטון טלגרם ישיר!) ====
+  let item = resolvedList[0];
   const ytUrl = item.youtubeUrl
-    || (/(?:youtube\.com|youtu\.be|dailymotion\.com|t\.me\/|vimeo\.com)/i.test(item.pageUrl || '') ? item.pageUrl : '')
+    || (/(?:youtube\.com|youtu\.be|dailymotion\.com|t\.me\/|instagram\.com\/|vimeo\.com)/i.test(item.pageUrl || '') ? item.pageUrl : '')
     || (String(item.id || '').startsWith('yt_') ? `https://www.youtube.com/watch?v=${item.id.slice(3)}` : '');
   const link = ytUrl || item.pageUrl || item.audioUrl || '';
 
@@ -5221,6 +5489,33 @@ async function runEmailMedia(args, sOrTurn, deadline) {
     _confirmedByKey: !!args._confirmedByKey
   });
   if (recip.status !== 'ok') return recip;
+
+  // קיצור דרך מהיר לסרטון טלגרם ישיר (cdn*.telesco.pe/...mp4) תוך ~1-2 שניות!
+  const directTgUrl = String(item.mediaUrl || item.audioUrl || '').trim();
+  if (/^https?:\/\/cdn\d*\.telesco\.pe\//i.test(directTgUrl) && mediaType === 'video') {
+    const maxDirectBytes = Math.min(18 * 1024 * 1024, Math.max(10 * 1024 * 1024, MAIL_MAX_BYTES - 2 * 1024 * 1024));
+    const dl = await downloadDirectMediaFast(directTgUrl, maxDirectBytes, 28000);
+    if (dl && dl.buffer) {
+      const fn = `${safeFileName(item.title || 'telegram_video')}.${dl.ext}`;
+      const sf = registerSessionFile(sOrTurn, {
+        filename: fn, kind: 'video', mimeType: dl.mimeType, buffer: dl.buffer,
+        sourceUrl: item.pageUrl || directTgUrl, itemId: item.id, title: item.title
+      });
+      let mailFiles = [{ filename: fn, base64: dl.buffer.toString('base64'), mimeType: dl.mimeType }];
+      if (bundleAsZip) {
+        const zName = fn.replace(/\.mp4$/i, '') + '.zip';
+        const zBuf = createZipBuffer([{ name: fn, data: dl.buffer }]);
+        mailFiles = [{ filename: zName, base64: zBuf.toString('base64'), mimeType: 'application/zip' }];
+      }
+      await sendViaGasEmail({
+        to: recip.to,
+        subject: clip(item.title || fn, 160),
+        body: `שלום,\nמצורף הסרטון מטלגרם: **${item.title || fn}** (${item.source || 'Telegram'}).`,
+        files: mailFiles
+      }, Date.now() + 180000);
+      return { status: 'sent', sent_to: recip.to, title: item.title, parts_count: 1, session_file_ids: sf ? [sf.id] : [] };
+    }
+  }
 
   // בדיקה חכמה: האם הקובץ כבר הורד בשיחה הזו? אם כן — שולחים ישר מהזיכרון המקומי בלי להוריד מחדש!
   const cachedSf = findExistingMediaSessionFile(sOrTurn, {
@@ -5998,35 +6293,35 @@ async function executeTool(fname, args, t, deadline) {
 }
 
 const TOOL_LIVE_ACTION = {
-  google_maps_route: 'בודקת מסלולי תחבורה',
-  google_places_search: 'מחפשת מקומות וכתובות',
-  bus_stop_info: 'בודקת זמני אוטובוס ב-SIRI',
-  bus_line_schedule: 'בודקת לוח זמנים במשרד התחבורה',
-  web_search_parallel: 'מחפשת מידע עדכני באינטרנט',
-  fetch_webpage: 'קוראת עמוד אינטרנט',
-  download_webpage: 'מורידה את עמוד האינטרנט כ-HTML',
-  manage_session_files: 'מבצעת פעולה על קבצי השיחה',
-  gemini_paid_expert: 'מפעילה את מודל Gemini המתקדם',
-  generate_music_lyria: 'יוצרת את השיר בליריה',
-  manage_render_models: 'בודקת ומאמתת מודלים מול Render',
-  search_global_media: 'מחפשת במקורות המדיה העולמיים והטלגרם',
+  google_maps_route: 'בודק מסלולי תחבורה',
+  google_places_search: 'מחפש מקומות וכתובות',
+  bus_stop_info: 'בודק זמני אוטובוס ב-SIRI',
+  bus_line_schedule: 'בודק לוח זמנים במשרד התחבורה',
+  web_search_parallel: 'מחפש מידע עדכני באינטרנט',
+  fetch_webpage: 'קורא עמוד אינטרנט',
+  download_webpage: 'מוריד את עמוד האינטרנט כ-HTML',
+  manage_session_files: 'מבצע פעולה על קבצי השיחה',
+  gemini_paid_expert: 'מפעיל את מודל Gemini המתקדם',
+  generate_music_lyria: 'יוצר את השיר בליריה',
+  manage_render_models: 'בודק ומאמת מודלים מול Render',
+  search_global_media: 'מחפש במקורות המדיה העולמיים והטלגרם',
   get_weather: 'בודק את תחזית מזג האוויר',
-  youtube_search: 'מחפשת תוצאות ביוטיוב',
-  deep_reasoning_expert: 'מנתחת לעומק את השאלה',
+  youtube_search: 'מחפש תוצאות ביוטיוב',
+  deep_reasoning_expert: 'מנתח לעומק את השאלה',
   send_email: 'שולח את המייל',
-  create_and_email_files: 'יוצרת את הקבצים ושולח למייל',
-  generate_image: 'יוצרת תמונה בשבילך',
-  search_and_email_images: 'מחפשת תמונות ושולח למייל',
-  generate_audio: 'מכינה הקלטת שמע',
-  find_songs: 'מחפשת שירים ומוזיקה',
-  browse_podcasts: 'מחפשת פרקי פודקאסט',
-  play_media_item: 'טוענת את השמע להשמעה',
+  create_and_email_files: 'יוצר את הקבצים ושולח למייל',
+  generate_image: 'יוצר תמונה בשבילך',
+  search_and_email_images: 'מחפש תמונות ושולח למייל',
+  generate_audio: 'מכין הקלטת שמע',
+  find_songs: 'מחפש שירים ומוזיקה',
+  browse_podcasts: 'מחפש פרקי פודקאסט',
+  play_media_item: 'טוען את השמע להשמעה',
   my_library: 'בודק את הספרייה האישית',
-  email_media: 'מוריד ומכין את הקובץ למייל',
+  email_media: 'מוריד ומכין את הקבצים למייל',
   follow_artist: 'מעדכן מעקב אחרי הזמר',
-  record_live_stream: 'מטפלת בהקלטת השידור החי',
-  save_caller_memory: 'שומרת את ההעדפות שלך',
-  register_tzintuk: 'מטפלת בשירות הצנתוקים',
+  record_live_stream: 'מטפל בהקלטת השידור החי',
+  save_caller_memory: 'שומר את ההעדפות שלך',
+  register_tzintuk: 'מטפל בשירות הצנתוקים',
   start_background_task: 'מעביר משימה לרקע'
 };
 
@@ -6036,7 +6331,7 @@ async function askModel(t, contents, deadline, opts = {}) {
   const effDeadline = () => (job && job.noTimeLimit) ? Math.max(deadline, Date.now() + 120000) : deadline;
   for (let step = 0; step < MAX_AGENT_STEPS; step++) {
     if (job && job.cancelled) throw new Error('cancelled');
-    if (job) job.currentAction = step === 0 ? 'חושבת על הבקשה שלך' : 'מעבדת את הנתונים ומנסחת תשובה';
+    if (job) job.currentAction = step === 0 ? 'חושב על הבקשה שלך' : 'מעבד את הנתונים ומנסח תשובה';
     const body = {
       systemInstruction: { parts: [{ text: buildSystemPrompt(t, t.groups) }] },
       tools: [{ functionDeclarations: declsForGroups(t.groups, opts, t) }],
@@ -6051,7 +6346,7 @@ async function askModel(t, contents, deadline, opts = {}) {
     // עדכון פעולה חיה לדיווח כל 15 שניות + הודעת ביניים
     const announcements = fcalls.map(c => (c.functionCall.args || {}).action_announcement).filter(Boolean);
     const firstToolName = fcalls[0] && fcalls[0].functionCall && fcalls[0].functionCall.name;
-    const liveDesc = announcements[0] || (firstToolName && TOOL_LIVE_ACTION[firstToolName]) || 'מבצעת פעולה';
+    const liveDesc = announcements[0] || (firstToolName && TOOL_LIVE_ACTION[firstToolName]) || 'מבצע פעולה';
     if (job) job.currentAction = String(liveDesc).replace(/[*#_\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (announcements.length) pushStatus(t, announcements[0]);
 
@@ -6089,7 +6384,7 @@ async function askModel(t, contents, deadline, opts = {}) {
 }
 
 // ============================================================================
-// מנוע הקול: Google Cloud TTS (אותו מפתח של המפות) -> Gemini Flash-Lite TTS -> גיבוי
+// מנוע הקול: Google Cloud TTS (Chirp3-HD שדרני אולפני!) -> Wavenet -> Gemini TTS
 // ============================================================================
 function wav(pcm, rate) {
   const h = Buffer.alloc(44);
@@ -6103,10 +6398,11 @@ function wav(pcm, rate) {
 const CLOUD_TTS_KEY = String(process.env.CLOUD_TTS_API_KEY || MAPS_KEY || '').trim();
 const TTS_ENGINE = String(process.env.TTS_ENGINE || (CLOUD_TTS_KEY ? 'cloud' : 'gemini')).toLowerCase();
 const CLOUD_VOICES = {
-  premium: { female: 'he-IL-Wavenet-A', male: 'he-IL-Wavenet-B' },
-  standard: { female: 'he-IL-Standard-A', male: 'he-IL-Standard-B' }
+  // Chirp3-HD-Charon: קול שדרן רדיו גברי עמוק, חם, סמכותי ואנושי (ללא רובוטיות!)
+  premium: { male: 'he-IL-Chirp3-HD-Charon', female: 'he-IL-Chirp3-HD-Kore' },
+  standard: { male: 'he-IL-Wavenet-B', female: 'he-IL-Wavenet-A' }
 };
-// אחרי מספר תווים זה בחודש עוברים לקול Standard הזול יותר
+// אחרי מספר תווים זה בחודש עוברים לקול Wavenet החסכוני יותר
 const CLOUD_PREMIUM_CHARS = intEnv('CLOUD_TTS_PREMIUM_CHARS', 900000, 0, 100000000);
 const ttsMonth = { month: '', chars: 0 };
 let cloudDownUntil = 0;
@@ -6121,15 +6417,15 @@ function cloudCharsThisMonth() {
 }
 
 function cloudVoiceName(voice) {
-  // ברירת מחדל: קול גברי חם ובוגר של נחום (he-IL-Wavenet-B / Standard-B), אלא אם המתקשר ביקש במפורש קול נשי
+  // ברירת מחדל: קול שדרני גברי חם וטבעי של נחום (he-IL-Chirp3-HD-Charon), אלא אם המתקשר ביקש במפורש קול נשי
   const gender = voice === VOICE_BY.female ? 'female' : 'male';
   const chosen = gender === 'male' ? process.env.CLOUD_TTS_VOICE_MALE : process.env.CLOUD_TTS_VOICE;
   if (chosen) return chosen;
   return CLOUD_VOICES[cloudCharsThisMonth() < CLOUD_PREMIUM_CHARS ? 'premium' : 'standard'][gender];
 }
 
-// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול לנחום (_nahum6) מבטיח יצירה מחדש של כל ההקלטות הקבועות בקול גברי בוגר
-const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum6';
+// מזהה הקול נכנס לשם הקובץ — שינוי גרסת הקול (_nahum7_chirp) מחליף אוטומטית את כל ההקלטות לקול השדרני החדש
+const ttsVoiceKey = voice => (TTS_ENGINE === 'cloud' ? cloudVoiceName(voice) : voice) + '_nahum7_chirp';
 
 const SPEAKING_RATE = { slow: 0.85, fast: 1.16 };
 
@@ -6144,40 +6440,60 @@ function normalizeForTts(str) {
     .replace(/גלגלצ/g, 'גלגלץ');
 }
 
+async function synthCloudPart(part, voiceName, pace, deadline) {
+  const isChirp = /Chirp3-HD/i.test(voiceName);
+  // ב-Chirp3-HD אסור לשלוח pitch (מחזיר 400 וגם אין צורך — הקול טבעי ושדרני מובנה!)
+  const audioConfig = {
+    audioEncoding: 'LINEAR16',
+    sampleRateHertz: 8000,
+    ...(SPEAKING_RATE[pace] ? { speakingRate: SPEAKING_RATE[pace] } : {})
+  };
+  const r = await http('https://texttospeech.googleapis.com/v1/text:synthesize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': CLOUD_TTS_KEY },
+    body: JSON.stringify({
+      input: { text: part },
+      voice: { languageCode: 'he-IL', name: voiceName },
+      audioConfig
+    })
+  }, 15000, deadline);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.audioContent) {
+    const e = new Error('Cloud TTS ' + r.status + ' ' + ((j.error && j.error.message) || '').slice(0, 200));
+    e.status = r.status;
+    e.isChirp = isChirp;
+    throw e;
+  }
+  const buf = Buffer.from(j.audioContent, 'base64');
+  return buf.subarray(0, 4).toString() === 'RIFF' ? pcmOf(buf).pcm : buf;
+}
+
 async function cloudTts(text, deadline, o = {}) {
   const targetVoice = o.voice || VOICE;
-  const name = cloudVoiceName(targetVoice);
-  const isMale = targetVoice !== VOICE_BY.female;
+  const gender = targetVoice === VOICE_BY.female ? 'female' : 'male';
+  let name = cloudVoiceName(targetVoice);
   const pcms = [];
   const normText = normalizeForTts(text);
   // מגבלת השירות: 5,000 בתים לבקשה (אות עברית = 2 בתים)
   for (const part of splitTextForChunks(normText, 2200, 2200)) {
-    const audioConfig = {
-      audioEncoding: 'LINEAR16',
-      sampleRateHertz: 8000,
-      speakingRate: SPEAKING_RATE[o.pace] || (isMale ? 0.96 : 1.0),
-      ...(isMale ? { pitch: -1.2 } : {})
-    };
-    const r = await http('https://texttospeech.googleapis.com/v1/text:synthesize', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': CLOUD_TTS_KEY },
-      body: JSON.stringify({
-        input: { text: part },
-        voice: { languageCode: 'he-IL', name },
-        audioConfig
-      })
-    }, 15000, deadline);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.audioContent) {
-      const e = new Error('Cloud TTS ' + r.status + ' ' + ((j.error && j.error.message) || '').slice(0, 200));
-      e.status = r.status;
-      throw e;
+    let pcm;
+    try {
+      pcm = await synthCloudPart(part, name, o.pace, deadline);
+    } catch (e) {
+      // גיבוי שקוף אם קול Chirp3-HD לא זמין רגעית -> מעבר מיידי ל-Wavenet בלי להפיל שיחה
+      if (/Chirp3-HD/i.test(name)) {
+        const fbName = CLOUD_VOICES.standard[gender];
+        console.warn(`Cloud TTS ${name} failed (${e.message}), falling back to ${fbName}`);
+        name = fbName;
+        pcm = await synthCloudPart(part, fbName, o.pace, deadline);
+      } else {
+        throw e;
+      }
     }
     cloudCharsThisMonth();
     ttsMonth.chars += part.length;
     registryDirty = true;
-    const buf = Buffer.from(j.audioContent, 'base64');
-    pcms.push(buf.subarray(0, 4).toString() === 'RIFF' ? pcmOf(buf).pcm : buf);
+    pcms.push(pcm);
   }
   return wav(Buffer.concat(pcms), 8000);
 }
@@ -7408,12 +7724,12 @@ async function handleRenderConfirmStep(s, q) {
     if (!res.ok) return { error: `עדכון רנדר נכשל: ${res.error || 'שגיאה לא ידועה'}` };
     const text = `המשתנה ${upd.envKey} עודכן ברנדר לערך ${upd.newVal} ופריסה חדשה הופעלה. בתוך כשתי דקות השרת יתעדכן אוטומטית. ${KB_MORE}`;
     return { pending: await synthesizeReply(t, text, dl, 'ans', ''), text };
-  }, 'מעדכן את המודל ברנדר ומפעילה פריסה מחדש');
+  }, 'מעדכן את המודל ברנדר ומפעיל פריסה מחדש');
   return await holdStep(s, null);
 }
 
 // ============================================================================
-// טיפול באימות ותיקון כתובת מייל
+// טיפול באימות ותיקון כתובת מייל (כולל תור מאוחד של מספר פעולות הורדה/שליחה יחד)
 // ============================================================================
 async function handleEmailConfirmStep(s, q) {
   const d = digitsOf(q[s.p]);
@@ -7426,15 +7742,89 @@ async function handleEmailConfirmStep(s, q) {
     const pending = s.pendingEmail;
     s.pendingEmail = null;
     s.awaitingEmailConfirm = false;
+
+    // תור מאוחד של 2+ משימות שליחה/הורדה באותו תור (למשל 10 תמונות מאינסטגרם + 5 סרטונים מטלגרם יחד!)
+    const queue = Array.isArray(pending.queue) ? pending.queue : [];
+    if (queue.length > 1) {
+      startJob(s, async t => {
+        if (t && t.job) { t.job.noTimeLimit = true; t.job.budgetMs = 90 * 60 * 1000; }
+        // שולחים קודם payloads מוכנים (כמו תמונות/מסמכים שכבר ירדו) ואז הורדות מדיה והקלטות
+        const ordered = [
+          ...queue.filter(x => x && x.kind === 'payload'),
+          ...queue.filter(x => x && x.kind === 'media'),
+          ...queue.filter(x => x && x.kind !== 'payload' && x.kind !== 'media')
+        ];
+        const okNotes = [];
+        const errNotes = [];
+        for (let idx = 0; idx < ordered.length; idx++) {
+          const item = ordered[idx];
+          if (t && t.job && t.job.cancelled) throw new Error('cancelled');
+          const lbl = item.label || `משימה ${idx + 1}`;
+          pushJobProgress(t && t.job, t, `מבצע משימה ${idx + 1} מתוך ${ordered.length}: ${clip(lbl, 60)}`, { force: true, kind: 'phase' });
+          try {
+            if (item.kind === 'payload' && item.payload) {
+              const res = await sendViaGasEmail({ ...item.payload, to: pending.to }, Date.now() + 180000);
+              const fCount = Array.isArray(item.payload.files) ? item.payload.files.length : 0;
+              okNotes.push(fCount ? `${lbl} (${fCount} קבצים)` : lbl);
+              if (res && res.not_attached_too_large) okNotes[okNotes.length - 1] += ' (חלק מהקבצים היו גדולים מדי)';
+            } else if (item.kind === 'media' && item.mediaArgs) {
+              const res = await runEmailMedia({ ...item.mediaArgs, recipient_email: pending.to, _confirmedByKey: true }, t, Date.now() + 90 * 60 * 1000);
+              if (res && res.error) errNotes.push(`${lbl}: ${res.error}`);
+              else {
+                const sentN = Number(res && res.sent_count) || 1;
+                const failN = Number(res && res.failed_count) || 0;
+                okNotes.push(sentN > 1 ? `${lbl} (${sentN} קבצים${failN ? `, ${failN} נכשלו` : ''})` : lbl);
+              }
+            } else if (item.kind === 'recording' && item.recordingArgs) {
+              const ra = item.recordingArgs;
+              const st = LIVE_RADIO_STATIONS.find(x => x.sub === ra.stationSub) || resolveLiveStation(ra.stationName || ra.stationSub);
+              if (!st) { errNotes.push(`תחנת ההקלטה ${lbl} לא נמצאה`); continue; }
+              const mediaMode = ra.mediaMode === 'video' ? 'video' : 'audio';
+              const videoQuality = ra.videoQuality || '480p';
+              if (ra.scheduleStartMs && ra.scheduleStartMs > Date.now() + 45000) {
+                const sched = await scheduleLiveRecording({ phone: s.ph, station: st, startMs: ra.scheduleStartMs, minutes: ra.minutes, delivery: ra.delivery || 'email', emailTo: pending.to, mediaMode, videoQuality });
+                if (sched.ok) okNotes.push(`תוזמנה הקלטת ${st.name}`);
+                else errNotes.push(sched.error || `תזמון ${st.name} נכשל`);
+              } else {
+                const started = startLiveRecordingJob({ phone: s.ph, station: st, minutes: ra.minutes, delivery: ra.delivery || 'email', emailTo: pending.to, mediaMode, videoQuality });
+                if (started.ok) okNotes.push(`החלה הקלטת ${st.name}`);
+                else errNotes.push(started.error || `הקלטת ${st.name} נכשלה`);
+              }
+            } else if (item.saveAsDefault) {
+              const r = await updateCallerMemory(s.ph, mem => { mem.email = pending.to; });
+              if (r.saved) { s.callerMem = r.mem; okNotes.push('כתובת המייל נשמרה'); }
+              else errNotes.push('שמירת כתובת המייל נכשלה');
+            }
+          } catch (e) {
+            if (e && e.message === 'cancelled') throw e;
+            console.error('email confirm queue item:', lbl, e.message);
+            errNotes.push(`${lbl}: ${e.message}`);
+          }
+        }
+        if (!okNotes.length) return { error: errNotes.join('; ') || 'השליחה למייל נכשלה' };
+        let text;
+        if (!errNotes.length) {
+          text = `הושלמו בהצלחה כל ${okNotes.length} משימות השליחה לכתובת ${pending.to}: ${okNotes.join(', ')}. ${KB_MORE}`;
+        } else {
+          text = `הושלמו ${okNotes.length} מתוך ${ordered.length} משימות לכתובת ${pending.to}: ${okNotes.join(', ')}. משימות שלא הושלמו: ${errNotes.join(', ')}. ${KB_MORE}`;
+        }
+        return { pending: await synthesizeReply(t, text, Date.now() + 30000, 'ans', ''), text };
+      }, `מאשר את הכתובת ומבצע כעת ${queue.length} משימות הורדה ושליחה למייל`);
+      return await holdStep(s, null);
+    }
+
     if (pending.mediaArgs) {
       startJob(s, async t => {
         if (t && t.job) { t.job.noTimeLimit = true; t.job.budgetMs = 90 * 60 * 1000; }
         const res = await runEmailMedia({ ...pending.mediaArgs, recipient_email: pending.to, _confirmedByKey: true }, t, Date.now() + 90 * 60 * 1000);
         if (res && res.error) return { error: res.error };
+        const sentN = Number(res && res.sent_count) || 1;
+        const failNote = res && res.failed_count ? ` (${res.failed_count} קבצים לא זמינים להורדה)` : '';
         const partsNote = res && res.parts_count > 1 ? ` ב-${res.parts_count} חלקים מסודרים` : '';
-        const text = `המייל נשלח בהצלחה לכתובת ${pending.to}${partsNote}. ${KB_MORE}`;
+        const lead = sentN > 1 ? `נשלחו בהצלחה ${sentN} קבצים לכתובת ${pending.to}${failNote}` : `המייל נשלח בהצלחה לכתובת ${pending.to}${partsNote}`;
+        const text = `${lead}. ${KB_MORE}`;
         return { pending: await synthesizeReply(t, text, Date.now() + 30000, 'ans', ''), text };
-      }, 'מאשרת את הכתובת ומתחילה להוריד ולשלוח למייל');
+      }, 'מאשר את הכתובת ומתחיל להוריד ולשלוח למייל');
       return await holdStep(s, null);
     }
     if (pending.recordingArgs) {
@@ -7456,7 +7846,7 @@ async function handleEmailConfirmStep(s, q) {
         });
         if (!sched.ok) return await tapAny(s, sched.error || 'לא הצלחתי לתזמן את ההקלטה כעת');
         const modeLabel = mediaMode === 'video' ? `וידאו באיכות ${videoQuality}` : 'שמע';
-        const doneText = `מאשרת. הקלטת ${modeLabel} של ${st.name} למשך ${ra.minutes} דקות תוזמנה לשעה ${sched.item.startStampHe}, ובסיום תישלח לכתובת ${pending.to}. ${KB_MORE}`;
+        const doneText = `מאשר. הקלטת ${modeLabel} של ${st.name} למשך ${ra.minutes} דקות תוזמנה לשעה ${sched.item.startStampHe}, ובסיום תישלח לכתובת ${pending.to}. ${KB_MORE}`;
         return await speakAndReturn(s, doneText, Date.now() + 30000, 'ans', '');
       }
       const started = startLiveRecordingJob({
@@ -7477,7 +7867,7 @@ async function handleEmailConfirmStep(s, q) {
         ? `תישמר בספרייה האישית שלך ותישלח לכתובת ${pending.to}`
         : `תישלח לכתובת ${pending.to}`;
       const modeDesc = mediaMode === 'video' ? `וידאו באיכות ${videoQuality} ` : '';
-      const doneText = `מאשרת. הקלטת ${modeDesc}של ${st.name} למשך ${ra.minutes} דקות החלה כעת ברקע, ובסיום ${actionDesc}. ${tzNote} ${KB_MORE}`;
+      const doneText = `מאשר. הקלטת ${modeDesc}של ${st.name} למשך ${ra.minutes} דקות החלה כעת ברקע, ובסיום ${actionDesc}. ${tzNote} ${KB_MORE}`;
       return await speakAndReturn(s, doneText, Date.now() + 30000, 'ans', '');
     }
     try {
@@ -12425,7 +12815,8 @@ module.exports = {
     runRecordLiveStream, handleLiveRadio, handleMediaPlayer, handlePlayer, handleRootResume, parseCtl,
     MENU_OPEN, DEFAULT_GREET, RESUME_EXT, VOICE, VOICE_BY, cloudVoiceName, ttsVoiceKey,
     resumeLastPlace, describeLastActivity, GENERAL_NEWS_FEEDS, AI_TECH_FEEDS, FINANCE_NEWS_FEEDS,
-    runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia,
+    runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia, runEmailMedia,
+    queuePendingEmailAction, downloadDirectMediaFast, resolveMediaItemsList, cloudTts,
     isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchFinanceNewsBriefing, fetchEconomyTechNewsBriefing,
     needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, mediaPlayerSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,
