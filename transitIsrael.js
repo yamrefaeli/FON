@@ -403,7 +403,7 @@ async function queryMotLineSchedule({
     u.searchParams.set('date_from', d14Ago);
     u.searchParams.set('date_to', targetDate);
     u.searchParams.set('order_by', 'date desc');
-    u.searchParams.set('limit', '60');
+    u.searchParams.set('limit', '120');
     if (agency) u.searchParams.set('agency_name', agency);
     if (hintText) u.searchParams.set('route_long_name_contains', hintText);
     try {
@@ -504,9 +504,13 @@ async function queryMotLineSchedule({
     }
 
     const isExactLine = String(rt.route_short_name || '').trim() === line;
+    const dirStr = String(rt.route_direction || '').trim();
+    const isPrimaryAlt = /-\d#$/.test(rawName.trim());
+    const primaryAltBonus = isPrimaryAlt ? 22 : 0;
+    const mainDirBonus = (dirStr === '1' || dirStr === '2') ? 10 : 0;
     const recencyScore = rt.date >= prevDate ? 30 : (rt.date >= dow7Ago ? 15 : 5);
     const exactScore = isExactLine ? 12 : 0;
-    return { directionMatch, score: dirScore + recencyScore + exactScore };
+    return { directionMatch, isPrimaryAlt, score: dirScore + primaryAltBonus + mainDirBonus + recencyScore + exactScore };
   };
 
   // קיבוץ לפי (line_ref + agency + short_name + direction) לשמירת ההיסטוריה לימי גיבוי + שמירת הרשומה העדכנית ביותר
@@ -524,17 +528,17 @@ async function queryMotLineSchedule({
     const sc = scoreRoute(latest);
     ranked.push({ latest, history: groupRows, ...sc });
   }
-  ranked.sort((a, b) => (b.score - a.score) || String(b.latest.date || '').localeCompare(String(a.latest.date || '')));
+  ranked.sort((a, b) => (b.score - a.score) || String(b.latest.date || '').localeCompare(String(a.latest.date || '')) || (Number(a.latest.line_ref || a.latest.id || 0) - Number(b.latest.line_ref || b.latest.id || 0)));
 
-  // אם המשתמש ציין מוצא + יעד ויש התאמה מדויקת לכיוון המבוקש — נעדיף עד 3 מסלולים בכיוון המבוקש + מקסימום 1 הפוך; אחרת עד 4
+  // אם המשתמש ציין מוצא + יעד ויש התאמה מדויקת לכיוון המבוקש — נעריך עד 8 מסלולים בכיוון המבוקש + 1 הפוך (כדי לכלול את כל המסלולים הראשיים והחלופות)
   let pickedRanked = [];
   const hasReqDir = ranked.some(x => x.directionMatch === 'requested');
   if (orig && dest && hasReqDir) {
-    const reqList = ranked.filter(x => x.directionMatch === 'requested' || x.directionMatch === 'both_cities').slice(0, 3);
+    const reqList = ranked.filter(x => x.directionMatch === 'requested' || x.directionMatch === 'both_cities').slice(0, 8);
     const revList = ranked.filter(x => x.directionMatch === 'reverse').slice(0, 1);
     pickedRanked = [...reqList, ...revList];
   } else {
-    pickedRanked = ranked.slice(0, 4);
+    pickedRanked = ranked.slice(0, 8);
   }
 
   // חישוב חלון השעות המבוקש (from_time .. to_time)
@@ -582,7 +586,7 @@ async function queryMotLineSchedule({
     }
   };
 
-  const schedules = await Promise.all(pickedRanked.map(async ({ latest: rt, history, directionMatch }) => {
+  const fetchedSchedules = await Promise.all(pickedRanked.map(async ({ latest: rt, history, directionMatch, isPrimaryAlt }) => {
     let allTimes = await fetchRouteRides(rt.id);
     let effectiveDate = rt.date;
     let scheduleSourceNote = '';
@@ -645,9 +649,35 @@ async function queryMotLineSchedule({
       avg_frequency_min: avgFreqMin,
       upcoming_departures: windowTimes.slice(0, windowCap),
       all_departures: allTimes,
+      _isPrimaryAlt: !!isPrimaryAlt,
       ...(noteCombined ? { note: noteCombined } : {})
     };
   }));
+
+  // מיון סופי לפני בחירת הראשי: 1) התאמת כיוון 2) יציאות בחלון 3) סך נסיעות יומי 4) חלופה ראשית (#) 5) כיוון 1/2 6) כמות יציאות בחלון
+  const dirRank = m => (m === 'requested' ? 3 : (m === 'both_cities' ? 2 : (m === 'city' ? 1 : 0)));
+  const isMainDir = d => (String(d || '').trim() === '1' || String(d || '').trim() === '2') ? 1 : 0;
+  fetchedSchedules.sort((a, b) => {
+    const dDiff = dirRank(b.direction_match) - dirRank(a.direction_match);
+    if (dDiff !== 0) return dDiff;
+    const aHasWin = (a.upcoming_departures && a.upcoming_departures.length > 0) ? 1 : 0;
+    const bHasWin = (b.upcoming_departures && b.upcoming_departures.length > 0) ? 1 : 0;
+    if (bHasWin !== aHasWin) return bHasWin - aHasWin;
+    const totalDiff = (b.total_daily_rides || 0) - (a.total_daily_rides || 0);
+    if (totalDiff !== 0) return totalDiff;
+    const altDiff = (b._isPrimaryAlt ? 1 : 0) - (a._isPrimaryAlt ? 1 : 0);
+    if (altDiff !== 0) return altDiff;
+    const mainDiff = isMainDir(b.direction) - isMainDir(a.direction);
+    if (mainDiff !== 0) return mainDiff;
+    return (b.upcoming_departures ? b.upcoming_departures.length : 0) - (a.upcoming_departures ? a.upcoming_departures.length : 0);
+  });
+
+  const stripMeta = ({ _isPrimaryAlt, ...rest }) => rest;
+  // השארת עד 2 חלופות ראשיות בכיוון המבוקש + 1 בכיוון הנגדי (רזה וממוקד)
+  const nonRev = fetchedSchedules.filter(s => s.direction_match !== 'reverse').slice(0, 2);
+  const revTop = fetchedSchedules.filter(s => s.direction_match === 'reverse').slice(0, 1);
+  const schedules = [...nonRev, ...revTop].map(stripMeta);
+  if (!schedules.length && fetchedSchedules.length) schedules.push(stripMeta(fetchedSchedules[0]));
 
   // עדיפות ראשונה בתשובה המדוברת לכיוון המבוקש (ולכאלה שיש בהם נסיעות בפועל!)
   const withRides = schedules.filter(s => s.total_daily_rides > 0);

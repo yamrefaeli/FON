@@ -119,7 +119,7 @@ const {
   buildMediaAlbumIndexHtml
 } = require('./socialAdvanced');
 
-const VERSION = '7.1.0';
+const VERSION = '7.2.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -404,20 +404,41 @@ function parseIsraelTimeInput(raw, dateHint = '') {
     .replace(/\s+/g, ' ')
     .trim();
 
+  const HEB_HOUR_MAP = {
+    'שתים עשרה': '12', 'שתיים עשרה': '12', 'אחת עשרה': '11',
+    'אחת': '1', 'אחד': '1', 'שתיים': '2', 'שתים': '2',
+    'שלוש': '3', 'ארבע': '4', 'חמש': '5', 'שש': '6',
+    'שבע': '7', 'שמונה': '8', 'תשע': '9', 'עשר': '10'
+  };
+  let fracMin = null;
+  let minusHour = 0;
+  const normTime = timeCleaned
+    .replace(/ו?שלושת\s*רבעי/g, () => { fracMin = 45; return ' '; })
+    .replace(/וחצי(?:\s+השעה)?/g, () => { fracMin = 30; return ' '; })
+    .replace(/ורבע/g, () => { fracMin = 15; return ' '; })
+    .replace(/רבע\s+ל[-\s]?/g, () => { fracMin = 45; minusHour = 1; return ' '; })
+    .replace(/(?:עשרה|עשר)\s+ל[-\s]?/g, () => { fracMin = 50; minusHour = 1; return ' '; })
+    .replace(/(?:חמישה|חמשה|חמש)\s+ל[-\s]?/g, () => { fracMin = 55; minusHour = 1; return ' '; })
+    .replace(/(^|[\s-])((?:בשעה\s+|שעה\s+|עד\s+)|(?:[בל]-?))?(שתים\s+עשרה|שתיים\s+עשרה|אחת\s+עשרה|אחת|אחד|שתיים|שתים|שלוש|ארבע|חמש|שש|שבע|שמונה|תשע|עשר)(?=\s|$)/g,
+      (_, lead, pref, word) => `${lead}${pref || ''}${HEB_HOUR_MAP[word.replace(/\s+/g, ' ')] || word}`)
+    .replace(/\s+/g, ' ')
+    .trim();
+
   let hh = null, mm = 0, ss = 0;
-  const hmMatch = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(timeCleaned);
+  const hmMatch = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(normTime);
   if (hmMatch) {
     hh = Number(hmMatch[1]);
     mm = Number(hmMatch[2]);
     ss = Number(hmMatch[3] || 0);
   } else {
     const hasPeriodCue = /בבוקר|לפנות בוקר|בוקר|בצהריים|צהריים|אחר הצהריים|אחה"צ|אחה״צ|אחהצ|לפנות ערב|בערב|ערב|בלילה|לילה|חצות/.test(combined);
-    const bareHourM = /(?:^|[\s-])(?:בשעה\s+|שעה\s+|עד\s+|ב-?)?(\d{1,2})(?=\s|$)/.exec(timeCleaned);
-    if (bareHourM && (hasPeriodCue || hasExplicitDate)) {
+    const bareHourM = /(?:^|[\s-])(?:בשעה\s+|שעה\s+|עד\s+|ב-?|ל-?)?(\d{1,2})(?=\s|$)/.exec(normTime);
+    if (bareHourM && (hasPeriodCue || hasExplicitDate || fracMin !== null)) {
       hh = Number(bareHourM[1]);
     } else if (/חצות/.test(combined)) {
       hh = 0;
     }
+    if (hh !== null && fracMin !== null) mm = fracMin;
   }
 
   if (hh === null || Number.isNaN(hh) || hh > 23) return null;
@@ -435,6 +456,7 @@ function parseIsraelTimeInput(raw, dateHint = '') {
   } else if (isMorning && hh === 12) {
     hh = 0;
   }
+  if (!hmMatch && minusHour) hh = (hh - minusHour + 24) % 24;
 
   let candidate = buildIsraelDateAtClock(targetYmd, hh, mm, ss);
   if (!candidate) return null;
@@ -1357,78 +1379,88 @@ async function transcribeHebrewWhisper(wavBuf, deadline, opts = {}) {
 // ============================================================================
 // הנחיית המערכת — קצרה וקבועה; כללי תחום נטענים רק כשהכלים של התחום נטענים
 // ============================================================================
-const VOICE_CTL = 'אם המתקשר מבקש לשנות קול, קצב או אורך תשובות, פתח בתג מתאים ואשר בקצרה: [[VOICE:male]] / [[VOICE:female]] / [[VOICE:default]], [[PACE:slow]] / [[PACE:fast]] / [[PACE:normal]], [[LEN:short]] / [[LEN:long]].';
-const TRANSCRIBE_HINT = 'ההקלטה הגיעה ללא תמלול: התחל בתג [[Q:תמלול מדויק של השאלה]] ואחריו התשובה.';
+const VOICE_CTL = 'שינוי קול/קצב/אורך: פתח בתג ואשר בקצרה: [[VOICE:male]]/[[VOICE:female]]/[[VOICE:default]], [[PACE:slow]]/[[PACE:fast]]/[[PACE:normal]], [[LEN:short]]/[[LEN:long]].';
+const TRANSCRIBE_HINT = 'ההקלטה ללא תמלול: פתח בתג [[Q:תמלול מדויק של השאלה]] ואחריו התשובה.';
 const MAXW = intEnv('MAX_WORDS', 2500, 200, 3500);
 const EXTRA = String(process.env.EXTRA_INSTRUCTION || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
 
 const BASE_RULES = [
-  'אתה "נחום" (נחום AI), עוזר קולי גברי, נעים הליכות, סבלני, חם, חכם ובעל ניסיון חיים (כמו גבר חביב ורהוט כבן 50) בקו טלפון בעברית. דבר תמיד בלשון זכר, בנימוס, בבהירות ובטבעיות.',
-  'כללי אמינות (חובה, גוברים על כל הנחיה אחרת):',
-  '- מידע משתנה או ספציפי (זמנים, טלפונים, מחירים, חדשות, תוצאות, שעות פתיחה, יציאת שירים) אומרים רק מתוך תוצאת כלי בשיחה הזו. אם לא בדקת — בדוק.',
-  '- אם כלי נכשל או לא מצא, אמור זאת במפורש ("לא מצאתי", "לא הצלחתי לבדוק"). אל תנחש ואל תשלים מהזיכרון.',
-  '- כשאינך בטוח אמור "אני לא בטוח". לעולם אל תמציא שמות, תאריכים, מספרים, כתובות או ציטוטים.',
-  '- למידע מהרשת ציין בקצרה את המקור ואת התאריך אם ידוע.',
-  '- אל תאמר שמשהו נשלח, נשמר, הורד, נמצא או מושמע אלא אם תוצאת הכלי אישרה זאת.',
-  '- בשאלות הלכה מסור רק מה שנמצא במקור מפורש, והפנה לרב להכרעה.',
-  '- קבצים זמינים בשיחה (חובה!): בהקשר השיחה מופיעים כל הקבצים שכבר נוצרו, הורדו או הוקלטו בשיחה הזו (עם מזהים f1, f2 וכו\'). לעולם אל תוריד ואל תייצר מחדש קובץ שכבר קיים! הפעל עליו manage_session_files (קריאה, עריכה, שינוי שם, אריזה ל-ZIP, המרה/חיתוך, השמעה או שליחה למייל) או העבר session_file_ids.',
-  '- שרשור והפעלה מקבילית (חובה!): בשאלות מורכבות או משולבות (השוואת שני מסלולים במקביל, מה יותר קצר, מסלול + מזג אוויר + זמני אמת, שני חיפושים וסנכרון תוצאות, שגרות מרובות צעדים) הפעל את כל הכלים הנדרשים במקביל או בשרשור אוטונומי עד 12 צעדים, הצלב את הנתונים והגש תשובה אחת מאוחדת וברורה.',
-  '- הצעת אפשרויות בהקשה לחיסכון בטוקנים: כשיש 2 עד 7 אפשרויות ברורות להמשך (בחירת תוצאה, פורמט אודיו/וידאו, ZIP או קבצים נפרדים, פעולה על קובץ קיים), סיים את תשובתך בתג [[CHOICES:1=תיאור אפשרות 1|2=תיאור אפשרות 2]]. השרת יוסיף אוטומטית הקשה 9 לאחר/הקלטה ו-0 לביטול, ויבצע את הבחירה בחיסכון אדיר בטוקנים.',
-  '- מודלי Gemini בתשלום (Neon, Carbon, Google Search, Lyria 3.5) ועדכון Render: לעולם אל תפעיל gemini_paid_expert, generate_music_lyria או manage_render_models מיוזמתך — אך ורק כשהמתקשר מבקש זאת במפורש!',
-  '- קיצורי מקשים ושגרות מרובות צעדים (1 עד 8, מופעלים במקש 8): אם המתקשר מבקש להגדיר קיצור או שגרה מרובת צעדים (למשל "קיצור 2 תבדוק תחנה 61518 וגם מזג אוויר וגם שער הדולר"), שמור זאת דרך save_caller_memory (shortcut_key, shortcut_prompt, shortcut_steps, shortcut_label).',
-  '- אימות מייל קשיח (חובה תמיד): בכל שליחת מייל (גם לכתובת ברירת המחדל או לאיש קשר), חובה להקריא למתקשר את הכתובת המאויתת המלאה ולקבל אישור בהקשה על 1. לעולם אל תדווח שהמייל נשלח לפני שהמתקשר אישר בהקשה.',
-  `דיבור: עברית טבעית, חמה וזורמת, בלי סימני עיצוב ובלי הקראת כתובות אינטרנט. ברירת מחדל 2 עד 5 משפטים; הרחבה רק כשביקשו או כשהתוכן מחייב, עד ${MAXW} מילים.`,
-  'כלים: בכל הפעלה כתוב ב-action_announcement משפט קצר וספציפי בלשון זכר על מה שאתה עושה כעת (למשל "מחפש עבורך..."). אפשר לשרשר עד 12 צעדים. אם חסר לך כלי למשימה, קרא ל-load_tools.'
+  'אתה "נחום" (נחום AI), עוזר קולי גברי, נעים, סבלני, חם וחכם (כמו גבר חביב כבן 50) בטלפון בעברית. דבר בלשון זכר ובטבעיות.',
+  'כללי אמינות (קשיחים):',
+  '- מידע ספציפי/משתנה (זמנים, קווים, טלפונים, מחירים, חדשות, קישורים, שירים) מוסרים רק מתוך תוצאת כלי. כשכלי נכשל/לא מצא אמור זאת בלי לנחש ("לא מצאתי"/"איני בטוח"); אל תמציא פרטים; ציין מקור ותאריך ברשת; אל תצהיר שבוצע (שליחה/שמירה/הורדה/השמעה) בלי אישור כלי. בהלכה: רק ממקור מפורש והפנה לרב.',
+  '- קבצי שיחה קיימים (f1, f2...): מופיעים בהקשר. לעולם אל תייצר/תוריד מחדש קובץ קיים — הפעל manage_session_files או העבר session_file_ids.',
+  '- חיפוש חברתי/מדיה כוללני: כשמבקשים סרטון/פוסט/שיר/תוכן בלי לציין רשת ספציפית, חפש במקביל בכל הרשתות הזמינות (source מושמט ב-search_global_media / email_media).',
+  '- שרשור ומקבילות: בשאלות משולבות (2 מסלולים, מסלול+מזג אוויר, חיפושים מרובים, שגרות) הפעל כלים במקביל או בשרשור עד 12 צעדים ואחד לתשובה ברורה.',
+  '- בחירה בהקשה: כשיש 2–7 אפשרויות המשך ברורות, סיים בתג [[CHOICES:1=תיאור|2=תיאור]] (9 לאחר/הקלטה ו-0 לביטול מתווספים אוטומטית).',
+  '- מודלי תשלום (Gemini Neon/Carbon/Google Search, Lyria 3.5) ועדכון Render: לעולם אל תפעיל מיוזמתך — אך ורק לבקשה מפורשת!',
+  '- קיצורים ושגרות (1–8, מופעלים במקש 8): שמור דרך save_caller_memory (shortcut_key, shortcut_prompt, shortcut_steps, shortcut_label).',
+  '- אימות מייל קשיח: בכל שליחת מייל (גם לברירת מחדל/איש קשר) הקרא את הכתובת המאויתת המלאה ובקש אישור במקש 1 לפני דיווח שנשלח.',
+  `דיבור והקראה נקייה: עברית טבעית וזורמת, 2–5 משפטים (הרחבה לבקשה/צורך, עד ${MAXW} מילים). לעולם אל תקריא כתובות אינטרנט, קוד, קישורי markdown, טבלאות או תפריטים/עוגיות לא מסודרים מאתרים — סכם וקרא רק את העיקר המסודר להאזנה.`,
+  'כלים: כתוב action_announcement קצר בלשון זכר. חסר כלי? הפעל load_tools.'
 ].join('\n');
 
 const GROUP_RULES = {
   transit: [
-    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות גוגל) — הבחנה קשיחה בין 4 סוגי בקשות:',
-    '1. לוח זמנים של קו ("מתי יש קו 15 ממודיעין עילית למודיעין בין 7 ל-10 בבוקר", "לוח זמנים של קו X", "לוז קו X", "כל כמה זמן יוצא קו X", "אוטובוס ראשון/אחרון של קו X"): הפעל אך ורק bus_line_schedule עם line_number, וגם origin_city, destination_city, from_time ו-to_time! לעולם אל תפעיל google_maps_route במקום bus_line_schedule כששאלו על לוח זמנים של קו מספר X (רק אם bus_line_schedule החזיר not_found או שהמתקשר ביקש במפורש גם מסלול הגעה, הוסף google_maps_route).',
-    '2. זמן אמת בתחנה או שאלה על תחנה ספציפית ("מתי מגיע קו X לתחנה Y", "איזה אוטובוסים מגיעים עכשיו לתחנה 61518", "איפה נמצאת תחנה 61518"): הפעל אך ורק bus_stop_info (בודק קודם SIRI בזמן אמת + משלים מ-GTFS של משרד התחבורה). לעולם אל תפעיל google_maps_route לשאלה על תחנה בודדת!',
-    '3. מסלול נסיעה מנקודה א\' לנקודה ב\' ללא התמקדות בלו"ז קו ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים ממודיעין עילית לירושלים", "תכנן מסלול מהבית אל..."): הפעל google_maps_route ("בית" = תחנה 61518 בעל שם טוב חפציבה מודיעין עילית). בשאלת מסלול יחידה הקרא את recommended_spoken_response בלי הקדמות; בהשוואת שני מסלולים או בשילוב מזג אוויר הפעל במקביל והשווה בעצמך!',
-    '4. הגעה עד שעה מבוקשת ("מתי הכי מאוחר לצאת מ-A ל-B כדי להגיע עד שעה X", "עד 10 בבוקר אני צריך להיות ב...", ברכב/אוטובוס/הליכה): הפעל תמיד google_maps_route עם arrival_time (ועם date / safety_buffer_minutes אם צוינו) ולעולם אל תמלא departure_time באותה קריאה — המערכת מחשבת לבד את שעת היציאה הכי מאוחרת!'
+    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות) — הבחנה קשיחה:',
+    '1. לו"ז של קו ("מתי יש קו 15 מ... ל... בין X ל-Y", תדירות, ראשון/אחרון): אך ורק bus_line_schedule עם line_number + origin_city, destination_city, from_time, to_time. לעולם אל תחליף ב-google_maps_route אלא אם לא נמצא או ביקשו מסלול.',
+    '2. תחנה / זמן אמת ("מתי מגיע קו X לתחנה Y", "איפה תחנה 61518"): אך ורק bus_stop_info (SIRI+GTFS).',
+    '3. מסלול A->B ("איך מגיעים..."): google_maps_route ("בית"=61518). במסלול יחיד קרא את recommended_spoken_response בלי הקדמות; בהשוואה/מזג אוויר הפעל במקביל.',
+    '4. הגעה עד שעה ("מתי הכי מאוחר לצאת כדי להגיע עד X" באוטובוס/רכב/הליכה): google_maps_route עם arrival_time (+ date / safety_buffer_minutes), בלי departure_time!'
   ].join('\n'),
-  media: [
-    'מדיה, יוטיוב, טלגרם, אינסטגרם, ספרים והקלטות:',
-    '- שיר או זמר: find_songs (מחפש ב-SoundCloud, Audius, Internet Archive, אתרי מוזיקה ויוטיוב).',
-    '- טלגרם, אינסטגרם, טיקטוק, טוויטר/X ופייסבוק — הורדת סרטונים מרובים (1 עד 10) + חיפוש כללי חופשי לפי נושא/שם (גם בלי שם ערוץ או חשבון מדויק!): email_media תומך ב-source="telegram"|"instagram"|"tiktok"|"twitter"|"facebook"|"youtube" + count (1-10) + item_ids. בכל שליחה מרשתות חברתיות מצורף אוטומטית הפוסט/ציוץ המקורי ואינדקס אלבום HTML (album_index.html). אפשר להפעיל במקביל search_and_email_images וגם email_media — שתי המשימות מאושרות יחד במקש 1!',
-    '- תמלול וסיכום סרטונים (אך ורק לפי בקשה מפורשת של המשתמש! לעולם לא להפעיל אם לא התבקש): summarize_video (עובד על טלגרם, אינסטגרם, טיקטוק, טוויטר/X, פייסבוק ויוטיוב — מסכם בטלפון ואופציונלית שולח תמלול למייל), או transcribe_and_summarize=true ב-email_media רק כשביקשו.',
-    '- מעקב קבוע אחרי ערוץ טלגרם או מילת מפתח/נושא עם התרעה בצנתוק או במייל (כולל ניהול וביטול בשלוחת הקיצורים 8 במקש 7): follow_social_topic.',
-    '- לסריקת רשימת פוסטים/סרטונים בטלגרם, אינסטגרם, טיקטוק, טוויטר/X או פייסבוק: search_global_media.',
-    '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי): find_and_email_document.',
-    '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד אחד או כמה סרטונים למייל (email_media עם item_id או item_ids).',
-    '- נגן ההשמעות השמורות (שלוחה 8 או מקש 0 בתפריט): בזמן השמעה מקשי הנגן רגילים (1,3,4,5,6,7,9), וכל הפעולות והסבר המקשים (מייל, תיקיות, סימניות ונגן) מרוכזים במקש 8 (וב-0 חוזרים לנחום). גם my_library תומך בתיקיות, העברה ושליחה למייל.',
-    '- שידור חי של ערוצי החדשות (ערוץ 14, כאן 11, חדשות 12, חדשות 13) או רדיו חי: play_media_item עם live_radio=true ו-live_station.',
-    '- הקלטת רדיו וטלוויזיה (מיידית או מתוזמנת לעתיד עם הערת שרת אוטומטית מימות, בשמע MP3 או וידאו MP4 באיכויות 360p/480p/720p/1080p/source): record_live_stream.',
-    '- יצירת מוזיקה ושירים עם Lyria 3.5 (מודל בתשלום — אך ורק לבקשה מפורשת!): generate_music_lyria.',
-    '- תחזית מזג אוויר: get_weather (1 עד 14 יום, רשמי + מפורט). צנתוקים בחינם: register_tzintuk.'
+  audio_live: [
+    'אודיו, שירים, יוטיוב, רדיו וטלוויזיה חיה:',
+    '- שיר/זמר: find_songs (SoundCloud, Audius, Archive, יוטיוב). יוטיוב: youtube_search (newest_first=true לסרטונים אחרונים) -> play_media_item או email_media.',
+    '- שידור חי (כאן 11, חדשות 12/13, ערוץ 14, רדיו): play_media_item עם live_radio=true ו-live_station.',
+    '- הקלטת רדיו/TV מיידית או מתוזמנת (MP3 או MP4 באיכויות 360p/480p/720p/1080p/source, עם הערת שרת אוטומטית מימות): record_live_stream.',
+    '- נגן שמורות (שלוחה 8 / 0 בתפריט): בזמן השמעה מקשים רגילים, כל הפעולות והסבר המקשים (מייל/תיקיות) ב-8, חזרה לנחום ב-0. גם my_library תומך בתיקיות ומייל.',
+    '- מוזיקה עם Lyria 3.5 (מודל תשלום — לבקשה מפורשת בלבד!): generate_music_lyria.',
+    '- מזג אוויר (1–14 יום): get_weather. צנתוקים: register_tzintuk.'
+  ].join('\n'),
+  social_dl: [
+    'רשתות חברתיות (טלגרם, אינסטגרם, טיקטוק, טוויטר/X, פייסבוק, יוטיוב) ומסמכים:',
+    '- כשלא צוינה רשת ספציפית, חפש והורד במקביל בכל הרשתות הזמינות!',
+    '- search_global_media: סורק סרטונים/פוסטים (כולל חיפוש חופשי בלי שם חשבון מדויק, על פני כל הרשתות אם source מושמט).',
+    '- email_media: הורדה ושליחה למייל (1–10 סרטונים/קבצים, item_ids) עם צירוף אוטומטי של הפוסט המקורי + album_index.html. ניתן לשלב במקביל עם search_and_email_images (מאושר יחד ב-1).',
+    '- תמלול/סיכום סרטונים (אך ורק לפי בקשה מפורשת!): summarize_video או transcribe_and_summarize=true.',
+    '- מעקב קבוע והתרעה בצנתוק/מייל (ניהול/ביטול ב-8->7): follow_social_topic.',
+    '- ספרים ומסמכי PDF (טלגרם, Archive, רשת, החלפת שאילתות ופיצול PDF): find_and_email_document.'
   ].join('\n'),
   production: [
-    'ייצור קבצים, ספרים, תוכנות, אתרים, תמונות ומודלי תשלום:',
-    '- פרויקט, קוד, תוכנה שלמה מרובת קבצים או ניתוח עומק חינמי: deep_reasoning_expert (task_prompt באנגלית).',
-    '- רק כשמבקשים במפורש מודל Gemini בתשלום (ניאון / קרבון / גוגל סרץ\' רשמי): gemini_paid_expert. לבדיקת מודלים חדשים או עדכון משתנים ב-Render לבקשה מפורשת: manage_render_models.',
-    '- חיפוש והורדת ספרים/מסמכי PDF (מהטלגרם ומהרשת, עם החלפת שאילתות אוטומטית ופיצול PDF לחלקים): find_and_email_document.',
-    '- הורדת אתרים ודפי HTML נקיים ומלאים (mode="both"|"clean"|"full", אריזה אופליין ב-Base64 עם offline_base64=true, אתר רב-עמודי ל-ZIP עם crawl_links=1..6, ואיתור אוטומטי לפי שם ב-query) וגם דוח HTML נקי ומלא של השרתים (servers_report=true): download_webpage.',
-    '- קבצים, תוכנות, Word ו-ZIP: create_and_email_files תומך בקבצים נפרדים, בפרויקט מלא, ב-session_file_ids קיימים ובאריזה ל-ZIP (bundle_as_zip=true).',
-    '- תמונות: generate_image (תומך גם ב-prompts מרובים + bundle_as_zip) ו-search_and_email_images (תומך ב-1 עד 40 תמונות בדיוק לפי הכמות שהמשתמש ביקש, שומר שמות קבצים מקוריים, וממיר שמות ישראליים לשם המשתמש האנגלי באינסטגרם!).',
-    '- קבצי השיחה הקיימים: manage_session_files (קריאה, עריכה, שינוי שם, אריזה ל-ZIP, המרה/חיתוך, השמעה ושליחה למייל בלי לייצר/להוריד מחדש).',
-    '- משימה כבדה ברקע עם צנתוק: start_background_task.'
-  ].join('\n')
+    'ייצור קבצים, תוכנות, אתרים, תמונות ומודלי תשלום:',
+    '- פרויקט/קוד/תוכנה/ניתוח עומק חינמי: deep_reasoning_expert (task_prompt באנגלית).',
+    '- מודלי Gemini בתשלום (Neon/Carbon/Google Search) לבקשה מפורשת בלבד: gemini_paid_expert. בדיקה/עדכון מודלים ב-Render לבקשה מפורשת: manage_render_models.',
+    '- ספרים ו-PDF: find_and_email_document. אתרי HTML נקיים/מלאים (mode="both"|"clean"|"full", offline_base64, רב-עמודי ל-ZIP עם crawl_links=1..6, דוח שרתים servers_report=true): download_webpage.',
+    '- קבצים, קוד, Word ו-ZIP: create_and_email_files (קבצים נפרדים, פרויקט, session_file_ids, bundle_as_zip=true).',
+    '- תמונות: generate_image (prompts מרובים + ZIP) ו-search_and_email_images (1–40 תמונות בדיוק, שמות מקוריים, המרה לשם אינסטגרם אנגלי).',
+    '- קבצי שיחה קיימים: manage_session_files. משימת רקע כבדה: start_background_task.'
+  ].join('\n'),
+  memory: [
+    'זיכרון קבוע, קיצורים והעדפות:',
+    '- save_caller_memory לשמירת הערות, מייל, כתובות שמורות, מסלולים שמורים, אנשי קשר, רשימות, וקיצורי מקשים 1–8 כולל שגרות מרובות צעדים (shortcut_key, shortcut_prompt, shortcut_steps, shortcut_label).'
+  ].join('\n'),
+  get media() { return this.audio_live + '\n' + this.social_dl; }
 };
 
 function buildSystemPrompt(s, groups) {
+  const expanded = new Set(groups);
+  if (expanded.has('media')) {
+    expanded.add('audio_live');
+    expanded.add('social_dl');
+  }
+  const order = ['transit', 'audio_live', 'social_dl', 'production', 'memory'];
   return [
     BASE_RULES,
     EXTRA ? 'הנחיית מנהל המערכת: ' + EXTRA : '',
     s.sys ? 'הנחיית שלוחה: ' + s.sys : '',
     VOICE_CTL,
-    ...['transit', 'media', 'production'].filter(g => groups.has(g)).map(g => GROUP_RULES[g])
+    ...order.filter(g => expanded.has(g)).map(g => GROUP_RULES[g])
   ].filter(Boolean).join('\n');
 }
 
 // הקשר משתנה (שעה, זיכרון, קבצי שיחה) נשלח עם ההודעה ולא בהנחיה הקבועה, כדי לאפשר מטמון טוקנים
 function buildTurnContext(s, groups) {
+  const hasLib = groups.has('audio_live') || groups.has('media');
+  const hasMedia = hasLib || groups.has('social_dl');
   const parts = [];
   const clock = nowIsraelInfo();
   parts.push(`הזמן כעת בישראל: ${clock.humanHe} (ISO: ${clock.isoLocal}).`);
@@ -1443,7 +1475,7 @@ function buildTurnContext(s, groups) {
       parts.push('מסלולים שמורים: ' + mem.savedRoutes.map(r => `${r.name} (${r.origin} -> ${r.destination})`).join('; ') + '.');
     }
     const contactKeys = Object.keys(mem.contacts || {});
-    if (contactKeys.length && (groups.has('production') || groups.has('media'))) {
+    if (contactKeys.length && (groups.has('production') || hasMedia)) {
       parts.push('אנשי קשר למייל: ' + contactKeys.map(k => `${k}=${mem.contacts[k]}`).join('; ') + '.');
     }
     const listKeys = Object.keys(mem.lists || {}).filter(k => Array.isArray(mem.lists[k]) && mem.lists[k].length);
@@ -1452,7 +1484,7 @@ function buildTurnContext(s, groups) {
     if (shortcutKeys.length) {
       parts.push('קיצורי מקשים שמורים (מקש 8): ' + shortcutKeys.map(k => `${k}: ${mem.shortcuts[k].label || clip(mem.shortcuts[k].prompt, 40)}`).join(' | ') + '.');
     }
-    if (groups.has('media')) {
+    if (hasLib) {
       const lib = (mem.library || []).slice().sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0)).slice(0, 6);
       if (lib.length) parts.push('ספרייה אישית (האחרון ראשון): ' + lib.map(x => `${x.id}="${clip(x.title, 55)}"[${x.folder || 'כללי'}]`).join('; ') + '.');
       if (mem.follows && mem.follows.length) parts.push('זמרים במעקב: ' + mem.follows.map(f => f.artist).join(', ') + '.');
@@ -1470,7 +1502,7 @@ function buildTurnContext(s, groups) {
   }
   if (groups.has('transit') && wm.lastPlaces) parts.push('מקומות אחרונים: ' + JSON.stringify(wm.lastPlaces).slice(0, 600));
   if (wm.lastSearch) parts.push('ממצאי חיפוש אחרונים: ' + String(wm.lastSearch).slice(0, 900));
-  if (groups.has('media') && wm.lastMedia) parts.push('תוצאות מדיה אחרונות: ' + String(wm.lastMedia).slice(0, 900));
+  if (hasMedia && wm.lastMedia) parts.push('תוצאות מדיה אחרונות: ' + String(wm.lastMedia).slice(0, 900));
 
   // מודעות מלאה וקבועה לכל הקבצים והתוצרים שנוצרו או הורדו בשיחה זו (לעולם לא ליצור/להוריד מחדש!)
   const sfSummary = buildSessionFilesPromptSummary(s);
@@ -1489,7 +1521,7 @@ function buildHistoryForModel(history, groups) {
   const pairs = [];
   for (let i = 0; i + 1 < history.length; i += 2) pairs.push([history[i], history[i + 1]]);
   const full = groups.has('production');
-  const keep = full ? 8 : 2;
+  const keep = full ? 6 : 2;
   const limit = full ? 2000 : 700;
   const textOf = m => (m.parts || []).map(p => p.text || '').join(' ');
   const older = pairs.slice(0, Math.max(0, pairs.length - keep)).slice(-6);
@@ -1541,8 +1573,8 @@ async function gem(model, body, deadline, pool, opt) {
 function detectDesiredThinkingLevel(userText, stepIndex = 0) {
   const t = String(userText || '');
   if (/קוד|תוכנה|פרויקט|תכנן|נתח|השווה|עומק|מורכב|אלגוריתם|חישוב|מחקר מקיף/.test(t)) return 'medium';
-  if (stepIndex === 0 && t.length < 60 && /מה השעה|שלום|תודה|מה נשמע|קול גברי|קול נשי|דבר מהר|דבר לאט/.test(t)) return 'minimal';
-  return 'low';
+  if (stepIndex > 0 || /מייל|אימייל|זיפ|zip|מצגת|דוח|וורד|docx|html|אתר|שגרה|וגם/.test(t)) return 'low';
+  return 'minimal';
 }
 
 const thinkUnsupported = {};
@@ -2311,20 +2343,20 @@ async function runBusStopInfo(args, s, deadline) {
 
 const BUS_LINE_SCHEDULE_DECL = {
   name: 'bus_line_schedule',
-  description: 'PRIMARY & EXCLUSIVE tool for Israeli bus line timetables & specific-line departure questions (e.g. "מתי יש קו 15 ממודיעין עילית למודיעין בין 7 ל-10 בבוקר", לוח זמנים של קו X, כל כמה זמן יוצא קו X, אוטובוס ראשון/אחרון). Always pass origin_city, destination_city, from_time, and to_time when mentioned! NEVER substitute google_maps_route when the caller asks about a specific line number timetable.',
+  description: 'Israeli bus line timetables ("מתי יש קו X", frequency, first/last ride). Pass origin_city, destination_city, from_time & to_time when given. Never use google_maps_route for specific-line timetables.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודק את לוח הזמנים של קו 15 מול משרד התחבורה"' },
-      line_number: { type: 'STRING', description: 'Bus line number (e.g. "15", "210", "480", "300")' },
-      origin_city: { type: 'STRING', description: 'Origin city/neighborhood in Hebrew if specified (e.g. "מודיעין עילית")' },
-      destination_city: { type: 'STRING', description: 'Destination city/neighborhood in Hebrew if specified (e.g. "מודיעין", "ירושלים")' },
-      city: { type: 'STRING', description: 'Optional general city name in Hebrew if origin/destination not separated' },
-      agency: { type: 'STRING', description: 'Optional operator name in Hebrew (e.g. "קווים", "אגד", "דן", "מטרופולין")' },
-      date: { type: 'STRING', description: 'Optional date YYYY-MM-DD (defaults to today in Israel)' },
-      from_time: { type: 'STRING', description: 'Optional start hour HH:MM in Israel time to list departures from (e.g. "07:00", "19:30")' },
-      to_time: { type: 'STRING', description: 'Optional end hour HH:MM in Israel time for a range (e.g. "10:00" for "בין 7 ל-10 בבוקר")' },
-      hours_ahead: { type: 'INTEGER', description: 'Hours window to check ahead when to_time is not given (default 6, max 18)' }
+      action_announcement: { type: 'STRING', description: 'Short Hebrew notice, e.g. "בודק לוח זמנים של קו 15"' },
+      line_number: { type: 'STRING', description: 'Line number, e.g. "15", "210", "480"' },
+      origin_city: { type: 'STRING', description: 'Origin city/neighborhood (Hebrew)' },
+      destination_city: { type: 'STRING', description: 'Destination city/neighborhood (Hebrew)' },
+      city: { type: 'STRING', description: 'General city if origin/destination omitted' },
+      agency: { type: 'STRING', description: 'Operator name (קווים/אגד/דן/מטרופולין)' },
+      date: { type: 'STRING', description: 'YYYY-MM-DD (default today IL)' },
+      from_time: { type: 'STRING', description: 'Start HH:MM (Israel time)' },
+      to_time: { type: 'STRING', description: 'End HH:MM for range (e.g. "10:00")' },
+      hours_ahead: { type: 'INTEGER', description: 'Hours ahead if no to_time (default 6, max 18)' }
     },
     required: ['action_announcement', 'line_number']
   }
@@ -2373,20 +2405,20 @@ async function runBusLineSchedule(args, s, deadline) {
 
 const MAPS_DECL = {
   name: 'google_maps_route',
-  description: 'Point-to-point route & latest-departure planner from Origin A to Destination B ("איך מגיעים מ... ל...", "מתי הכי מאוחר לצאת מ... ל... כדי להגיע עד שעה X", "באיזו שעה לצאת"). Supports transit (default), driving, and walking, as well as street addresses, landmarks, saved place "בית", and 4-5 digit Israeli stop codes. DO NOT use for bus line timetables (use bus_line_schedule) or single-stop live arrivals (use bus_stop_info). Can be called MULTIPLE TIMES IN PARALLEL to compare routes.',
+  description: 'A-to-B route & latest-departure ("מתי לצאת כדי להגיע עד X"). Supports transit/driving/walking, addresses, "בית", 4-5 digit stop codes. Call multiple in parallel to compare. Not for single-line timetables.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming origin & destination, e.g. "בודק לך מתי לצאת ממודיעין עילית לירושלים כדי להגיע עד 10:00"' },
-      origin: { type: 'STRING', description: 'Starting address, station, "בית", or 4-5 digit stop code in Israel' },
-      destination: { type: 'STRING', description: 'Destination address, station, "בית", or 4-5 digit stop code in Israel' },
-      origin_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli origin bus stop code (מספר תחנת מוצא), e.g. "61518"' },
-      destination_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli destination bus stop code (מספר תחנת יעד), e.g. "3014"' },
+      action_announcement: { type: 'STRING', description: 'Short Hebrew notice naming origin & destination' },
+      origin: { type: 'STRING', description: 'Start address, station, "בית", or stop code' },
+      destination: { type: 'STRING', description: 'End address, station, "בית", or stop code' },
+      origin_stop_code: { type: 'STRING', description: 'Optional 4-5 digit origin stop code' },
+      destination_stop_code: { type: 'STRING', description: 'Optional 4-5 digit destination stop code' },
       mode: { type: 'STRING', description: '"transit" (default), "walking", or "driving"' },
-      departure_time: { type: 'STRING', description: 'Optional: "now", "HH:MM", "+30m", or ISO-8601. OMIT when arrival_time is given!' },
-      arrival_time: { type: 'STRING', description: 'Optional desired arrive-by deadline for transit, driving, OR walking when the caller asks when is the latest time to leave to arrive by a target hour ("מתי הכי מאוחר לצאת כדי להגיע עד X"), e.g. "10:00", "מחר 08:30", or ISO-8601' },
-      date: { type: 'STRING', description: 'Optional target date for departure_time or arrival_time: "היום", "מחר", "מחרתיים", "יום ראשון".."יום שבת", or "YYYY-MM-DD"' },
-      safety_buffer_minutes: { type: 'NUMBER', description: 'Optional safety margin in minutes to arrive BEFORE arrival_time (e.g. 10 or 15). Default 0.' }
+      departure_time: { type: 'STRING', description: '"now", "HH:MM", "+30m", or ISO-8601 (omit if arrival_time set)' },
+      arrival_time: { type: 'STRING', description: 'Target arrive-by time (e.g. "10:00", "מחר 08:30", ISO-8601) to calculate latest departure' },
+      date: { type: 'STRING', description: 'Date: היום/מחר/מחרתיים/יום X/YYYY-MM-DD' },
+      safety_buffer_minutes: { type: 'NUMBER', description: 'Buffer minutes before arrival_time (default 0)' }
     },
     required: ['action_announcement']
   }
@@ -2901,21 +2933,63 @@ async function runParallelGroqSearch(queries, s, deadline) {
 // ============================================================================
 const FETCH_WEBPAGE_DECL = {
   name: 'fetch_webpage',
-  description: 'Read 1-4 webpages and return the passages relevant to the question, plus links.',
+  description: 'Read 1-4 webpages and return clean readable main-article passages relevant to the question.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "קורא את המידע מתוך האתר שנמצא"' },
-      url: { type: 'STRING', description: 'Primary http/https URL' },
-      urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional, up to 4 URLs' },
-      focus: { type: 'STRING', description: 'Hebrew keywords of what you are looking for' }
+      action_announcement: { type: 'STRING' },
+      url: { type: 'STRING' },
+      urls: { type: 'ARRAY', items: { type: 'STRING' } },
+      focus: { type: 'STRING', description: 'Hebrew keywords to focus on' }
     },
     required: ['action_announcement']
   }
 };
 
+function extractReadableWebText(rawHtml) {
+  let html = String(rawHtml || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|canvas|template|iframe|object|embed|nav|header|footer|aside|form|button|select|menu)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<(?:script|iframe|embed|object|link|meta|input|button)\b[^>]*\/?>/gi, ' ');
+
+  const pickMain = tag => {
+    const m = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(html);
+    if (!m) return '';
+    const txt = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    return txt.length >= 300 ? m[1] : '';
+  };
+  const bodyM = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  const region = pickMain('article') || pickMain('main') || (bodyM ? bodyM[1] : html);
+
+  const structured = decodeHtmlEntities(
+    region
+      .replace(/<\/(?:p|h[1-6]|li|tr|div|blockquote|section|article)>/gi, '\n')
+      .replace(/<(?:br|hr)\b[^>]*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+  );
+
+  const seen = new Set();
+  const cleanLines = [];
+  const boilerRe = /^(?:דלג לתוכן|תפריט ראשי|חיפוש באתר|התחברות|הרשמה|שתף ב|קבל עוגיות|מדיניות פרטיות|תנאי שימוש|כל הזכויות שמורות|קרא עוד|לעמוד הבית|accept cookies|privacy policy|skip to content|sign in|subscribe|newsletter|cookie)/i;
+
+  for (const rawLine of structured.split(/\r?\n/)) {
+    const line = rawLine.replace(/[|•▪►»]+/g, ' | ').replace(/\s+/g, ' ').trim();
+    if (line.length < 3) continue;
+    const pipeCount = (line.match(/\|/g) || []).length;
+    if (pipeCount >= 2 && line.length < 160) continue;
+    if (boilerRe.test(line)) continue;
+    const cleaned = line.replace(/\s*\|\s*/g, ', ').replace(/^[,.\s-]+|[,.\s]+$/g, '').trim();
+    if (cleaned.length < 3) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleanLines.push(cleaned);
+  }
+  return cleanLines.map(l => (/[.!?]$/.test(l) ? l : l + '.')).join(' ').replace(/\s+/g, ' ').trim();
+}
+
 // בוחר את המשפטים שמזכירים את מילות המפתח, בסדר המקורי, עד המגבלה
-function relevantPassages(text, focus, maxChars = 3500) {
+function relevantPassages(text, focus, maxChars = 3200) {
   const clean = String(text || '');
   if (clean.length <= maxChars) return clean;
   const words = uniqueList(String(focus || '').split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 3));
@@ -2947,7 +3021,8 @@ async function scrapeOneUrl(u, deadline, focus) {
     const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
     const title = titleMatch ? stripHtml(titleMatch[1]).slice(0, 180) : '';
     const subLinks = uniqueList((raw.match(/href=["'](https?:\/\/[^"'#\s]+)["']/gi) || []).map(x => x.slice(6, -1))).slice(0, 5);
-    const content = relevantPassages(stripHtml(raw), focus);
+    const readable = extractReadableWebText(raw) || stripHtml(raw);
+    const content = relevantPassages(readable, focus, 3200);
     return { url: target, title, content: content || 'לא נמצא טקסט קריא', sample_links: subLinks };
   } catch (e) {
     if (isBudget(e)) throw e;
@@ -2961,7 +3036,11 @@ async function runFetchWebpage(args, s, deadline) {
   const focus = args.focus || (s && s.userText) || '';
   const pages = await Promise.all(targets.map(u => scrapeOneUrl(u, deadline, focus)));
   if (pages.every(p => p.error)) return { error: 'לא ניתן היה לקרוא אף אחד מהעמודים', pages };
-  return { scraped_count: pages.filter(p => !p.error).length, pages };
+  return {
+    scraped_count: pages.filter(p => !p.error).length,
+    pages,
+    reading_guidance: 'סכם ונסח את המידע בעברית מדוברת, בהירה ומסודרת לשיחת טלפון. לעולם אל תקריא תפריטים, כותרות שבורות, טבלאות גולמיות או טקסט לא מסודר מהאתר.'
+  };
 }
 
 // ============================================================================
@@ -3168,13 +3247,13 @@ async function runSendEmail(args, s, deadline) {
 
 const CREATE_FILES_EMAIL_DECL = {
   name: 'create_and_email_files',
-  description: 'Create and email Word documents (.docx RTL), HTML pages, separate code/data/text files, complete multi-file software projects, OR existing session files (session_file_ids). Supports bundle_as_zip=true to zip ANY single file or multiple files before emailing, or send_separately=true to attach each file individually.',
+  description: 'Create & email Word (.docx RTL), HTML, separate files, multi-file projects, or session_file_ids. Supports bundle_as_zip or send_separately.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement' },
-      subject: { type: 'STRING', description: 'Email subject in Hebrew' },
-      explanation_hebrew: { type: 'STRING', description: 'Short Hebrew explanation and usage instructions' },
+      action_announcement: { type: 'STRING' },
+      subject: { type: 'STRING' },
+      explanation_hebrew: { type: 'STRING' },
       word_documents: {
         type: 'ARRAY',
         items: {
@@ -3182,8 +3261,8 @@ const CREATE_FILES_EMAIL_DECL = {
           properties: {
             filename: { type: 'STRING' },
             title: { type: 'STRING' },
-            content: { type: 'STRING', description: 'Document content; omit when content_ref is given' },
-            content_ref: { type: 'STRING', description: 'artifact_id to use as the document content' }
+            content: { type: 'STRING' },
+            content_ref: { type: 'STRING' }
           },
           required: ['filename']
         }
@@ -3196,12 +3275,12 @@ const CREATE_FILES_EMAIL_DECL = {
           required: ['path', 'content']
         }
       },
-      project_artifact: { type: 'STRING', description: 'artifact_id whose generated files should be attached' },
-      session_file_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional existing session file IDs (e.g. ["f1","f2"]) to include without recreating' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack ALL attached files (even 1 file, Word docs, HTML, images, or software projects) into a single .zip archive' },
-      send_separately: { type: 'BOOLEAN', description: 'If true (and bundle_as_zip is false), force attaching files separately instead of auto-zipping' },
+      project_artifact: { type: 'STRING' },
+      session_file_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+      bundle_as_zip: { type: 'BOOLEAN', description: 'Pack files (even 1) into a single .zip' },
+      send_separately: { type: 'BOOLEAN' },
       zip_filename: { type: 'STRING' },
-      recipient_email: { type: 'STRING', description: 'Only if explicitly requested' }
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement', 'subject', 'explanation_hebrew']
   }
@@ -3487,19 +3566,19 @@ const quickWebSearchText = async (q, deadline = Date.now() + 18000) => {
 
 const SEARCH_IMAGES_DECL = {
   name: 'search_and_email_images',
-  description: 'Search the web and Instagram for real existing photos (1 to 40 photos, exact requested count, preserving original filenames). Instagram usernames are ALWAYS ASCII English — Hebrew names are automatically resolved to their English @handle via Israeli map, Wikidata, and web search.',
+  description: 'Search web and Instagram for 1-40 real photos (exact requested count, original filenames; resolves Hebrew names to English IG @handle).',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מחפש ברשת ובאינסטגרם תמונות של... ושולח למייל"' },
-      query: { type: 'STRING', description: 'Concise subject name in Hebrew or English (e.g. "נועה קירל" or "הכותל המערבי")' },
-      query_english: { type: 'STRING', description: 'Short 1-4 word English search keywords (e.g. "Noa Kirel", "Western Wall Jerusalem") — NOT a long sentence' },
-      instagram_handle: { type: 'STRING', description: 'Optional ASCII English Instagram username without @ if known (e.g. "noakirel", "omeradam", "yinonmagal"). NEVER pass Hebrew here.' },
-      source_url: { type: 'STRING', description: 'Optional direct public URL (Instagram post, Telegram post, or webpage) to extract photos from' },
-      prefer_instagram: { type: 'BOOLEAN', description: 'Set true when caller asks for Instagram / social media photos' },
-      count: { type: 'INTEGER', description: 'Exact number of photos requested by the caller: 1 to 40 (default 4)' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack found images into a .zip archive before emailing' },
-      recipient_email: { type: 'STRING', description: 'Optional custom recipient email if explicitly requested' }
+      action_announcement: { type: 'STRING' },
+      query: { type: 'STRING', description: 'Subject in Hebrew or English' },
+      query_english: { type: 'STRING', description: 'Short 1-4 English keywords' },
+      instagram_handle: { type: 'STRING', description: 'Optional ASCII English username without @ (never Hebrew)' },
+      source_url: { type: 'STRING', description: 'Optional direct IG/Telegram/web URL' },
+      prefer_instagram: { type: 'BOOLEAN' },
+      count: { type: 'INTEGER', description: 'Exact 1-40 (default 4)' },
+      bundle_as_zip: { type: 'BOOLEAN' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement', 'query']
   }
@@ -3724,20 +3803,20 @@ async function runSearchAndEmailImages(args, s, deadline) {
 // ============================================================================
 const FIND_DOCUMENT_DECL = {
   name: 'find_and_email_document',
-  description: 'Deep search for books, PDFs, EPUBs, or documents across public Telegram channels, Internet Archive, Project Gutenberg, and the open web with automatic Hebrew/English query reformulation, magic-byte PDF verification, automatic PDF splitting (if >16MB or requested), and emailing.',
+  description: 'Search/download/email books, PDFs, EPUBs across public Telegram, Archive.org, Gutenberg & web, with auto Hebrew/English query fallback, PDF splitting (>16MB or on request), and ZIP.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מחפש ומוריד עבורך את הספר בקובץ PDF"' },
-      query: { type: 'STRING', description: 'Book title or document query in Hebrew or English (e.g. "הארי פוטר ואבן החכמים")' },
-      query_english: { type: 'STRING', description: 'Optional English title for wider search fallback (e.g. "Harry Potter and the Philosophers Stone")' },
-      direct_url: { type: 'STRING', description: 'Optional direct PDF/EPUB URL if already known' },
-      prefer_telegram: { type: 'BOOLEAN', description: 'Set true when caller asked to search Telegram for the book/document' },
-      telegram_channel: { type: 'STRING', description: 'Optional specific public Telegram channel username/URL' },
-      split_pdf: { type: 'BOOLEAN', description: 'Force splitting PDF into smaller parts even if under 16MB (splitting happens automatically whenever >16MB!)' },
-      pages_per_part: { type: 'INTEGER', description: 'Optional max pages per split PDF part if caller requested specific page chunks' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'Pack downloaded document(s) into a .zip archive' },
-      recipient_email: { type: 'STRING', description: 'Optional custom recipient email' }
+      action_announcement: { type: 'STRING' },
+      query: { type: 'STRING', description: 'Book/doc title (Hebrew or English)' },
+      query_english: { type: 'STRING' },
+      direct_url: { type: 'STRING' },
+      prefer_telegram: { type: 'BOOLEAN' },
+      telegram_channel: { type: 'STRING' },
+      split_pdf: { type: 'BOOLEAN' },
+      pages_per_part: { type: 'INTEGER' },
+      bundle_as_zip: { type: 'BOOLEAN' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement', 'query']
   }
@@ -3918,22 +3997,22 @@ async function runGenerateAudio(args, s, deadline) {
 // ============================================================================
 const DOWNLOAD_WEBPAGE_DECL = {
   name: 'download_webpage',
-  description: 'Download 1 to 5 websites/webpages as CLEAN readable HTML, FULL original server HTML, or BOTH ("both"|"clean"|"full"), optionally with full OFFLINE Base64 asset inlining (offline_base64=true) or multi-page crawling into a ZIP archive (crawl_links=1..6), OR generate a complete clean HTML status/diagnostics report of the servers (servers_report=true)! Also supports searching a site URL automatically by name via "query".',
+  description: 'Download 1-5 sites/HTML ("both"|"clean"|"full"), optionally offline Base64 (offline_base64), multi-page ZIP (crawl_links=1..6), site lookup by query, or servers HTML status report (servers_report=true).',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד את האתר באריזת Base64 אופליין ושולח למייל"' },
-      url: { type: 'STRING', description: 'Primary http/https URL to download as HTML' },
-      urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional list of up to 5 URLs' },
-      query: { type: 'STRING', description: 'Optional website name or search query (e.g. "כלכליסט", "ויקיפדיה מודיעין עילית") when caller did not give an exact URL' },
-      mode: { type: 'STRING', description: '"both" (saves/emails BOTH clean readable HTML and full raw HTML!), "clean" (clean ad-free/script-free readable HTML), or "full" (complete raw HTML with <base>)' },
-      offline_base64: { type: 'BOOLEAN', description: 'If true, embed external CSS & images as Base64 data URIs directly inside the HTML for 100% offline viewing (SingleFile style!)' },
-      crawl_links: { type: 'INTEGER', description: 'Optional 1 to 6: crawl up to N internal pages from the main site, generate a master index.html, and pack the multi-page site into a .zip archive!' },
-      servers_report: { type: 'BOOLEAN', description: 'Set true when caller asks for a clean & full HTML report of the servers (Nahum main server, fon-downloader, edge cache, Yemot, models & health)' },
-      send_email: { type: 'BOOLEAN', description: 'If true (default), email the downloaded HTML file(s) immediately (with email confirmation)' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, pack the HTML file(s) into a .zip archive' },
-      zip_filename: { type: 'STRING', description: 'Optional ZIP filename' },
-      recipient_email: { type: 'STRING', description: 'Optional recipient email' }
+      action_announcement: { type: 'STRING' },
+      url: { type: 'STRING' },
+      urls: { type: 'ARRAY', items: { type: 'STRING' } },
+      query: { type: 'STRING', description: 'Site name/query when URL unknown' },
+      mode: { type: 'STRING', description: '"both"|"clean"|"full"' },
+      offline_base64: { type: 'BOOLEAN', description: 'Embed CSS/images offline' },
+      crawl_links: { type: 'INTEGER', description: '1-6 internal pages packed in ZIP' },
+      servers_report: { type: 'BOOLEAN', description: 'Generate clean/full server status HTML' },
+      send_email: { type: 'BOOLEAN' },
+      bundle_as_zip: { type: 'BOOLEAN' },
+      zip_filename: { type: 'STRING' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement']
   }
@@ -4226,26 +4305,26 @@ async function runDownloadWebpage(args, s, deadline) {
 
 const MANAGE_SESSION_FILES_DECL = {
   name: 'manage_session_files',
-  description: 'Inspect, read, edit, rename, delete, zip, email, play on phone, or trim/convert files that were ALREADY created/downloaded in this conversation (listed in session context as f1, f2...). ALWAYS use this instead of re-downloading or recreating existing files!',
+  description: 'Operate on existing session files (f1, f2...) WITHOUT re-downloading/re-creating: list, read, edit, rename, delete, zip, email, play, or trim_or_convert.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement of the file action' },
-      action: { type: 'STRING', description: '"list" | "read" | "edit" | "rename" | "delete" | "zip" | "email" | "play" | "trim_or_convert"' },
-      file_id: { type: 'STRING', description: 'Target session file ID (e.g. "f1") or filename' },
-      file_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Multiple session file IDs for "zip" or "email"' },
-      new_filename: { type: 'STRING', description: 'For rename / zip / trim_or_convert' },
-      new_content: { type: 'STRING', description: 'Full replacement text for action="edit"' },
-      append_text: { type: 'STRING', description: 'Text to append for action="edit"' },
-      find_text: { type: 'STRING', description: 'Exact text to replace for action="edit"' },
-      replace_text: { type: 'STRING', description: 'Replacement text for action="edit"' },
-      as_zip: { type: 'BOOLEAN', description: 'For action="email": pack selected file(s) into a .zip before sending' },
-      subject: { type: 'STRING', description: 'Optional email subject for action="email"' },
-      message_body: { type: 'STRING', description: 'Optional Hebrew email body for action="email"' },
-      recipient_email: { type: 'STRING', description: 'Optional recipient email for action="email"' },
-      target_format: { type: 'STRING', description: 'For trim_or_convert: "mp3" | "wav" | "mp4" | "m4a"' },
-      start_sec: { type: 'NUMBER', description: 'Start offset in seconds for trim_or_convert' },
-      duration_sec: { type: 'NUMBER', description: 'Duration in seconds for trim_or_convert' }
+      action_announcement: { type: 'STRING' },
+      action: { type: 'STRING', description: '"list"|"read"|"edit"|"rename"|"delete"|"zip"|"email"|"play"|"trim_or_convert"' },
+      file_id: { type: 'STRING', description: 'ID like "f1" or filename' },
+      file_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+      new_filename: { type: 'STRING' },
+      new_content: { type: 'STRING' },
+      append_text: { type: 'STRING' },
+      find_text: { type: 'STRING' },
+      replace_text: { type: 'STRING' },
+      as_zip: { type: 'BOOLEAN' },
+      subject: { type: 'STRING' },
+      message_body: { type: 'STRING' },
+      recipient_email: { type: 'STRING' },
+      target_format: { type: 'STRING', description: '"mp3"|"wav"|"mp4"|"m4a"' },
+      start_sec: { type: 'NUMBER' },
+      duration_sec: { type: 'NUMBER' }
     },
     required: ['action_announcement', 'action']
   }
@@ -4548,18 +4627,18 @@ async function runManageRenderModels(args, s, deadline) {
 // ---- כלי חיפוש והורדת מדיה עולמית חופשית + שאיבת עומק מטלגרם ואינסטגרם וידאו ----
 const SEARCH_GLOBAL_MEDIA_DECL = {
   name: 'search_global_media',
-  description: 'Deep search for videos/audio/media from PUBLIC Telegram channels (auto-resolves Hebrew names like "ינון מגל" -> @yinonews and scans up to 80 recent posts for videos/docs/photos!), Instagram Reels/videos (auto-resolves Hebrew names to English @username!), AND free global services (Audius, SoundCloud, Internet Archive, Dailymotion, PeerTube). Returned items have item_id ready for play_media_item or email_media!',
+  description: 'Search videos/audio across Telegram, Instagram Reels, TikTok, X (Twitter), Facebook, YouTube, SoundCloud, Audius, Internet Archive, Dailymotion, PeerTube. When source="all" (default) and no platform is specified, searches ALL social networks and global media in parallel! Returns item_id ready for play_media_item/email_media.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "סורק לעומק את ערוץ הטלגרם של ינון מגל ומחפש את הסרטונים האחרונים"' },
-      query: { type: 'STRING', description: 'Person/channel name in Hebrew or English (e.g. "ינון מגל", "עמית סגל"), keyword, OR direct public t.me / instagram.com URL' },
-      media_type: { type: 'STRING', description: '"video", "audio", "photo", "document", or "all" (default "audio", use "video" when caller asks for videos/Reels!)' },
-      source: { type: 'STRING', description: '"telegram", "instagram", "all" (default), "audius", "soundcloud", "archive", "dailymotion", or "peertube"' },
-      telegram_channel: { type: 'STRING', description: 'Optional public Telegram channel username, Hebrew name (e.g. "ינון מגל"), or URL' },
-      instagram_handle: { type: 'STRING', description: 'Optional ASCII English Instagram username without @' },
-      keyword_filter: { type: 'STRING', description: 'Optional keyword to filter posts inside the Telegram channel' },
-      limit: { type: 'INTEGER', description: '1 to 12 (default 6)' }
+      action_announcement: { type: 'STRING', description: 'Masculine Hebrew announcement' },
+      query: { type: 'STRING', description: 'Subject/person name (Hebrew/English) or direct social URL' },
+      media_type: { type: 'STRING', description: '"video"|"audio"|"photo"|"document"|"all"' },
+      source: { type: 'STRING', description: '"all" (default, searches all socials), "telegram", "instagram", "tiktok", "twitter", "facebook", "youtube", "audius", "soundcloud", "archive", "dailymotion", "peertube"' },
+      telegram_channel: { type: 'STRING' },
+      instagram_handle: { type: 'STRING', description: 'ASCII username without @' },
+      keyword_filter: { type: 'STRING' },
+      limit: { type: 'INTEGER', description: '1-12 (default 6)' }
     },
     required: ['action_announcement']
   }
@@ -4567,26 +4646,151 @@ const SEARCH_GLOBAL_MEDIA_DECL = {
 
 async function runSearchGlobalMedia(args, s, deadline) {
   const limit = Math.min(12, Math.max(1, parseInt(args.limit, 10) || 6));
-  const src = String(args.source || 'all').toLowerCase();
+  const src = String(args.source || 'all').toLowerCase().trim();
   const q = String(args.query || '').trim();
-  const mType = String(args.media_type || (/סרטונ|וידאו|קליפ|reel/i.test(q) ? 'video' : 'audio')).toLowerCase();
-  const webFn = queryText => quickWebSearchText(queryText, Math.min(deadline, Date.now() + 14000));
+  const mType = String(args.media_type || (/סרטונ|וידאו|קליפ|reel|פוסט/i.test(q) ? 'video' : 'audio')).toLowerCase();
+  const webFn = queryText => quickWebSearchText(queryText, Math.min(deadline, Date.now() + 12000));
 
   let items = [];
-  let resolvedMeta = {};
+  const resolvedMeta = {};
 
-  // 1. חיפוש עומק בטלגרם ציבורי — גם לפי ערוץ מדויק וגם חיפוש כללי חופשי לפי שם/נושא/אירוע (למשל "נאום נתניהו", "הפגנה בירושלים")!
-  if (src === 'telegram' || args.telegram_channel || /(?:t\.me|telegram\.me)\//i.test(q)) {
+  const isTgReq = src === 'telegram' || Boolean(args.telegram_channel) || /(?:t\.me|telegram\.me)\/|טלגרם/i.test(q);
+  const isIgReq = src === 'instagram' || Boolean(args.instagram_handle) || /instagram\.com|אינסטגרם|רילס/i.test(q);
+  const socialPlat = (src === 'tiktok' || /tiktok\.com|טיקטוק/i.test(q)) ? 'tiktok'
+    : ((src === 'twitter' || src === 'x' || /(?:twitter\.com|x\.com)\/|טוויטר/i.test(q)) ? 'twitter'
+      : ((src === 'facebook' || /(?:facebook\.com|fb\.watch)\/|פייסבוק/i.test(q)) ? 'facebook' : ''));
+  const isYtReq = src === 'youtube' || /(?:youtube\.com|youtu\.be)\/|יוטיוב/i.test(q);
+  const isFreePlat = ['audius', 'soundcloud', 'archive', 'dailymotion', 'peertube'].includes(src);
+  const explicitPlatform = isTgReq || isIgReq || Boolean(socialPlat) || isYtReq || isFreePlat;
+
+  const mapTgItems = (tgItems, fallbackCh) => tgItems.map(p => {
+    const chName = p.channel || fallbackCh || 'telegram';
+    return {
+      id: itemIdFor('tg_' + (p.postSlug || p.title)),
+      type: p.type === 'video' ? 'video' : (p.type === 'audio' ? 'song' : 'telegram_post'),
+      title: p.title,
+      text: p.text,
+      postText: p.postText || p.text || '',
+      postAuthor: `@${chName}`,
+      postDateHe: formatDateHe(p.publishedAtMs || 0),
+      audioUrl: p.videoUrl || p.audioUrl || '',
+      mediaUrl: p.videoUrl || p.audioUrl || '',
+      imageUrl: (p.photos && p.photos[0]) || '',
+      pageUrl: p.pageUrl,
+      youtubeUrl: p.videoUrl || p.pageUrl,
+      source: `Telegram @${chName}`,
+      durationText: p.durationText || '',
+      publishedAtMs: p.publishedAtMs || 0,
+      publishedHe: formatDateHe(p.publishedAtMs || 0),
+      downloadAllowed: !!(p.videoUrl || p.audioUrl || p.hasVideoTag)
+    };
+  });
+
+  const mapIgItems = (igRes) => (igRes.items || []).map(v => ({
+    id: itemIdFor('ig_' + v.code),
+    type: 'video',
+    title: v.title,
+    postText: v.postText || '',
+    postAuthor: igRes.handle ? `@${igRes.handle}` : '',
+    audioUrl: '',
+    mediaUrl: '',
+    pageUrl: v.url,
+    youtubeUrl: v.url,
+    source: igRes.handle ? `Instagram @${igRes.handle}` : 'Instagram',
+    downloadAllowed: true
+  }));
+
+  const mapSocialItems = (plat, spRes) => {
+    const platLabel = plat === 'twitter' ? 'X (Twitter)' : (plat === 'tiktok' ? 'TikTok' : 'Facebook');
+    return (spRes.items || []).map(v => ({
+      id: itemIdFor(`${plat}_` + v.url),
+      type: 'video',
+      title: v.title,
+      postText: v.postText || '',
+      postAuthor: v.author || '',
+      postDateHe: v.dateStr || '',
+      audioUrl: v.directVideoUrl || '',
+      mediaUrl: v.directVideoUrl || '',
+      pageUrl: v.url,
+      youtubeUrl: v.url,
+      allVideoUrls: v.allVideoUrls || [],
+      allPhotoUrls: v.allPhotoUrls || [],
+      source: v.author ? `${platLabel} ${v.author}` : platLabel,
+      downloadAllowed: true
+    }));
+  };
+
+  const mapYtItems = (ytHits) => (Array.isArray(ytHits) ? ytHits : []).map(hit => {
+    const hitUrl = hit.youtubeUrl || hit.url || '';
+    const hitVid = hit.videoId || hit.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(hitUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+    const resolvedUrl = hitUrl || `https://www.youtube.com/watch?v=${hitVid}`;
+    return {
+      id: `yt_${hitVid}`,
+      type: 'youtube',
+      title: clip(hit.title || q, 90),
+      youtubeUrl: resolvedUrl,
+      pageUrl: resolvedUrl,
+      audioUrl: '',
+      source: hit.channel || hit.author || 'YouTube',
+      durationText: hit.durationText || '',
+      downloadAllowed: true
+    };
+  });
+
+  if (!explicitPlatform && q) {
+    // 0. חיפוש חוצה-פלטפורמות מקבילי בכל הרשתות הזמינות כשלא צוינה רשת ספציפית!
+    const fanDeadline = Math.min(deadline, Date.now() + 10000);
+    const bounded = (p, fb) => Promise.race([p, sleep(Math.max(2500, fanDeadline - Date.now())).then(() => fb)]).catch(() => fb);
+    const tgFilter = mType === 'video' ? 'video' : (mType === 'photo' ? 'photo' : (mType === 'document' ? 'document' : 'all'));
+    const perLimit = Math.min(5, Math.max(3, Math.ceil(limit / 2)));
+    const newest = /אחרונ|חדש/i.test(q);
+
+    const [tgRes, igRes, ttRes, twRes, fbRes, ytRes, globalRes] = await Promise.all([
+      bounded(searchTelegramGlobalVideos({ query: [q, args.keyword_filter].filter(Boolean).join(' '), mediaType: tgFilter, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+      bounded(searchInstagramVideos({ query: q, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+      bounded(searchSocialPlatformVideos({ platform: 'tiktok', query: q, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+      bounded(searchSocialPlatformVideos({ platform: 'twitter', query: q, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+      bounded(searchSocialPlatformVideos({ platform: 'facebook', query: q, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+      bounded(searchYoutubeVideos(q, { limit: perLimit, newestFirst: newest }), []),
+      bounded(searchGlobalMedia({ query: q, mediaType: mType, source: 'all', limit: perLimit }), [])
+    ]);
+
+    const namedBuckets = [
+      { plat: 'Telegram', list: mapTgItems(tgRes.items || [], '') },
+      { plat: 'Instagram', list: mapIgItems(igRes) },
+      { plat: 'X (Twitter)', list: mapSocialItems('twitter', twRes) },
+      { plat: 'TikTok', list: mapSocialItems('tiktok', ttRes) },
+      { plat: 'Facebook', list: mapSocialItems('facebook', fbRes) },
+      { plat: 'YouTube', list: mapYtItems(ytRes) },
+      { plat: 'Global Free Media', list: Array.isArray(globalRes) ? globalRes : [] }
+    ];
+    resolvedMeta.platforms_searched = namedBuckets.map(b => b.plat);
+    resolvedMeta.platforms_with_hits = namedBuckets.filter(b => b.list.length > 0).map(b => b.plat);
+
+    const seenKeys = new Set();
+    let round = 0;
+    while (items.length < limit && round < 8) {
+      let added = false;
+      for (const b of namedBuckets) {
+        const candidate = b.list[round];
+        if (!candidate) continue;
+        const k = String(candidate.pageUrl || candidate.id || candidate.title || '').toLowerCase();
+        if (k && !seenKeys.has(k) && items.length < limit) {
+          seenKeys.add(k);
+          items.push(candidate);
+          added = true;
+        }
+      }
+      if (!added) break;
+      round++;
+    }
+  } else if (isTgReq) {
     const mediaFilter = mType === 'video' ? 'video' : (mType === 'photo' ? 'photo' : (mType === 'document' ? 'document' : 'all'));
     let tgItems = [];
     if (args.telegram_channel) {
       const kw = String(args.keyword_filter || (q && q !== args.telegram_channel ? q : '')).trim();
       const tgRes = await deepScrapeTelegramChannel(String(args.telegram_channel).trim(), {
-        keyword: kw,
-        mediaType: mediaFilter,
-        limit,
-        maxPages: 4,
-        webSearchFn: webFn
+        keyword: kw, mediaType: mediaFilter, limit, maxPages: 4, webSearchFn: webFn
       }).catch(() => ({ items: [] }));
       if (tgRes.channel) resolvedMeta.telegram_channel = '@' + tgRes.channel;
       tgItems = tgRes.items || [];
@@ -4594,99 +4798,28 @@ async function runSearchGlobalMedia(args, s, deadline) {
     if (!tgItems.length && (q || args.telegram_channel)) {
       const gRes = await searchTelegramGlobalVideos({
         query: [args.telegram_channel, q, args.keyword_filter].filter(Boolean).join(' '),
-        mediaType: mediaFilter,
-        limit,
-        webSearchFn: webFn
+        mediaType: mediaFilter, limit, webSearchFn: webFn
       }).catch(() => ({ items: [], channelsSearched: [] }));
       if (gRes.channel) resolvedMeta.telegram_channel = '@' + gRes.channel;
       else if (gRes.channelsSearched && gRes.channelsSearched.length) resolvedMeta.telegram_channels = gRes.channelsSearched.map(c => '@' + c);
       tgItems = gRes.items || [];
     }
-    for (const p of tgItems) {
-      const chName = p.channel || (resolvedMeta.telegram_channel ? resolvedMeta.telegram_channel.replace(/^@/, '') : 'telegram');
-      items.push({
-        id: itemIdFor('tg_' + (p.postSlug || p.title)),
-        type: p.type === 'video' ? 'video' : (p.type === 'audio' ? 'song' : 'telegram_post'),
-        title: p.title,
-        text: p.text,
-        postText: p.postText || p.text || '',
-        postAuthor: `@${chName}`,
-        postDateHe: formatDateHe(p.publishedAtMs || 0),
-        audioUrl: p.videoUrl || p.audioUrl || '',
-        mediaUrl: p.videoUrl || p.audioUrl || '',
-        imageUrl: (p.photos && p.photos[0]) || '',
-        pageUrl: p.pageUrl,
-        youtubeUrl: p.videoUrl || p.pageUrl, // direct MP4 from cdn*.telesco.pe when available, or t.me post URL!
-        source: `Telegram @${chName}`,
-        durationText: p.durationText || '',
-        publishedAtMs: p.publishedAtMs || 0,
-        publishedHe: formatDateHe(p.publishedAtMs || 0),
-        downloadAllowed: !!(p.videoUrl || p.audioUrl || p.hasVideoTag)
-      });
-    }
-  }
-
-  // 2. חיפוש וידאו / Reels באינסטגרם (המרה אוטומטית לשם משתמש באנגלית בלבד!)
-  if (src === 'instagram' || /instagram\.com/i.test(q)) {
+    items = mapTgItems(tgItems, resolvedMeta.telegram_channel ? resolvedMeta.telegram_channel.replace(/^@/, '') : '');
+  } else if (isIgReq) {
     const igRes = await searchInstagramVideos({
-      query: q,
-      instagramHandle: String(args.instagram_handle || '').trim(),
-      limit,
-      webSearchFn: webFn
+      query: q, instagramHandle: String(args.instagram_handle || '').trim(), limit, webSearchFn: webFn
     });
     if (igRes.handle) resolvedMeta.instagram_handle = '@' + igRes.handle;
-    for (const v of (igRes.items || [])) {
-      items.push({
-        id: itemIdFor('ig_' + v.code),
-        type: 'video',
-        title: v.title,
-        postText: v.postText || '',
-        postAuthor: igRes.handle ? `@${igRes.handle}` : '',
-        audioUrl: '',
-        mediaUrl: '',
-        pageUrl: v.url,
-        youtubeUrl: v.url, // downloadable via fon-downloader (yt-dlp supports Instagram Reels!)
-        source: igRes.handle ? `Instagram @${igRes.handle}` : 'Instagram',
-        downloadAllowed: true
-      });
-    }
-  }
-
-  // 2.5 חיפוש וידאו + פוסט מקורי ב-TikTok, X (Twitter) ו-Facebook ציבוריים!
-  const socialPlat = (src === 'tiktok' || /tiktok\.com|טיקטוק/i.test(q)) ? 'tiktok'
-    : ((src === 'twitter' || src === 'x' || /(?:twitter\.com|x\.com)\/|טוויטר/i.test(q)) ? 'twitter'
-      : ((src === 'facebook' || /(?:facebook\.com|fb\.watch)\/|פייסבוק/i.test(q)) ? 'facebook' : ''));
-  if (!items.length && socialPlat) {
+    items = mapIgItems(igRes);
+  } else if (socialPlat) {
     const spRes = await searchSocialPlatformVideos({ platform: socialPlat, query: q, limit, webSearchFn: webFn }).catch(() => ({ items: [] }));
-    const platLabel = socialPlat === 'twitter' ? 'X (Twitter)' : (socialPlat === 'tiktok' ? 'TikTok' : 'Facebook');
-    for (const v of (spRes.items || [])) {
-      items.push({
-        id: itemIdFor(`${socialPlat}_` + v.url),
-        type: 'video',
-        title: v.title,
-        postText: v.postText || '',
-        postAuthor: v.author || '',
-        postDateHe: v.dateStr || '',
-        audioUrl: v.directVideoUrl || '',
-        mediaUrl: v.directVideoUrl || '',
-        pageUrl: v.url,
-        youtubeUrl: v.url,
-        allVideoUrls: v.allVideoUrls || [],
-        allPhotoUrls: v.allPhotoUrls || [],
-        source: v.author ? `${platLabel} ${v.author}` : platLabel,
-        downloadAllowed: true
-      });
-    }
-  }
-
-  // 3. מקורות מדיה חופשיים עולמיים (Audius, SoundCloud, Internet Archive, Dailymotion, PeerTube)
-  if (!items.length && !['telegram', 'instagram', 'tiktok', 'twitter', 'x', 'facebook'].includes(src)) {
+    items = mapSocialItems(socialPlat, spRes);
+  } else if (isYtReq) {
+    const ytHits = await searchYoutubeVideos(q, { limit, newestFirst: /אחרונ|חדש/i.test(q) }).catch(() => []);
+    items = mapYtItems(ytHits);
+  } else {
     items = await searchGlobalMedia({
-      query: q,
-      mediaType: mType,
-      source: src,
-      telegramChannel: args.telegram_channel || '',
-      limit
+      query: q, mediaType: mType, source: src, telegramChannel: args.telegram_channel || '', limit
     });
   }
 
@@ -4694,7 +4827,7 @@ async function runSearchGlobalMedia(args, s, deadline) {
     return {
       status: 'not_found',
       ...resolvedMeta,
-      message: `לא נמצאו תוצאות מתאימות (${src === 'telegram' ? 'בטלגרם' : (src === 'instagram' ? 'באינסטגרם' : (socialPlat || 'במקורות המדיה החופשיים'))}).`
+      message: `לא נמצאו תוצאות מתאימות (${isTgReq ? 'בטלגרם' : (isIgReq ? 'באינסטגרם' : (socialPlat || (isYtReq ? 'ביוטיוב' : 'בכל הרשתות החברתיות והמדיה החופשית')))}).`
     };
   }
   await rememberFoundItems(s, items);
@@ -5010,25 +5143,25 @@ const MY_LIBRARY_DECL = {
 
 const EMAIL_MEDIA_DECL = {
   name: 'email_media',
-  description: 'Download and email ONE or MULTIPLE (up to 10!) songs, podcasts, YouTube videos, Instagram Reels, TikTok, X (Twitter), Facebook, or public Telegram videos (MP4) / audios (MP3) in a single call! Automatically attaches the full original post/tweet text AND an album_index.html for multi-video downloads! Pass item_ids (array) OR count (1-10) + source ("telegram"|"instagram"|"tiktok"|"twitter"|"facebook"|"youtube") + telegram_channel/instagram_handle/query. ONLY set transcribe_and_summarize=true if caller EXPLICITLY asked to transcribe/summarize the videos.',
+  description: 'Download & email 1-10 videos/audios (Telegram, Instagram, TikTok, X, Facebook, YouTube, SoundCloud) with post text & album_index.html. Supports item_ids, urls, or query+source+count. Only set transcribe_and_summarize=true if explicitly requested.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מוריד סרטונים יחד עם הפוסטים המקוריים ושולח למייל"' },
-      item_id: { type: 'STRING', description: 'Single item_id if emailing 1 item' },
-      item_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Array of 2 to 10 item_id values to download and email multiple videos/audios together!' },
-      youtube_url: { type: 'STRING', description: 'Direct media URL (YouTube, Telegram t.me, Instagram reel/p, TikTok, X/Twitter status, Facebook reel/watch, SoundCloud, etc.)' },
-      urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional array of direct media URLs (up to 10)' },
-      query: { type: 'STRING', description: 'Topic/person/video search query (e.g. "ינון מגל", "ירושלים", "נועה קירל") when item_ids are not yet held' },
-      source: { type: 'STRING', description: 'Optional source hint: "telegram", "instagram", "tiktok", "twitter", "facebook", "youtube", or "all"' },
-      telegram_channel: { type: 'STRING', description: 'Optional public Telegram channel username or Hebrew name (e.g. "ינון מגל" -> @yinonews)' },
-      instagram_handle: { type: 'STRING', description: 'Optional ASCII English Instagram username without @ (e.g. "noakirel", "yinonmagal", "kan_news")' },
-      count: { type: 'INTEGER', description: 'Number of videos/audios to download and email: 1 to 10 (default 1, set 5 if caller asked for 5 videos!)' },
-      media_type: { type: 'STRING', description: '"video" (MP4) or "audio" (MP3, default unless caller asked for videos/סרטונים/רילס)' },
-      quality: { type: 'STRING', description: 'For video: "360p", "480p" (default), "720p", or "1080p"' },
-      transcribe_and_summarize: { type: 'BOOLEAN', description: 'ONLY set true if caller EXPLICITLY asked to transcribe or summarize what was said in the video(s)!' },
-      bundle_as_zip: { type: 'BOOLEAN', description: 'If true, wrap downloaded files into a .zip archive before emailing' },
-      recipient_email: { type: 'STRING', description: 'Only if explicitly requested' }
+      action_announcement: { type: 'STRING', description: 'Masculine Hebrew status' },
+      item_id: { type: 'STRING' },
+      item_ids: { type: 'ARRAY', items: { type: 'STRING' }, description: '2-10 item_id values' },
+      youtube_url: { type: 'STRING', description: 'Direct media/social URL' },
+      urls: { type: 'ARRAY', items: { type: 'STRING' } },
+      query: { type: 'STRING' },
+      source: { type: 'STRING', description: '"all" (default, searches all socials), "telegram", "instagram", "tiktok", "twitter", "facebook", "youtube"' },
+      telegram_channel: { type: 'STRING' },
+      instagram_handle: { type: 'STRING', description: 'ASCII username without @' },
+      count: { type: 'INTEGER', description: '1-10 (default 1)' },
+      media_type: { type: 'STRING', description: '"video"|"audio"' },
+      quality: { type: 'STRING', description: '"360p"|"480p"|"720p"|"1080p"' },
+      transcribe_and_summarize: { type: 'BOOLEAN', description: 'True ONLY when explicitly requested' },
+      bundle_as_zip: { type: 'BOOLEAN' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement']
   }
@@ -5036,18 +5169,18 @@ const EMAIL_MEDIA_DECL = {
 
 const SUMMARIZE_VIDEO_DECL = {
   name: 'summarize_video',
-  description: 'ONLY use when the caller EXPLICITLY asks to transcribe or summarize what is said inside a video (Telegram, Instagram Reel, TikTok, X/Twitter, Facebook, or YouTube). Extracts audio via ffmpeg, transcribes free via Groq Whisper, returns a concise Hebrew spoken summary, and optionally emails the full transcript + summary.',
+  description: 'Transcribe & summarize a video ONLY when explicitly requested (Telegram, IG, TikTok, X, FB, YouTube).',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement in masculine form, e.g. "מתמלל ומסכם עבורך את מה שנאמר בסרטון"' },
-      item_id: { type: 'STRING', description: 'Optional item_id from previous search' },
-      url: { type: 'STRING', description: 'Optional direct video URL (Telegram, Instagram, TikTok, Twitter/X, Facebook, YouTube)' },
-      query: { type: 'STRING', description: 'Optional search query to locate the requested video (e.g. "הסרטון האחרון של ינון מגל")' },
-      source: { type: 'STRING', description: 'Optional source hint: "telegram"|"instagram"|"tiktok"|"twitter"|"facebook"|"youtube"' },
-      telegram_channel: { type: 'STRING', description: 'Optional Telegram channel name/username' },
-      send_email: { type: 'BOOLEAN', description: 'If true, also email the full transcript + summary' },
-      recipient_email: { type: 'STRING', description: 'Optional recipient email' }
+      action_announcement: { type: 'STRING' },
+      item_id: { type: 'STRING' },
+      url: { type: 'STRING' },
+      query: { type: 'STRING' },
+      source: { type: 'STRING', description: '"all"|"telegram"|"instagram"|"tiktok"|"twitter"|"facebook"|"youtube"' },
+      telegram_channel: { type: 'STRING' },
+      send_email: { type: 'BOOLEAN' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement']
   }
@@ -5055,16 +5188,16 @@ const SUMMARIZE_VIDEO_DECL = {
 
 const FOLLOW_SOCIAL_TOPIC_DECL = {
   name: 'follow_social_topic',
-  description: 'Manage permanent subscriptions/follows for Telegram channels or keyword topics (e.g. "תעקוב אחרי ינון מגל", "תעיר אותי בצנתוק כשעולה בטלגרם סרטון על..."). Caller can also manage and cancel these anytime in Shortcuts Hub (extension 8, key 7).',
+  description: 'Manage permanent Telegram/topic follows ("add","list","remove","check_now"). Manageable in ext 8 key 7.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Short masculine Hebrew announcement' },
-      action: { type: 'STRING', description: '"add" (default), "list", "remove", or "check_now"' },
-      telegram_channel: { type: 'STRING', description: 'Optional Telegram channel name/username (e.g. "ינון מגל", "עמית סגל", "yinonews")' },
-      keyword: { type: 'STRING', description: 'Optional keyword/topic to watch for (e.g. "ירושלים", "נתניהו", "הפגנה")' },
-      notify: { type: 'STRING', description: '"tzintuk" (callback ring, default), "email" (email new videos+posts), or "both"' },
-      follow_id: { type: 'STRING', description: 'For action="remove": optional id or label/channel/keyword to remove' }
+      action_announcement: { type: 'STRING' },
+      action: { type: 'STRING', description: '"add"|"list"|"remove"|"check_now"' },
+      telegram_channel: { type: 'STRING' },
+      keyword: { type: 'STRING' },
+      notify: { type: 'STRING', description: '"tzintuk"|"email"|"both"' },
+      follow_id: { type: 'STRING' }
     },
     required: ['action_announcement']
   }
@@ -5072,7 +5205,7 @@ const FOLLOW_SOCIAL_TOPIC_DECL = {
 
 const FOLLOW_ARTIST_DECL = {
   name: 'follow_artist',
-  description: 'Follow an artist: the caller gets a callback ring (tzintuk) when a new full single is published. Or unfollow.',
+  description: 'Follow artist for free tzintuk on new releases, or unfollow.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -5087,20 +5220,20 @@ const FOLLOW_ARTIST_DECL = {
 
 const RECORD_LIVE_STREAM_DECL = {
   name: 'record_live_stream',
-  description: 'Record a live radio station (1-8) or live TV news channel (14, 11, 12, 13) either NOW ("start") or SCHEDULED for a future time with automatic Yemot server wake-up ("schedule"). Supports audio (MP3) OR TV video recording in selectable qualities ("360p", "480p", "720p", "1080p", "source"). Can also list/cancel scheduled recordings, check status, or stop active recordings.',
+  description: 'Record live radio (1-8) or TV news (14,11,12,13) NOW ("start") or FUTURE ("schedule" with Yemot wake-up) in audio MP3 or video MP4 ("360p".."source"). Also "list_scheduled","cancel_scheduled","status","stop".',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "מתזמנת הקלטת וידאו של ערוץ 14 לשעה 20:00"' },
-      action: { type: 'STRING', description: '"start" (default), "schedule", "list_scheduled", "cancel_scheduled", "status", or "stop"' },
-      station: { type: 'STRING', description: 'Radio station or TV news channel: "tv14", "tv11", "tv12", "tv13", or radio "1"-"8" / station name' },
-      minutes: { type: 'INTEGER', description: 'Recording duration in minutes, 1 to 1000' },
-      start_time: { type: 'STRING', description: 'For action="schedule": future Israel time (e.g. "20:00", "מחר 08:00", "+30m", or ISO-8601)' },
-      schedule_id: { type: 'STRING', description: 'For action="cancel_scheduled": ID of scheduled recording to cancel' },
-      media_mode: { type: 'STRING', description: '"audio" (MP3, default for radio) or "video" (MP4 video recording for TV channels 14/11/12/13)' },
-      video_quality: { type: 'STRING', description: 'For video recording: "360p", "480p" (default), "720p", "1080p", or "source"' },
-      delivery: { type: 'STRING', description: '"save" (personal library, default for audio), "email" (send MP3/MP4 when done), or "both"' },
-      recipient_email: { type: 'STRING', description: 'Only if caller specified a custom email address' }
+      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "מתזמן הקלטת וידאו של ערוץ 14 לשעה 20:00"' },
+      action: { type: 'STRING', description: '"start"|"schedule"|"list_scheduled"|"cancel_scheduled"|"status"|"stop"' },
+      station: { type: 'STRING', description: '"tv14","tv11","tv12","tv13", or radio "1"-"8"' },
+      minutes: { type: 'INTEGER', description: '1-1000' },
+      start_time: { type: 'STRING', description: 'Future Israel time e.g. "20:00","מחר 08:00","+30m"' },
+      schedule_id: { type: 'STRING' },
+      media_mode: { type: 'STRING', description: '"audio"|"video"' },
+      video_quality: { type: 'STRING', description: '"360p"|"480p"|"720p"|"1080p"|"source"' },
+      delivery: { type: 'STRING', description: '"save"|"email"|"both"' },
+      recipient_email: { type: 'STRING' }
     },
     required: ['action_announcement']
   }
@@ -6345,7 +6478,115 @@ async function resolveMediaItemsList(args, sOrTurn, deadline) {
     }
   }
 
-  // 5. חיפוש יוטיוב (אחד או עד count סרטונים!)
+  // 4.7 חיפוש מקבילי אוטומטי בכל הרשתות החברתיות + יוטיוב (כשלא צוינה רשת ספציפית!)
+  if (!resolved.length && query && (!srcHint || srcHint === 'all' || srcHint === 'auto') && !tgChannel && !igHandle && !socialPlat && !/יוטיוב|youtube/i.test(query)) {
+    const fanDeadline = Math.min(deadline, Date.now() + 10500);
+    const bounded = (p, fb) => Promise.race([p, sleep(Math.max(2500, fanDeadline - Date.now())).then(() => fb)]).catch(() => fb);
+    const perLimit = Math.min(6, Math.max(count, 3));
+    const newest = /אחרונ|חדש/i.test(query);
+
+    if (mediaType === 'video') {
+      const [tgR, igR, ttR, twR, fbR, ytR] = await Promise.all([
+        bounded(searchTelegramGlobalVideos({ query, mediaType: 'video', limit: perLimit, webSearchFn: webFn }), { items: [] }),
+        bounded(searchInstagramVideos({ query, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+        bounded(searchSocialPlatformVideos({ platform: 'tiktok', query, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+        bounded(searchSocialPlatformVideos({ platform: 'twitter', query, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+        bounded(searchSocialPlatformVideos({ platform: 'facebook', query, limit: perLimit, webSearchFn: webFn }), { items: [] }),
+        bounded(searchYoutubeVideos(query, { limit: perLimit, newestFirst: newest }), [])
+      ]);
+      const buckets = [
+        (tgR.items || []).map(p => {
+          const chName = p.channel || 'telegram';
+          return {
+            id: itemIdFor('tg_' + (p.postSlug || p.title)), type: 'video', title: p.title,
+            text: p.text || '', postText: p.postText || p.text || '', postAuthor: `@${chName}`,
+            postDateHe: formatDateHe(p.publishedAtMs || 0), audioUrl: p.videoUrl || '', mediaUrl: p.videoUrl || '',
+            pageUrl: p.pageUrl, youtubeUrl: p.videoUrl || p.pageUrl, source: `Telegram @${chName}`, downloadAllowed: true
+          };
+        }),
+        (igR.items || []).map(v => ({
+          id: itemIdFor('ig_' + v.code), type: 'video', title: v.title, postText: v.postText || '',
+          postAuthor: igR.handle ? `@${igR.handle}` : '', audioUrl: '', mediaUrl: '', pageUrl: v.url,
+          youtubeUrl: v.url, source: igR.handle ? `Instagram @${igR.handle}` : 'Instagram', downloadAllowed: true
+        })),
+        (twR.items || []).map(v => ({
+          id: itemIdFor('twitter_' + v.url), type: 'video', title: v.title, postText: v.postText || '',
+          postAuthor: v.author || '', postDateHe: v.dateStr || '', audioUrl: v.directVideoUrl || '', mediaUrl: v.directVideoUrl || '',
+          pageUrl: v.url, youtubeUrl: v.url, source: v.author ? `X ${v.author}` : 'X (Twitter)', downloadAllowed: true
+        })),
+        (ttR.items || []).map(v => ({
+          id: itemIdFor('tiktok_' + v.url), type: 'video', title: v.title, postText: v.postText || '',
+          postAuthor: v.author || '', postDateHe: v.dateStr || '', audioUrl: v.directVideoUrl || '', mediaUrl: v.directVideoUrl || '',
+          pageUrl: v.url, youtubeUrl: v.url, source: v.author ? `TikTok ${v.author}` : 'TikTok', downloadAllowed: true
+        })),
+        (fbR.items || []).map(v => ({
+          id: itemIdFor('facebook_' + v.url), type: 'video', title: v.title, postText: v.postText || '',
+          postAuthor: v.author || '', postDateHe: v.dateStr || '', audioUrl: v.directVideoUrl || '', mediaUrl: v.directVideoUrl || '',
+          pageUrl: v.url, youtubeUrl: v.url, source: v.author ? `Facebook ${v.author}` : 'Facebook', downloadAllowed: true
+        })),
+        (Array.isArray(ytR) ? ytR : []).map(hit => {
+          const hitUrl = hit.youtubeUrl || hit.url || '';
+          const hitVid = hit.videoId || hit.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(hitUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+          const resolvedUrl = hitUrl || `https://www.youtube.com/watch?v=${hitVid}`;
+          return {
+            id: `yt_${hitVid}`, type: 'youtube', title: clip(hit.title || query, 90),
+            youtubeUrl: resolvedUrl, pageUrl: resolvedUrl, audioUrl: '',
+            source: hit.channel || hit.author || 'YouTube', downloadAllowed: true
+          };
+        })
+      ].filter(b => b.length > 0);
+
+      const cap = Math.min(10, Math.max(count + 2, count));
+      let round = 0;
+      while (resolved.length < cap && round < 10) {
+        let added = false;
+        for (const b of buckets) {
+          if (b[round] && resolved.length < cap) { pushItem(b[round]); added = true; }
+        }
+        if (!added) break;
+        round++;
+      }
+    } else {
+      const [songsR, ytR, tgR] = await Promise.all([
+        bounded(findFullSongs({ title: query, limit: perLimit }), { songs: [] }),
+        bounded(searchYoutubeVideos(query, { limit: perLimit, newestFirst: newest }), []),
+        bounded(searchTelegramGlobalVideos({ query, mediaType: 'all', limit: perLimit, webSearchFn: webFn }), { items: [] })
+      ]);
+      const buckets = [
+        (songsR && Array.isArray(songsR.songs) ? songsR.songs : []),
+        (Array.isArray(ytR) ? ytR : []).map(hit => {
+          const hitUrl = hit.youtubeUrl || hit.url || '';
+          const hitVid = hit.videoId || hit.id || ((/(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(hitUrl) || [])[1]) || crypto.randomBytes(4).toString('hex');
+          const resolvedUrl = hitUrl || `https://www.youtube.com/watch?v=${hitVid}`;
+          return {
+            id: `yt_${hitVid}`, type: 'youtube', title: clip(hit.title || query, 90),
+            youtubeUrl: resolvedUrl, pageUrl: resolvedUrl, audioUrl: '',
+            source: hit.channel || hit.author || 'YouTube', downloadAllowed: true
+          };
+        }),
+        (tgR.items || []).map(p => {
+          const chName = p.channel || 'telegram';
+          return {
+            id: itemIdFor('tg_' + (p.postSlug || p.title)), type: p.type === 'video' ? 'video' : 'song',
+            title: p.title, text: p.text || '', postText: p.postText || p.text || '', postAuthor: `@${chName}`,
+            audioUrl: p.audioUrl || p.videoUrl || '', mediaUrl: p.videoUrl || p.audioUrl || '',
+            pageUrl: p.pageUrl, youtubeUrl: p.videoUrl || p.pageUrl, source: `Telegram @${chName}`, downloadAllowed: true
+          };
+        })
+      ].filter(b => b.length > 0);
+      let round = 0;
+      while (resolved.length < count && round < 10) {
+        let added = false;
+        for (const b of buckets) {
+          if (b[round] && resolved.length < count) { pushItem(b[round]); added = true; }
+        }
+        if (!added) break;
+        round++;
+      }
+    }
+  }
+
+  // 5. חיפוש יוטיוב (כשביקשו יוטיוב במפורש או כגיבוי)
   if (!resolved.length && query) {
     try {
       const ytHits = await searchYoutubeVideos(query, { limit: Math.max(count, 3), newestFirst: /אחרונ|חדש/i.test(query) });
@@ -7387,30 +7628,30 @@ async function checkFollows() {
 // ============================================================================
 const SAVE_MEMORY_DECL = {
   name: 'save_caller_memory',
-  description: 'Save caller facts, default email, saved places (home/work), saved transit routes, voice-configured speed-dial shortcuts & multi-step macro routines (keys 1-8), email contacts, personal lists, or timed callback reminders.',
+  description: 'Save caller facts, default email, places, routes, voice shortcuts/routines (keys 1-8), contacts, lists, or reminders.',
   parameters: {
     type: 'OBJECT',
     properties: {
       action_announcement: { type: 'STRING' },
-      fact: { type: 'STRING', description: 'Key:value fact in Hebrew (e.g. "שם: משה")' },
-      my_email: { type: 'STRING', description: 'Caller own email to use by default' },
-      place_label: { type: 'STRING', description: 'Saved place name, e.g. "בית", "עבודה"' },
-      place_address: { type: 'STRING', description: 'Full address in Israel (or "delete" to remove)' },
-      route_name: { type: 'STRING', description: 'Saved route label, e.g. "לעבודה" (saves last route if origin/destination omitted, or "delete" in route_destination)' },
+      fact: { type: 'STRING', description: '"Key: value" in Hebrew' },
+      my_email: { type: 'STRING', description: 'Caller default email' },
+      place_label: { type: 'STRING', description: 'Place label ("בית","עבודה")' },
+      place_address: { type: 'STRING', description: 'Address in Israel or "delete"' },
+      route_name: { type: 'STRING', description: 'Route label; omits origin/dest to save last route' },
       route_origin: { type: 'STRING' },
-      route_destination: { type: 'STRING' },
-      shortcut_key: { type: 'STRING', description: 'Speed-dial key "1" to "8" for caller voice shortcuts & multi-step routines (קיצורי מקשים ושגרות)' },
-      shortcut_prompt: { type: 'STRING', description: 'Hebrew command or question to run when caller presses this shortcut key (or "delete" to remove)' },
-      shortcut_steps: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional list of 2-6 chained steps for a multi-step macro routine, e.g. ["בדוק זמן אמת בתחנה 61518", "בדוק מזג אוויר היום", "בדוק שער הדולר"]' },
-      shortcut_label: { type: 'STRING', description: 'Short Hebrew spoken label for the shortcut menu, e.g. "שגרת יציאה לעבודה"' },
-      contact_name: { type: 'STRING', description: 'Contact label for email, e.g. "אשתי", "משרד"' },
+      route_destination: { type: 'STRING', description: 'Destination or "delete"' },
+      shortcut_key: { type: 'STRING', description: 'Key "1".."8"' },
+      shortcut_prompt: { type: 'STRING', description: 'Command or "delete"' },
+      shortcut_steps: { type: 'ARRAY', items: { type: 'STRING' }, description: '2-6 macro routine steps' },
+      shortcut_label: { type: 'STRING', description: 'Short Hebrew menu label' },
+      contact_name: { type: 'STRING' },
       contact_email: { type: 'STRING' },
-      list_name: { type: 'STRING', description: 'List name, e.g. "קניות"' },
+      list_name: { type: 'STRING' },
       list_item: { type: 'STRING' },
-      list_action: { type: 'STRING', description: '"add" (default), "remove", or "clear"' },
-      reminder_text: { type: 'STRING', description: 'Reminder message to ring back with' },
-      reminder_time: { type: 'STRING', description: '"HH:MM", "+30m", or ISO-8601' },
-      clear_all: { type: 'BOOLEAN', description: 'True ONLY if caller asked to clear all saved facts' }
+      list_action: { type: 'STRING', description: '"add"|"remove"|"clear"' },
+      reminder_text: { type: 'STRING' },
+      reminder_time: { type: 'STRING', description: '"HH:MM", "+30m", ISO' },
+      clear_all: { type: 'BOOLEAN' }
     },
     required: ['action_announcement']
   }
@@ -7635,7 +7876,7 @@ function launchDetachedBackgroundAgent({ phone, originConvId, historySnapshot, s
 // ============================================================================
 const LOAD_TOOLS_DECL = {
   name: 'load_tools',
-  description: 'Load more tools when the current ones are not enough. Groups: "transit" (routes, places), "media" (songs, podcasts, player, library), "production" (deep reasoning, documents, email, images, audio, background tasks).',
+  description: 'Load tool group: "transit", "audio_live" (songs, podcasts, live radio/TV, player, recordings), "social_dl" (Telegram/IG/TikTok/X/FB/YouTube, video summary, books, follows), "production" (files, code, Word, ZIP, web HTML, images, email, deep reasoning, bg task), or "memory" (save facts, email, places, routes, shortcuts, lists, reminders).',
   parameters: {
     type: 'OBJECT',
     properties: { action_announcement: { type: 'STRING' }, group: { type: 'STRING' } },
@@ -7645,64 +7886,96 @@ const LOAD_TOOLS_DECL = {
 
 const REGISTER_TZINTUK_DECL = {
   name: 'register_tzintuk',
-  description: 'Check free Yemot tzintuk registration status ("status"), send a test callback ring ("test"), or transfer caller to free 1-click Yemot tzintuk registration ("register", default).',
+  description: 'Manage free Yemot callback alerts (tzintuk): "register" (default), "status", or "test".',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Short Hebrew status e.g. "בודק את מצב הרישום לצנתוקים"' },
-      action: { type: 'STRING', description: '"register" (default), "status", or "test"' }
+      action_announcement: { type: 'STRING', description: 'Short masculine Hebrew status' },
+      action: { type: 'STRING', description: '"register" | "status" | "test"' }
     }
   }
 };
 
 const GROUP_PATTERNS = {
-  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|סירי|siri|לוח(?:ות)? זמנים|לו["״]?ז|כל כמה זמן|אוטובוס (?:ראשון|אחרון)|שעות פעילות|מתי (?:יוצא|מגיע|יש קו)|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/i,
-  media: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תלחין|להלחין|ליריה|lyria|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|תיקיי?ה|תיקיות|מועדפים|סימני|מעקב|עקוב|תעקוב|עוקב|יוטיוב|טלגרם|t\.me|אינסטגרם|רילס?|reels?|טיקטוק|tiktok|טוויטר|twitter|x\.com|פייסבוק|facebook|fb\.watch|סאונדקלאוד|audius|archive|dailymotion|peertube|וידאו|סרטונ|תמלל|לתמלל|תמלול|תסכם|לסכם|סיכום|תמשוך|משוך|תוריד|להוריד|הורדה|ספר|פידיאף|pdf|epub|צנתוק|צנתוקים|התרעה|צלצול|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי|הקלט|להקליט|תזמן|לתזמן/i,
-  production: /מייל|דוא"?ל|תשלח|שלח|וורד|מסמך|ספר|פידיאף|pdf|epub|פצל|פיצול|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר|html|base64|בייס\s*64|אופליין|offline|רב\s*עמודי|סרוק\s*קישורים|תמונ|אינסטגרם|instagram|טלגרם|טיקטוק|טוויטר|פייסבוק|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|חשב|תכתוב|כתוב לי|לכתוב|סכם|תמלל|לתמלל|סיכום|ברקע|צנתוק|תבנה|לבנות|יוטיוב|ניאון|קרבון|neon|carbon|בתשלום|גוגל סרץ|רנדר|render|מודל חדש|עדכן מודל|תערוך|ערוך|שנה שם|שגרה|קיצור/i
+  transit: /אוטובוס|רכבת|תחבורה|מסלול|איך (?:מגיעים|להגיע|נוסעים|אני מגיע)|מתי (?:לצאת|צריך לצאת|הכי מאוחר)|להגיע עד|עד השעה|באיזו שעה לצאת|נסיעה|לנסוע|קו \d|תחנ|מק["״]?ט|זמן אמת|סירי|siri|לוח(?:ות)? זמנים|לו["״]?ז|כל כמה זמן|אוטובוס (?:ראשון|אחרון)|שעות פעילות|מתי (?:יוצא|מגיע|יש קו)|כתובת|שעות פתיחה|טלפון של|בית מרקחת|בית כנסת|קרוב|ניווט|הליכה|איפה (?:יש|נמצא)|\b\d{4,5}\b.*(?:ל-?|אל)\s*\b\d{4,5}\b/i,
+  audio_live: /שיר|זמר|סינגל|אלבום|ניגון|מוזיקה|מוסיקה|תלחין|להלחין|ליריה|lyria|תנגנ?|נגן|השמע|תשמיע|לשמוע|להאזין|האזנה|פודקאסט|שיעור|פרק|רדיו|חדשות|מבזק|ספריי?ה|תיקיי?ה|תיקיות|מועדפים|סימני|עקוב אחרי זמר|מעקב.*זמר|ערוץ\s*(?:11|12|13|14)|עכשיו 14|כאן 11|קשת 12|רשת 13|שידור חי|לייב|טלוויזי|הקלט(?:ה|ת)?|להקליט|תזמן|לתזמן/i,
+  social_dl: /יוטיוב|youtube|youtu\.be|טלגרם|telegram|t\.me|אינסטגרם|instagram|רילס?|reels?|טיקטוק|tiktok|טוויטר|twitter|x\.com|פייסבוק|facebook|fb\.watch|סאונדקלאוד|soundcloud|audius|archive|dailymotion|peertube|רשת(?:ות)? חברתי|סרטונ|וידאו|קליפ|פוסט(?:ים)?|תמלל|לתמלל|תמלול|תסכם|לסכם|סיכום|תמשוך|משוך|תוריד|להוריד|הורדה|ספר|פידיאף|pdf|epub|מעקב|עקוב|תעקוב|עוקב|צנתוק|צנתוקים|התרעה|צלצול/i,
+  production: /מייל|דוא"?ל|תשלח|שלח|וורד|word|docx|מסמך|פצל|פיצול|קובץ|קבצים|קוד|תוכנ|פרויקט|אתר|דף אינטרנט|html|base64|בייס\s*64|אופליין|offline|רב\s*עמודי|סרוק\s*קישורים|תמונ|צייר|ציור|הקלטה|קריינות|זיפ|zip|נתח|ניתוח|אלגוריתם|תכתוב|כתוב לי|לכתוב|ברקע|תבנה|לבנות|ניאון|קרבון|neon|carbon|בתשלום|גוגל סרץ|רנדר|render|מודל חדש|עדכן מודל|תערוך|ערוך|שנה שם|ארוז/i,
+  memory: /זכור|תזכור|לזכור|שמור|תשמור|לשמור|זיכרון|ה?מייל שלי|כתובת.*שלי|קיצור|שגרה|איש קשר|אנשי קשר|רשימ(?:ה|ת)|תזכיר|תזכורת|תמחק.*זיכרון|נקה.*זיכרון|קבוע|תגדיר לי|עדכן מייל|החלף מייל/i
 };
 
+const FOLLOWUP_REF_RE = /(?:^|\s|[.,!?])(?:זה|זאת|את זה|אותו|אותה|אותם|הראשון|השני|השלישי|הבא|הקודם|עוד|שלח|למייל|תוריד|תשמיע|תפעיל|לשם|חזרה|גם|כן|בטח|בבקשה|הקובץ|הקבצים|הסרטון|השיר|המסלול|תערוך|תארוז|לזיפ)(?=\s|$|[.,!?])/;
+
 function routeGroups(text, sticky) {
-  const groups = new Set(sticky || []);
-  if (!text) { groups.add('transit'); groups.add('media'); groups.add('production'); return groups; }
+  const groups = new Set();
+  if (!text) {
+    groups.add('transit'); groups.add('audio_live'); groups.add('social_dl'); groups.add('production');
+    return groups;
+  }
   for (const [g, re] of Object.entries(GROUP_PATTERNS)) if (re.test(text)) groups.add(g);
+  const stickyList = Array.isArray(sticky) ? sticky : [...(sticky || [])];
+  if (stickyList.length) {
+    const isShortFollowUp = groups.size === 0 && text.trim().length < 75 && FOLLOWUP_REF_RE.test(text);
+    const isExplicitCrossRef = /את זה|אותו|אותה|אותם|הקובץ|הקבצים|המסלול|השיר|הסרטון/.test(text);
+    if (isShortFollowUp || isExplicitCrossRef) {
+      for (const sg of stickyList) groups.add(sg);
+    }
+  }
   return groups;
 }
 
 function declsForGroups(groups, opts = {}, sOrTurn = null) {
-  const decls = [PARALLEL_SEARCH_DECL, FETCH_WEBPAGE_DECL, WEATHER_DECL, SAVE_MEMORY_DECL, LOAD_TOOLS_DECL];
+  const decls = [];
+  const seen = new Set();
+  const pushD = d => { if (d && d.name && !seen.has(d.name)) { seen.add(d.name); decls.push(d); } };
+
+  for (const d of [PARALLEL_SEARCH_DECL, FETCH_WEBPAGE_DECL, WEATHER_DECL, LOAD_TOOLS_DECL]) pushD(d);
+
   const turnText = String((sOrTurn && (sOrTurn.userText || (sOrTurn.session && sOrTurn.session.userText))) || '');
   const explicitPaid = hasExplicitPaidRequest(turnText);
   const explicitRender = /רנדר|render|מודל\s*חדש|עדכ[נו]\s*(?:את\s*)?(?:ה)?מודל|משתנ(?:י|ה)\s*סביבה|איזה\s*מודלים/i.test(turnText);
-  if (listSessionFiles(sOrTurn).length > 0 || groups.has('production') || groups.has('media')) {
-    decls.push(MANAGE_SESSION_FILES_DECL);
+
+  if (groups.has('memory') || opts.includeMemory || GROUP_PATTERNS.memory.test(turnText)) {
+    pushD(SAVE_MEMORY_DECL);
+  }
+  if (listSessionFiles(sOrTurn).length > 0 || groups.has('production')) {
+    pushD(MANAGE_SESSION_FILES_DECL);
   }
   if (groups.has('transit')) {
-    decls.push(BUS_STOP_DECL, BUS_LINE_SCHEDULE_DECL);
-    if (MAPS_KEY) decls.push(MAPS_DECL, PLACES_DECL);
+    pushD(BUS_STOP_DECL); pushD(BUS_LINE_SCHEDULE_DECL);
+    if (MAPS_KEY) { pushD(MAPS_DECL); pushD(PLACES_DECL); }
   }
-  if (groups.has('media')) {
-    decls.push(FIND_SONGS_DECL, SEARCH_GLOBAL_MEDIA_DECL, BROWSE_PODCASTS_DECL, YOUTUBE_DECL, SUMMARIZE_VIDEO_DECL);
-    if (!opts.isBackground) decls.push(PLAY_MEDIA_ITEM_DECL, MY_LIBRARY_DECL, FOLLOW_ARTIST_DECL, FOLLOW_SOCIAL_TOPIC_DECL, RECORD_LIVE_STREAM_DECL);
-    if (GAS_MAIL_URL) decls.push(EMAIL_MEDIA_DECL, FIND_DOCUMENT_DECL);
+  const wantAudio = groups.has('audio_live') || groups.has('media');
+  const wantSocial = groups.has('social_dl') || groups.has('media');
+  if (wantAudio) {
+    pushD(FIND_SONGS_DECL); pushD(BROWSE_PODCASTS_DECL);
+    if (!opts.isBackground) {
+      pushD(PLAY_MEDIA_ITEM_DECL); pushD(MY_LIBRARY_DECL); pushD(FOLLOW_ARTIST_DECL);
+      pushD(RECORD_LIVE_STREAM_DECL); pushD(REGISTER_TZINTUK_DECL);
+    }
+  }
+  if (wantSocial) {
+    pushD(SEARCH_GLOBAL_MEDIA_DECL); pushD(YOUTUBE_DECL); pushD(SUMMARIZE_VIDEO_DECL);
+    if (!opts.isBackground) {
+      pushD(PLAY_MEDIA_ITEM_DECL); pushD(FOLLOW_SOCIAL_TOPIC_DECL); pushD(REGISTER_TZINTUK_DECL);
+    }
+    if (GAS_MAIL_URL) { pushD(EMAIL_MEDIA_DECL); pushD(FIND_DOCUMENT_DECL); }
   }
   if (groups.has('production')) {
-    decls.push(DEEP_REASONING_DECL, DOWNLOAD_WEBPAGE_DECL);
-    if (!opts.isBackground) decls.push(START_BG_TASK_DECL, GEN_AUDIO_DECL);
+    pushD(DEEP_REASONING_DECL); pushD(DOWNLOAD_WEBPAGE_DECL);
+    if (!opts.isBackground) { pushD(START_BG_TASK_DECL); pushD(GEN_AUDIO_DECL); pushD(REGISTER_TZINTUK_DECL); }
     if (GAS_MAIL_URL) {
-      decls.push(SEND_EMAIL_DECL, CREATE_FILES_EMAIL_DECL, GEN_IMAGE_DECL, SEARCH_IMAGES_DECL);
-      if (!decls.includes(FIND_DOCUMENT_DECL)) decls.push(FIND_DOCUMENT_DECL);
+      pushD(SEND_EMAIL_DECL); pushD(CREATE_FILES_EMAIL_DECL); pushD(GEN_IMAGE_DECL); pushD(SEARCH_IMAGES_DECL);
+      pushD(FIND_DOCUMENT_DECL);
     }
   }
   // מודלי תשלום (Neon / Carbon / Google Search / Lyria) מונגשים אך ורק בבקשה מפורשת של המשתמש!
   if (explicitPaid) {
-    decls.push(GEMINI_PAID_EXPERT_DECL);
-    if (!opts.isBackground) decls.push(GENERATE_MUSIC_LYRIA_DECL);
+    pushD(GEMINI_PAID_EXPERT_DECL);
+    if (!opts.isBackground) pushD(GENERATE_MUSIC_LYRIA_DECL);
   }
   if (explicitRender || explicitPaid) {
-    decls.push(MANAGE_RENDER_MODELS_DECL);
-  }
-  if (!opts.isBackground && (groups.has('media') || groups.has('production'))) {
-    decls.push(REGISTER_TZINTUK_DECL);
+    pushD(MANAGE_RENDER_MODELS_DECL);
   }
   return decls;
 }
@@ -7808,7 +8081,12 @@ async function executeTool(fname, args, t, deadline) {
       return { status: 'transferring_to_tzintuk_registration' };
     }
     case 'load_tools': {
-      const g = String(args.group || '').toLowerCase();
+      const g = String(args.group || '').toLowerCase().trim();
+      if (g === 'media') {
+        t.groups.add('audio_live');
+        t.groups.add('social_dl');
+        return { status: 'loaded', groups: ['audio_live', 'social_dl'] };
+      }
       if (!GROUP_PATTERNS[g]) return { error: 'Unknown group' };
       t.groups.add(g);
       return { status: 'loaded', group: g };
@@ -7918,6 +8196,19 @@ async function askModel(t, contents, deadline, opts = {}) {
         : m);
     }
     if (t.transferToExt || t.transferToPlayer) return a;
+    if (step === 0 && fcalls.length === 1 && !t.awaitingEmailConfirm && !t.isMultiToolComparison) {
+      const singleName = fcalls[0].functionCall && fcalls[0].functionCall.name;
+      const singleOut = resp[0] && resp[0].functionResponse && resp[0].functionResponse.response;
+      const mayWantMore = /מזג\s*(?:ה?אוויר)|גשם|תחזית|טמפרטור|מייל|אימייל|דוא"?ל|שלח|שמור|תשמור|השווה|לעומת|יותר\s*(?:מהיר|קצר)|וגם/i.test(t.userText || '');
+      if (!mayWantMore && singleName === 'google_maps_route' && t.awaitingRouteChoice && t.routeOverviewSpeech) {
+        t.directReplyText = t.routeOverviewSpeech;
+        return a;
+      }
+      if (!mayWantMore && singleName === 'bus_line_schedule' && singleOut && singleOut.status === 'ok' && singleOut.recommended_spoken_response) {
+        t.directReplyText = singleOut.recommended_spoken_response + ' אם תרצה שאבדוק גם מסלול הגעה או שעות אחרות, רק תגיד.';
+        return a;
+      }
+    }
     contents = [...contents, cand.content, { role: 'user', parts: resp }];
   }
   if (job) job.currentAction = 'מסכם את התשובה';
@@ -8092,7 +8383,15 @@ function parseCtl(text) {
     return ' ';
   });
   const clean = noChoices.replace(/\[\[\s*(VOICE|PACE|LEN)\s*:\s*([a-z]+)\s*\]\]/gi, (_, k, v) => { ctl[k.toLowerCase()] = v.toLowerCase(); return ' '; });
-  const spoken = clean.replace(/https?:\/\/\S+/g, ' ').replace(/[*#_`~]/g, '').replace(/\s+/g, ' ').trim();
+  const spoken = clean
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\|+/g, ', ')
+    .replace(/[•▪►»*_`~#]/g, ' ')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s+,/g, ',')
+    .replace(/\s+/g, ' ')
+    .trim();
   return { text: spoken, ctl, q: q.slice(0, 600), choices: choices.slice(0, 8) };
 }
 
@@ -9133,8 +9432,10 @@ async function holdStep(s, q) {
 const MAX_INLINE_AUDIO_BYTES = 720000;
 const TOOL_GROUP = {
   google_maps_route: 'transit', google_places_search: 'transit', bus_stop_info: 'transit', bus_line_schedule: 'transit',
-  find_songs: 'media', search_global_media: 'media', browse_podcasts: 'media', play_media_item: 'media', my_library: 'media', follow_artist: 'media', follow_social_topic: 'media', email_media: 'media', summarize_video: 'media', register_tzintuk: 'media', record_live_stream: 'media', generate_music_lyria: 'media',
-  deep_reasoning_expert: 'production', send_email: 'production', create_and_email_files: 'production', generate_image: 'production', search_and_email_images: 'production', generate_audio: 'production', download_webpage: 'production', manage_session_files: 'production', gemini_paid_expert: 'production', manage_render_models: 'production'
+  find_songs: 'audio_live', browse_podcasts: 'audio_live', play_media_item: 'audio_live', my_library: 'audio_live', follow_artist: 'audio_live', record_live_stream: 'audio_live', generate_music_lyria: 'audio_live',
+  search_global_media: 'social_dl', youtube_search: 'social_dl', summarize_video: 'social_dl', follow_social_topic: 'social_dl', email_media: 'social_dl', find_and_email_document: 'social_dl',
+  save_caller_memory: 'memory',
+  deep_reasoning_expert: 'production', send_email: 'production', create_and_email_files: 'production', generate_image: 'production', search_and_email_images: 'production', generate_audio: 'production', download_webpage: 'production', manage_session_files: 'production', gemini_paid_expert: 'production', manage_render_models: 'production', start_background_task: 'production'
 };
 
 async function doTurn(t, job, typed, recVal, recName) {
@@ -9155,10 +9456,21 @@ async function doTurn(t, job, typed, recVal, recName) {
     try { audio = await download(recName, deadline, s.d, recVal, s.apiExt); }
     finally { del(recName, s.d); }
     userText = await transcribeHebrewWhisper(audio, deadline);
+    if (!userText && audio.length <= MAX_INLINE_AUDIO_BYTES && KEYS.length) {
+      try {
+        const trResp = await textGen({
+          systemInstruction: { parts: [{ text: 'תמלל במדויק לעברית בלבד את מה שנאמר בהקלטה. החזר רק את המשפט שנאמר.' }] },
+          contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } }] }]
+        }, Math.min(deadline, Date.now() + 8500), 'minimal');
+        const recovered = String(responseText(trResp) || '').replace(/[*#_\[\]]/g, '').replace(/\s+/g, ' ').trim();
+        if (recovered && !/^לא\s*(?:שומע|ברור|הצלחתי)/i.test(recovered)) userText = recovered;
+      } catch (e) {}
+    }
     const audioPart = { inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } };
+    const needRawAudio = !userText || userText.length < 4 || /@|שטרודל|gmail|hotmail|outlook|yahoo|walla|כתובת\s*מייל|מייל\s*שלי|באנגלית/i.test(userText);
     if (userText) {
       audioReplacement = `בקשת המתקשר (תמלול ההקלטה): "${userText}"`;
-      userParts = audio.length <= MAX_INLINE_AUDIO_BYTES
+      userParts = (needRawAudio && audio.length <= MAX_INLINE_AUDIO_BYTES)
         ? [audioPart, { text: `[תמלול עזר להקלטה: "${userText}"]` }]
         : [{ text: audioReplacement }];
     } else {
@@ -9210,7 +9522,7 @@ async function doTurn(t, job, typed, recVal, recName) {
     return { transfer: { out: `id_list_message=${ref}&go_to_folder=${t.transferToExt}` }, text: notice };
   }
 
-  let text = responseText(a);
+  let text = t.directReplyText || responseText(a);
   if (!text && t.awaitingRouteChoice && t.routeOverviewSpeech) text = t.routeOverviewSpeech;
   if (!text) throw new Error('empty answer');
 
@@ -12580,7 +12892,9 @@ async function pipeHlsToFfmpeg(masterUrl, outputArgs, { timeoutMs = 0, onSpawn =
 
     const probeArgs = wantVideo
       ? ['-probesize', '1500000', '-analyzeduration', '3000000']
-      : ['-probesize', '65536', '-analyzeduration', '1000000'];
+      : (resolvedAudioOnly
+        ? ['-probesize', '65536', '-analyzeduration', '1000000']
+        : ['-probesize', '450000', '-analyzeduration', '2500000']);
     proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-i', 'pipe:0', ...outputArgs], {
       stdio: ['pipe', 'ignore', 'pipe']
     });
@@ -14704,6 +15018,7 @@ module.exports = {
     isSportsArticle, fetchComprehensiveNewsArticles, fetchAiTechNewsBriefing, fetchFinanceNewsBriefing, fetchEconomyTechNewsBriefing,
     needsKeepAlive, isShabbatIsrael, isSleepHoursIsrael,
     radioSessions, mediaPlayerSessions, kbKey, kbFinal, isRootMenuKey, generateElevatorMusicWav, hlsCanonicalSegKey,
-    WAIT_PHRASES, KB_KEYS, canUseYoutubeDownload, markYoutubeDownloadUsed, DAILY_DOWNLOAD_LIMIT, ytDaily
+    WAIT_PHRASES, KB_KEYS, canUseYoutubeDownload, markYoutubeDownloadUsed, DAILY_DOWNLOAD_LIMIT, ytDaily,
+    extractReadableWebText, BASE_RULES, VOICE_CTL, GROUP_RULES, GROUP_PATTERNS
   }
 };
