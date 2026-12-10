@@ -119,7 +119,7 @@ const {
   buildMediaAlbumIndexHtml
 } = require('./socialAdvanced');
 
-const VERSION = '7.0.0';
+const VERSION = '7.1.0';
 
 const FFMPEG = process.env.FFMPEG_PATH || (() => { try { return require('ffmpeg-static'); } catch (e) { return null; } })();
 const app = express();
@@ -316,9 +316,26 @@ function nowIsraelInfo(date = new Date()) {
   return { isoLocal, humanHe, offsetStr, offsetMin, parts: { ...parts, hour: hh }, shortStamp };
 }
 
-function parseIsraelTimeInput(raw) {
+function addIsraelCalendarDays(baseYmd, daysToAdd) {
+  const [y, m, d] = baseYmd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + daysToAdd, 12, 0, 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+function buildIsraelDateAtClock(ymd, hhNum, mmNum = 0, ssNum = 0) {
+  const hh = String(Math.min(23, Math.max(0, Number(hhNum) || 0))).padStart(2, '0');
+  const mm = String(Math.min(59, Math.max(0, Number(mmNum) || 0))).padStart(2, '0');
+  const ss = String(Math.min(59, Math.max(0, Number(ssNum) || 0))).padStart(2, '0');
+  const approx = new Date(`${ymd}T12:00:00Z`);
+  const off = formatOffset(getIsraelOffsetMinutes(Number.isNaN(approx.getTime()) ? new Date() : approx));
+  const parsed = new Date(`${ymd}T${hh}:${mm}:${ss}${off}`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function parseIsraelTimeInput(raw, dateHint = '') {
   if (!raw) return null;
   const s = String(raw).trim();
+  const hint = String(dateHint || '').trim();
   if (!s || /^now$/i.test(s) || s === 'עכשיו') return null;
 
   const relMatch = /^\+?\s*(\d{1,4})\s*(?:m|min|mins|minutes|דקות)$/i.exec(s);
@@ -329,30 +346,106 @@ function parseIsraelTimeInput(raw) {
     return ms > Date.now() - 120000 ? new Date(ms).toISOString() : null;
   }
 
-  const hmMatch = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
-  if (hmMatch) {
-    const nowInfo = nowIsraelInfo();
-    const hh = String(Math.min(23, Number(hmMatch[1]))).padStart(2, '0');
-    const mm = String(Math.min(59, Number(hmMatch[2]))).padStart(2, '0');
-    let candidate = new Date(`${nowInfo.parts.year}-${nowInfo.parts.month}-${nowInfo.parts.day}T${hh}:${mm}:00${nowInfo.offsetStr}`);
-    if (candidate.getTime() < Date.now() - 300000) candidate = new Date(candidate.getTime() + 86400000);
-    return candidate.toISOString();
-  }
-
-  const noTzMatch = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2})?)$/.exec(s);
-  if (noTzMatch) {
-    const timePart = noTzMatch[2].length === 5 ? noTzMatch[2] + ':00' : noTzMatch[2];
-    const approx = new Date(`${noTzMatch[1]}T12:00:00Z`);
-    const offsetStr = formatOffset(getIsraelOffsetMinutes(Number.isNaN(approx.getTime()) ? new Date() : approx));
-    const parsed = new Date(`${noTzMatch[1]}T${timePart}${offsetStr}`);
-    if (!Number.isNaN(parsed.getTime())) return parsed.getTime() < Date.now() - 300000 ? null : parsed.toISOString();
-  }
-
   if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(s)) {
     const parsed = new Date(s);
     if (!Number.isNaN(parsed.getTime())) return parsed.getTime() < Date.now() - 300000 ? null : parsed.toISOString();
   }
-  return null;
+
+  const noTzMatch = /^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (noTzMatch) {
+    const parsed = buildIsraelDateAtClock(noTzMatch[1], noTzMatch[2], noTzMatch[3], noTzMatch[4] || 0);
+    if (parsed) return parsed.getTime() < Date.now() - 300000 ? null : parsed.toISOString();
+  }
+
+  const nowInfo = nowIsraelInfo();
+  const todayYmd = `${nowInfo.parts.year}-${nowInfo.parts.month}-${nowInfo.parts.day}`;
+  const combined = `${hint} ${s}`.trim();
+
+  let targetYmd = todayYmd;
+  let hasExplicitDate = false;
+  let hasWeekdayOnly = false;
+
+  const ymdM = /(\d{4}-\d{2}-\d{2})/.exec(combined);
+  if (ymdM) {
+    targetYmd = ymdM[1];
+    hasExplicitDate = true;
+  } else if (/מחרתיים/.test(combined)) {
+    targetYmd = addIsraelCalendarDays(todayYmd, 2);
+    hasExplicitDate = true;
+  } else if (/מחר/.test(combined)) {
+    targetYmd = addIsraelCalendarDays(todayYmd, 1);
+    hasExplicitDate = true;
+  } else if (/היום/.test(combined)) {
+    targetYmd = todayYmd;
+    hasExplicitDate = true;
+  } else {
+    const dowMap = {
+      'ראשון': 0, 'א': 0, 'שני': 1, 'ב': 1, 'שלישי': 2, 'ג': 2,
+      'רביעי': 3, 'ד': 3, 'חמישי': 4, 'ה': 4, 'שישי': 5, 'ו': 5, 'שבת': 6
+    };
+    const wdWordM = /(?:ביום|יום)?\s*(ראשון|שני|שלישי|רביעי|חמישי|שישי|שבת)/.exec(combined);
+    const wdLetM = /(?:ביום|יום)\s*([א-ו])(?=['׳\s]|$)/.exec(combined);
+    const tok = (wdWordM && wdWordM[1]) || (wdLetM && wdLetM[1]);
+    if (tok && dowMap[tok] !== undefined) {
+      const [yy, mm, dd] = todayYmd.split('-').map(Number);
+      const curDow = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0)).getUTCDay();
+      const delta = (dowMap[tok] - curDow + 7) % 7;
+      targetYmd = addIsraelCalendarDays(todayYmd, delta);
+      hasExplicitDate = true;
+      hasWeekdayOnly = true;
+    }
+  }
+
+  const timeCleaned = s
+    .replace(/\d{4}-\d{2}-\d{2}/g, ' ')
+    .replace(/מחרתיים|מחר|היום/g, ' ')
+    .replace(/(?:ביום|יום)?\s*(?:ראשון|שני|שלישי|רביעי|חמישי|שישי|שבת)/g, ' ')
+    .replace(/(?:ביום|יום)\s*[א-ו]['׳]?/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let hh = null, mm = 0, ss = 0;
+  const hmMatch = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(timeCleaned);
+  if (hmMatch) {
+    hh = Number(hmMatch[1]);
+    mm = Number(hmMatch[2]);
+    ss = Number(hmMatch[3] || 0);
+  } else {
+    const hasPeriodCue = /בבוקר|לפנות בוקר|בוקר|בצהריים|צהריים|אחר הצהריים|אחה"צ|אחה״צ|אחהצ|לפנות ערב|בערב|ערב|בלילה|לילה|חצות/.test(combined);
+    const bareHourM = /(?:^|[\s-])(?:בשעה\s+|שעה\s+|עד\s+|ב-?)?(\d{1,2})(?=\s|$)/.exec(timeCleaned);
+    if (bareHourM && (hasPeriodCue || hasExplicitDate)) {
+      hh = Number(bareHourM[1]);
+    } else if (/חצות/.test(combined)) {
+      hh = 0;
+    }
+  }
+
+  if (hh === null || Number.isNaN(hh) || hh > 23) return null;
+
+  const isMorning = /בבוקר|לפנות בוקר|בוקר/.test(combined);
+  const isNoon = /בצהריים|צהריים/.test(combined) && !/אחר הצהריים/.test(combined);
+  const isPm = /אחר הצהריים|אחה"צ|אחה״צ|אחהצ|לפנות ערב|בערב|ערב/.test(combined);
+  const isNight = /בלילה|לילה|חצות/.test(combined);
+
+  if (isPm && hh >= 1 && hh <= 11) hh += 12;
+  else if (isNoon && hh >= 1 && hh <= 5) hh += 12;
+  else if (isNight) {
+    if (hh === 12) hh = 0;
+    else if (hh >= 6 && hh <= 11) hh += 12;
+  } else if (isMorning && hh === 12) {
+    hh = 0;
+  }
+
+  let candidate = buildIsraelDateAtClock(targetYmd, hh, mm, ss);
+  if (!candidate) return null;
+
+  if (!hasExplicitDate && candidate.getTime() < Date.now() - 300000) {
+    candidate = buildIsraelDateAtClock(addIsraelCalendarDays(targetYmd, 1), hh, mm, ss);
+  } else if (hasWeekdayOnly && candidate.getTime() < Date.now() - 300000) {
+    candidate = buildIsraelDateAtClock(addIsraelCalendarDays(targetYmd, 7), hh, mm, ss);
+  }
+  if (!candidate || candidate.getTime() < Date.now() - 300000) return null;
+  return candidate.toISOString();
 }
 
 function nextMorningIsraelIso() {
@@ -1290,10 +1383,11 @@ const BASE_RULES = [
 
 const GROUP_RULES = {
   transit: [
-    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות גוגל) — הבחנה קשיחה בין 3 סוגי בקשות:',
-    '1. לוח זמנים של קו ("לוח זמנים של קו X", "לוז קו X", "כל כמה זמן יוצא קו X", "מתי האוטובוס הראשון/האחרון של קו X", "מתי יש קו X מחר בבוקר / אחרי שעה Y"): הפעל אך ורק bus_line_schedule (עם line_number, city, date, from_time). לעולם אל תפעיל google_maps_route לבקשת לוח זמנים של קו!',
+    'תחבורה ציבורית (SIRI + משרד התחבורה + מפות גוגל) — הבחנה קשיחה בין 4 סוגי בקשות:',
+    '1. לוח זמנים של קו ("מתי יש קו 15 ממודיעין עילית למודיעין בין 7 ל-10 בבוקר", "לוח זמנים של קו X", "לוז קו X", "כל כמה זמן יוצא קו X", "אוטובוס ראשון/אחרון של קו X"): הפעל אך ורק bus_line_schedule עם line_number, וגם origin_city, destination_city, from_time ו-to_time! לעולם אל תפעיל google_maps_route במקום bus_line_schedule כששאלו על לוח זמנים של קו מספר X (רק אם bus_line_schedule החזיר not_found או שהמתקשר ביקש במפורש גם מסלול הגעה, הוסף google_maps_route).',
     '2. זמן אמת בתחנה או שאלה על תחנה ספציפית ("מתי מגיע קו X לתחנה Y", "איזה אוטובוסים מגיעים עכשיו לתחנה 61518", "איפה נמצאת תחנה 61518"): הפעל אך ורק bus_stop_info (בודק קודם SIRI בזמן אמת + משלים מ-GTFS של משרד התחבורה). לעולם אל תפעיל google_maps_route לשאלה על תחנה בודדת!',
-    '3. מסלול נסיעה מנקודה א\' לנקודה ב\' ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים ממודיעין עילית לירושלים", "תכנן מסלול מהבית אל..."): כאן ורק כאן הפעל google_maps_route ("בית" = תחנה 61518 בעל שם טוב חפציבה מודיעין עילית). בשאלת מסלול יחידה הקרא את recommended_spoken_response בלי הקדמות; בהשוואת שני מסלולים או בשילוב מזג אוויר הפעל במקביל והשווה בעצמך!'
+    '3. מסלול נסיעה מנקודה א\' לנקודה ב\' ללא התמקדות בלו"ז קו ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים ממודיעין עילית לירושלים", "תכנן מסלול מהבית אל..."): הפעל google_maps_route ("בית" = תחנה 61518 בעל שם טוב חפציבה מודיעין עילית). בשאלת מסלול יחידה הקרא את recommended_spoken_response בלי הקדמות; בהשוואת שני מסלולים או בשילוב מזג אוויר הפעל במקביל והשווה בעצמך!',
+    '4. הגעה עד שעה מבוקשת ("מתי הכי מאוחר לצאת מ-A ל-B כדי להגיע עד שעה X", "עד 10 בבוקר אני צריך להיות ב...", ברכב/אוטובוס/הליכה): הפעל תמיד google_maps_route עם arrival_time (ועם date / safety_buffer_minutes אם צוינו) ולעולם אל תמלא departure_time באותה קריאה — המערכת מחשבת לבד את שעת היציאה הכי מאוחרת!'
   ].join('\n'),
   media: [
     'מדיה, יוטיוב, טלגרם, אינסטגרם, ספרים והקלטות:',
@@ -1304,7 +1398,7 @@ const GROUP_RULES = {
     '- לסריקת רשימת פוסטים/סרטונים בטלגרם, אינסטגרם, טיקטוק, טוויטר/X או פייסבוק: search_global_media.',
     '- ספרים, מסמכים וקבצי PDF (כולל חיפוש בטלגרם, Archive.org ורשת + החלפת שאילתות אוטומטית + פיצול PDF אוטומטי): find_and_email_document.',
     '- יוטיוב: youtube_search (תומך ב-newest_first=true לסרטונים אחרונים/חדשים) מחזיר item_id שאפשר להשמיע (play_media_item) או להוריד אחד או כמה סרטונים למייל (email_media עם item_id או item_ids).',
-    '- נגן ההשמעות השמורות (שלוחה 8 או מקש 0 בתפריט): מאפשר ניווט, העברה לתתי-תיקיות (מקש 6 בהשמעה) ושליחה למייל תוך כדי השמעה (מקש 4 בהשמעה). גם my_library תומך בתיקיות, העברה ושליחה למייל.',
+    '- נגן ההשמעות השמורות (שלוחה 8 או מקש 0 בתפריט): בזמן השמעה מקשי הנגן רגילים (1,3,4,5,6,7,9), וכל הפעולות והסבר המקשים (מייל, תיקיות, סימניות ונגן) מרוכזים במקש 8 (וב-0 חוזרים לנחום). גם my_library תומך בתיקיות, העברה ושליחה למייל.',
     '- שידור חי של ערוצי החדשות (ערוץ 14, כאן 11, חדשות 12, חדשות 13) או רדיו חי: play_media_item עם live_radio=true ו-live_station.',
     '- הקלטת רדיו וטלוויזיה (מיידית או מתוזמנת לעתיד עם הערת שרת אוטומטית מימות, בשמע MP3 או וידאו MP4 באיכויות 360p/480p/720p/1080p/source): record_live_stream.',
     '- יצירת מוזיקה ושירים עם Lyria 3.5 (מודל בתשלום — אך ורק לבקשה מפורשת!): generate_music_lyria.',
@@ -1386,7 +1480,7 @@ function buildTurnContext(s, groups) {
     if (arts.length) parts.push('תוצרי טקסט/פרויקט זמינים: ' + arts.map(a => `${a.id}="${clip(a.title, 60)}"`).join('; ') + '.');
   }
   if (s.interruptedLast) parts.push('המתקשר קטע את התשובה הקודמת באמצע.');
-  if (s.len === 'short') parts.push('עני בקצרה (עד 3 משפטים).');
+  if (s.len === 'short') parts.push('ענה בקצרה (עד 3 משפטים).');
   return parts.join('\n');
 }
 
@@ -1642,9 +1736,10 @@ function describeTransitBoarding(td) {
   return { label: `קו ${num}`, boardingPhrase: `עולים על קו ${num}${agency ? ' של ' + agency : ''}${headsign ? ' לכיוון ' + headsign : ''}` };
 }
 
-function buildPolishedRouteV2(route, originLabel, destLabel) {
+function buildPolishedRouteV2(route, originLabel, destLabel, opts = {}) {
   const leg = (route.legs || [])[0] || {};
   const totalSec = parseSeconds(route.duration || leg.duration);
+  const totalDistMeters = Number(route.distanceMeters || leg.distanceMeters) || 0;
   const totalDurHe = naturalDurationHe(totalSec) || cleanTransitHe(route.localizedValues && route.localizedValues.duration && route.localizedValues.duration.text);
 
   const grouped = [];
@@ -1672,9 +1767,12 @@ function buildPolishedRouteV2(route, originLabel, destLabel) {
 
   const spokenSteps = [];
   const walkDetails = [];
+  const driveTurns = [];
   const lineLabels = [];
   let firstTransitDepMs = 0, firstTransitDepText = '', lastTransitArrMs = 0, lastTransitArrText = '';
   let initialWalkSec = 0, trailingWalkSec = 0, seenTransit = false;
+  const hasAnyTransit = grouped.some(x => x.type === 'TRANSIT');
+  const isPureDrive = opts.mode === 'DRIVE' && !hasAnyTransit;
 
   for (let i = 0; i < grouped.length; i++) {
     const g = grouped[i], prev = i > 0 ? grouped[i - 1] : null, next = i < grouped.length - 1 ? grouped[i + 1] : null;
@@ -1687,33 +1785,40 @@ function buildPolishedRouteV2(route, originLabel, destLabel) {
       const walkDist = naturalDistanceHe(g.distanceMeters);
       const nextStop = next && next.type === 'TRANSIT' ? cleanStopName(next.td.stopDetails && next.td.stopDetails.departureStop && next.td.stopDetails.departureStop.name) : '';
 
+      // הוראות רחוב/פניות מפורטות נשמרות אך ורק למקש 5 (הרחבת ביאור הליכה) — לא בהקראה הראשית!
       if (g.instructions.length) {
-        const ctxTitle = !seenTransit ? `הליכה לתחנת המוצא${nextStop ? ' (' + nextStop + ')' : ''}` : (hasLaterTransit ? `מעבר רגלי ${toStopPhrase(nextStop || 'ההחלפה')}` : `הליכה מהתחנה אל ${cleanTransitHe(destLabel)}`);
+        const ctxTitle = !seenTransit
+          ? (hasLaterTransit ? `הליכה לתחנת המוצא${nextStop ? ' (' + nextStop + ')' : ''}` : `הליכה אל ${cleanTransitHe(destLabel)}`)
+          : (hasLaterTransit ? `מעבר רגלי ${toStopPhrase(nextStop || 'ההחלפה')}` : `הליכה מהתחנה אל ${cleanTransitHe(destLabel)}`);
         walkDetails.push(`${ctxTitle}: ${g.instructions.join('. ')}.`);
       }
 
       if (!seenTransit && hasLaterTransit) {
-        if (g.distanceMeters >= 60) spokenSteps.push(`הליכה של ${walkDur} ${toStopPhrase(nextStop)}.`);
-        else if (nextStop) spokenSteps.push(`ניגשים ${toStopPhrase(nextStop)}.`);
+        if (g.distanceMeters >= 45 || g.durationSec >= 45) {
+          spokenSteps.push(`הליכה של ${walkDur || 'דקה אחת'} ${toStopPhrase(nextStop)}.`);
+        } else if (nextStop) {
+          spokenSteps.push(`ניגשים ${toStopPhrase(nextStop)}.`);
+        }
       } else if (seenTransit && hasLaterTransit) {
         const prevArrIso = prev && prev.type === 'TRANSIT' && prev.td.stopDetails && prev.td.stopDetails.arrivalTime;
         const nextDepIso = next && next.type === 'TRANSIT' && next.td.stopDetails && next.td.stopDetails.departureTime;
+        const nextDepTime = (next && next.type === 'TRANSIT' && next.td.localizedValues && next.td.localizedValues.departureTime && next.td.localizedValues.departureTime.time && next.td.localizedValues.departureTime.time.text) || fmtTimeIL(nextDepIso);
         let waitPhrase = '';
         if (prevArrIso && nextDepIso) {
           const gapSec = Math.round((new Date(nextDepIso).getTime() - new Date(prevArrIso).getTime()) / 1000) - g.durationSec;
-          if (gapSec > 90) waitPhrase = `, המתנה של כ-${naturalDurationHe(gapSec)}`;
-          else if (gapSec >= 0 && gapSec <= 90) waitPhrase = `, החלפה צפופה`;
+          if (gapSec > 90) waitPhrase = `, המתנה של כ-${naturalDurationHe(gapSec)} עד האוטובוס הבא${nextDepTime ? ' ב-' + nextDepTime : ''}`;
+          else if (gapSec >= 0 && gapSec <= 90) waitPhrase = `, החלפה צפופה לאוטובוס הבא${nextDepTime ? ' ב-' + nextDepTime : ''}`;
         }
         const prevStop = prev && prev.type === 'TRANSIT' ? cleanStopName(prev.td.stopDetails && prev.td.stopDetails.arrivalStop && prev.td.stopDetails.arrivalStop.name) : '';
         if (g.distanceMeters < 35 && prevStop && prevStop === nextStop) {
-          if (waitPhrase) spokenSteps.push(`באותה תחנה${waitPhrase}.`);
+          spokenSteps.push(`נשארים באותה תחנה${waitPhrase || (nextDepTime ? ` לאוטובוס הבא ב-${nextDepTime}` : '')}.`);
         } else {
-          spokenSteps.push(`מעבר של ${walkDur || 'דקה אחת'} ${toStopPhrase(nextStop)}${waitPhrase}.`);
+          spokenSteps.push(`משם הליכה של ${walkDur || 'דקה אחת'} ${toStopPhrase(nextStop)}${waitPhrase}.`);
         }
       } else if (seenTransit && !hasLaterTransit) {
-        if (g.distanceMeters >= 40) spokenSteps.push(`ומשם ${walkDur} הליכה ליעד.`);
+        if (g.distanceMeters >= 40) spokenSteps.push(`ומשם ${walkDur || 'דקה אחת'} הליכה עד היעד.`);
       } else {
-        spokenSteps.push(`הליכה של ${walkDur} (${walkDist}) עד היעד.`);
+        spokenSteps.push(`הליכה של ${walkDur || 'דקה אחת'}${walkDist ? ' (' + walkDist + ')' : ''} עד היעד.`);
       }
     } else if (g.type === 'TRANSIT') {
       seenTransit = true;
@@ -1724,48 +1829,71 @@ function buildPolishedRouteV2(route, originLabel, destLabel) {
       const arrTime = (lv.arrivalTime && lv.arrivalTime.time && lv.arrivalTime.time.text) || fmtTimeIL(sd.arrivalTime);
       const stopsCount = td.stopCount || 0;
 
-      if (!firstTransitDepMs && sd.departureTime) { firstTransitDepMs = new Date(sd.departureTime).getTime(); firstTransitDepText = depTime; }
-      if (sd.arrivalTime) { lastTransitArrMs = new Date(sd.arrivalTime).getTime(); lastTransitArrText = arrTime; }
+      const depMs = sd.departureTime ? new Date(sd.departureTime).getTime() : 0;
+      const arrMs = sd.arrivalTime ? new Date(sd.arrivalTime).getTime() : 0;
+      if (!firstTransitDepMs && depMs) { firstTransitDepMs = depMs; firstTransitDepText = depTime; }
+      if (arrMs) { lastTransitArrMs = arrMs; lastTransitArrText = arrTime; }
 
       if (prev && prev.type === 'TRANSIT' && prev.td.stopDetails && prev.td.stopDetails.arrivalTime && sd.departureTime) {
         const gapSec = Math.round((new Date(sd.departureTime).getTime() - new Date(prev.td.stopDetails.arrivalTime).getTime()) / 1000);
-        if (gapSec > 90) spokenSteps.push(`המתנה של ${naturalDurationHe(gapSec)}.`);
+        if (gapSec > 90) spokenSteps.push(`המתנה של כ-${naturalDurationHe(gapSec)} עד האוטובוס הבא${depTime ? ' ב-' + depTime : ''}.`);
       }
 
+      const rideSec = g.stepSec || (depMs && arrMs && arrMs > depMs ? Math.round((arrMs - depMs) / 1000) : 0);
+      const rideDurHe = rideSec ? naturalDurationHe(rideSec) : '';
       const info = describeTransitBoarding(td);
       lineLabels.push(info.label);
       const prevWasWalkToStop = !!(prev && prev.type === 'WALK' && depStop);
       const fromPart = (!prevWasWalkToStop && depStop) ? ` ${atStopPhrase(depStop)}` : '';
-      const stopsPart = stopsCount === 1 ? 'תחנה אחת' : (stopsCount > 1 ? `${stopsCount} תחנות` : '');
-      spokenSteps.push(`${depTime ? 'ב-' + depTime + ' ' : ''}${info.boardingPhrase}${fromPart},${stopsPart ? ' נוסעים ' + stopsPart : ''} ויורדים${arrTime ? ' ב-' + arrTime : ''}${arrStop ? ' ' + atStopPhrase(arrStop) : ''}.`.replace(/\s+/g, ' '));
+      const stopsPart = stopsCount === 1 ? 'נוסעים תחנה אחת' : (stopsCount > 1 ? `נוסעים ${stopsCount} תחנות` : '');
+      const rideDurPart = rideDurHe ? `, משך נסיעה ${rideDurHe}` : '';
+      const stopsAndDur = [stopsPart, rideDurPart ? rideDurPart.replace(/^,\s*/, '') : ''].filter(Boolean).join(', ');
+      spokenSteps.push(
+        `${depTime ? 'בשעה ' + depTime + ' ' : ''}${info.boardingPhrase}${fromPart}${stopsAndDur ? ', ' + stopsAndDur : ''}, ויורדים${arrTime ? ' ב-' + arrTime : ''}${arrStop ? ' ' + atStopPhrase(arrStop) : ''}.`
+          .replace(/\s+/g, ' ').trim()
+      );
     } else if (g.instr) {
-      spokenSteps.push(`${g.instr}.`);
+      if (isPureDrive) driveTurns.push(g.instr);
+      else spokenSteps.push(`${g.instr}.`);
     }
   }
 
-  const finalArrivalMs = lastTransitArrMs ? (lastTransitArrMs + trailingWalkSec * 1000) : (totalSec ? Date.now() + totalSec * 1000 : 0);
+  if (isPureDrive) {
+    const distNote = totalDistMeters ? ` (${naturalDistanceHe(totalDistMeters)})` : '';
+    spokenSteps.unshift(`נסיעה ברכב של ${totalDurHe || 'כמה דקות'}${distNote} אל ${cleanTransitHe(destLabel)}.`);
+    if (driveTurns.length) walkDetails.push(`הוראות נהיגה: ${driveTurns.join('. ')}.`);
+  }
+
+  const baseStartMs = opts.fixedDepartureMs || Date.now();
+  const startLeaveMs = firstTransitDepMs ? (firstTransitDepMs - initialWalkSec * 1000) : baseStartMs;
+  const finalArrivalMs = lastTransitArrMs ? (lastTransitArrMs + trailingWalkSec * 1000) : (totalSec ? startLeaveMs + totalSec * 1000 : 0);
+  const startLeaveText = fmtTimeIL(startLeaveMs);
   const finalArrivalText = finalArrivalMs ? fmtTimeIL(finalArrivalMs) : lastTransitArrText;
-  const startLeaveMs = firstTransitDepMs ? (firstTransitDepMs - initialWalkSec * 1000) : Date.now();
-  const depDisplay = firstTransitDepText || fmtTimeIL(startLeaveMs);
-  const linesSummary = lineLabels.length ? lineLabels.join(' ואז ') : 'הליכה ישירה';
+  const depDisplay = firstTransitDepText || startLeaveText;
+  const linesSummary = lineLabels.length ? lineLabels.join(' ואז ') : (isPureDrive ? 'נסיעה ברכב' : 'הליכה ישירה');
 
   return {
     sortArrivalMs: finalArrivalMs || (Date.now() + (totalSec || 999999) * 1000),
     totalSec: totalSec || 999999,
     firstDepMs: firstTransitDepMs || startLeaveMs,
+    startLeaveMs,
+    startLeaveText,
+    firstTransitDepText,
+    initialWalkSec,
+    finalArrivalMs,
     depDisplay,
     finalArrivalText,
     totalDurHe,
     linesSummary,
     spokenBody: spokenSteps.join(' '),
     walkDetailSpeech: walkDetails.length
-      ? `הרחבת מסלול והוראות הליכה: זמן כולל ${totalDurHe}, הגעה סופית ליעד ב-${finalArrivalText || '-'}. ${walkDetails.join(' ')}`
+      ? `הרחבת ביאור הליכה: זמן כולל ${totalDurHe}, הגעה סופית ליעד ב-${finalArrivalText || '-'}. ${walkDetails.join(' ')}`
       : `זמן כולל ${totalDurHe}, הגעה ב-${finalArrivalText || '-'}. אין מקטעי הליכה מורכבים במסלול זה.`,
-    dedupeKey: `${lineLabels.join('>')}@${depDisplay}`
+    dedupeKey: `${lineLabels.join('>') || (opts.mode || 'WALK')}@${startLeaveText || depDisplay}@${finalArrivalText}`
   };
 }
 
-function finalizeTopRoutes(builtRoutes, originClean, destClean) {
+function finalizeTopRoutes(builtRoutes, originClean, destClean, opts = {}) {
   const seen = new Set();
   const unique = [];
   for (const r of builtRoutes) {
@@ -1773,15 +1901,88 @@ function finalizeTopRoutes(builtRoutes, originClean, destClean) {
     seen.add(r.dedupeKey);
     unique.push(r);
   }
+
+  if (opts.arriveByMs > 0) {
+    const effectiveArrMs = opts.effectiveArriveByMs || opts.arriveByMs;
+    const onTime = unique.filter(r => r.finalArrivalMs && r.finalArrivalMs <= effectiveArrMs + 60000);
+    const validFuture = onTime.filter(r => r.startLeaveMs >= Date.now() - 60000);
+    validFuture.sort((a, b) => (b.startLeaveMs - a.startLeaveMs) || (a.totalSec - b.totalSec) || (b.finalArrivalMs - a.finalArrivalMs));
+
+    const picked = [];
+    if (validFuture.length) {
+      picked.push(validFuture[0]);
+      const usedKeys = new Set([validFuture[0].dedupeKey]);
+      for (const cand of validFuture) {
+        if (picked.length >= 3) break;
+        if (usedKeys.has(cand.dedupeKey)) continue;
+        const lastPicked = picked[picked.length - 1];
+        if (cand.startLeaveMs <= lastPicked.startLeaveMs - 3 * 60000) {
+          picked.push(cand);
+          usedKeys.add(cand.dedupeKey);
+        }
+      }
+      for (const cand of validFuture) {
+        if (picked.length >= 3) break;
+        if (!usedKeys.has(cand.dedupeKey)) {
+          picked.push(cand);
+          usedKeys.add(cand.dedupeKey);
+        }
+      }
+    }
+
+    return picked.map((r, idx) => {
+      const marginMin = Math.round((opts.arriveByMs - r.finalArrivalMs) / 60000);
+      const marginHe = marginMin >= 2 ? ` (${marginMin} דקות לפני שעת היעד)` : (marginMin === 1 ? ' (דקה לפני שעת היעד)' : ' (בדיוק בזמן)');
+      const leaveLead = (r.initialWalkSec >= 60 && r.firstTransitDepText && r.startLeaveText !== r.firstTransitDepText)
+        ? `יוצאים מהמוצא ב-${r.startLeaveText} (עלייה לאוטובוס ב-${r.firstTransitDepText}). `
+        : `יוצאים ב-${r.startLeaveText}. `;
+      const fullText = `${leaveLead}${r.spokenBody} סך הכול ${r.totalDurHe}${r.finalArrivalText ? ', הגעה ליעד ב-' + r.finalArrivalText + marginHe : ''}.`.replace(/\s+/g, ' ').trim();
+      const shortSummary = idx === 1
+        ? `חלופה 2 (מוקדמת ובטוחה יותר): יציאה ב-${r.startLeaveText} עם ${r.linesSummary}, ${r.totalDurHe}, הגעה ב-${r.finalArrivalText}.`
+        : `חלופה ${idx + 1}: יציאה ב-${r.startLeaveText} עם ${r.linesSummary}, ${r.totalDurHe}, הגעה ב-${r.finalArrivalText}.`;
+      return {
+        option: idx + 1,
+        durSec: r.totalSec,
+        startLeaveMs: r.startLeaveMs,
+        startLeaveText: r.startLeaveText,
+        finalArrivalMs: r.finalArrivalMs,
+        initialWalkSec: r.initialWalkSec,
+        firstTransitDepText: r.firstTransitDepText,
+        departure: r.startLeaveText || r.depDisplay,
+        arrival: r.finalArrivalText,
+        duration: r.totalDurHe,
+        totalDurHe: r.totalDurHe,
+        spokenBody: r.spokenBody,
+        marginMin,
+        marginHe,
+        lines: r.linesSummary,
+        firstDepMs: r.firstDepMs,
+        fullText,
+        shortSummary,
+        walkDetailSpeech: r.walkDetailSpeech,
+        originClean,
+        destClean
+      };
+    });
+  }
+
   unique.sort((a, b) => (a.sortArrivalMs - b.sortArrivalMs) || (a.totalSec - b.totalSec));
   return unique.slice(0, 3).map((r, idx) => {
-    const fullText = `${r.spokenBody} סך הכול ${r.totalDurHe}${r.finalArrivalText ? ', הגעה ב-' + r.finalArrivalText : ''}.`.replace(/\s+/g, ' ').trim();
+    const fullText = `${r.spokenBody} סך הכול ${r.totalDurHe}${r.finalArrivalText ? ', הגעה ליעד ב-' + r.finalArrivalText : ''}.`.replace(/\s+/g, ' ').trim();
     const shortSummary = `חלופה ${idx + 1}: ${r.depDisplay ? 'ב-' + r.depDisplay + ' עם ' : ''}${r.linesSummary}, ${r.totalDurHe}${r.finalArrivalText ? ', הגעה ב-' + r.finalArrivalText : ''}.`;
     return {
       option: idx + 1,
+      durSec: r.totalSec,
+      startLeaveMs: r.startLeaveMs,
+      startLeaveText: r.startLeaveText,
+      finalArrivalMs: r.finalArrivalMs,
+      initialWalkSec: r.initialWalkSec,
+      firstTransitDepText: r.firstTransitDepText,
       departure: r.depDisplay,
       arrival: r.finalArrivalText,
       duration: r.totalDurHe,
+      totalDurHe: r.totalDurHe,
+      spokenBody: r.spokenBody,
       lines: r.linesSummary,
       firstDepMs: r.firstDepMs,
       fullText,
@@ -1793,27 +1994,50 @@ function finalizeTopRoutes(builtRoutes, originClean, destClean) {
   });
 }
 
-// סעיף 4: פתיחה חדה וישירה ב-"המסלול המהיר ביותר:" ללא הקדמות מיותרות!
-function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix, liveNote = '') {
+// טייק ראשון: ישר המסלול המהיר ביותר (או היציאה הכי מאוחרת בהגעה-עד), 2/3 לחלופות, 5 לביאור הליכה, 6 למייל, 4 לשמירה, 7 לתזכורת יציאה
+function buildInitialTransitSpeech(routes, originClean, destClean, notePrefix, liveNote = '', arriveByOpts = null) {
   if (!routes.length) return '';
   const parts = [];
   if (notePrefix) parts.push(notePrefix);
+  if (arriveByOpts && arriveByOpts.targetArrText) {
+    const best = routes[0];
+    const bufNote = arriveByOpts.bufferMin ? ` (כולל מרווח ביטחון של ${arriveByOpts.bufferMin} דקות)` : '';
+    const busNote = (best.initialWalkSec >= 60 && best.firstTransitDepText && best.startLeaveText !== best.firstTransitDepText)
+      ? ` (אוטובוס ב-${best.firstTransitDepText})`
+      : '';
+    parts.push(
+      `כדי להגיע אל ${destClean} עד השעה ${arriveByOpts.targetArrText}${bufNote}, מועד היציאה הכי מאוחר הוא ${best.startLeaveText}${busNote}. ${best.spokenBody} סך הכול ${best.totalDurHe}, הגעה ליעד ב-${best.arrival}${best.marginHe || ''}.`
+        .replace(/\s+/g, ' ').trim()
+    );
+    for (let i = 1; i < routes.length; i++) {
+      parts.push(routes[i].shortSummary);
+    }
+    if (liveNote) parts.push(liveNote);
+    const tail = routes.length > 1
+      ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, להרחבת ביאור הליכה הקש 5, לשליחה למייל הקש 6, לתזכורת יציאה בצנתוק 10 דקות לפני הקש 7, ליציאה מוקדמת ובטוחה יותר ב-15 דקות הקש 8, לשמירת המסלול 4, לשאלה חדשה 0.`
+      : `להרחבת ביאור הליכה הקש 5, לשליחה למייל הקש 6, לתזכורת יציאה בצנתוק 10 דקות לפני הקש 7, ליציאה מוקדמת ובטוחה יותר ב-15 דקות הקש 8, לשמירת המסלול 4, לשאלה חדשה 0.`;
+    parts.push(tail);
+    return parts.join(' ');
+  }
   parts.push(`המסלול המהיר ביותר: ${routes[0].fullText}`);
   for (let i = 1; i < routes.length; i++) {
     parts.push(routes[i].shortSummary);
   }
   if (liveNote) parts.push(liveNote);
   const tail = routes.length > 1
-    ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, למייל 4, להליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`
-    : `לשליחה למייל הקש 4, להרחבה והליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.`;
+    ? `לפירוט חלופה 2${routes.length > 2 ? ' או 3' : ''} הקש 2${routes.length > 2 ? ' או 3' : ''}, להרחבת ביאור הליכה הקש 5, לשליחה למייל הקש 6, לשמירת המסלול 4, לאוטובוס הבא 8, לשאלה חדשה 0.`
+    : `להרחבת ביאור הליכה הקש 5, לשליחה למייל הקש 6, לשמירת המסלול 4, לאוטובוס הבא 8, לשאלה חדשה 0.`;
   parts.push(tail);
   return parts.join(' ');
 }
 
-function buildTransitEmailBody(routes, originClean, destClean, liveNote = '') {
+function buildTransitEmailBody(routes, originClean, destClean, liveNote = '', arriveByOpts = null) {
   const lines = [
     `# מסלולי תחבורה ציבורית: מ-${originClean} אל ${destClean}`,
     `הופק ב-${nowIsraelInfo().humanHe}`,
+    (arriveByOpts && arriveByOpts.targetArrText)
+      ? `- **יעד הגעה:** עד ${arriveByOpts.targetArrText}${arriveByOpts.bufferMin ? ` (מרווח ביטחון ${arriveByOpts.bufferMin} דקות)` : ''} | **יציאה הכי מאוחרת:** ${(routes[0] && routes[0].startLeaveText) || '-'}`
+      : '',
     liveNote ? `- **${liveNote}**` : '',
     '---'
   ].filter(Boolean);
@@ -1835,7 +2059,7 @@ const PLACES_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודקת את הכתובת ושעות הפתיחה של מעייני הישועה"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודק את הכתובת ושעות הפתיחה של מעייני הישועה"' },
       query: { type: 'STRING', description: 'Search query in Hebrew including city if known' },
       max_results: { type: 'INTEGER', description: '1 to 5 (default 3)' }
     },
@@ -2002,7 +2226,7 @@ const BUS_STOP_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודקת מול SIRI זמן אמת ופרטים לתחנה 61518"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודק מול SIRI זמן אמת ופרטים לתחנה 61518"' },
       stop_code: { type: 'STRING', description: '4 or 5 digit Israeli bus stop code (e.g. "61518"). Use "61518" for Home.' },
       stop_name: { type: 'STRING', description: 'Optional stop name/street/city if caller did not give a 4-5 digit code' },
       line_number: { type: 'STRING', description: 'Optional specific bus line number to filter (e.g. "210", "7", "480")' },
@@ -2087,17 +2311,20 @@ async function runBusStopInfo(args, s, deadline) {
 
 const BUS_LINE_SCHEDULE_DECL = {
   name: 'bus_line_schedule',
-  description: 'PRIMARY & EXCLUSIVE tool for Israeli bus line timetables/schedules (לוחות זמנים, לו"ז קו, שעות פעילות, אוטובוס ראשון/אחרון, כל כמה זמן יוצא קו X, מתי יוצא קו X מחר או אחרי שעה Y). Returns official Ministry of Transport GTFS schedules per direction, first/last bus, average frequency, and upcoming departures. NEVER use google_maps_route for a bus line timetable!',
+  description: 'PRIMARY & EXCLUSIVE tool for Israeli bus line timetables & specific-line departure questions (e.g. "מתי יש קו 15 ממודיעין עילית למודיעין בין 7 ל-10 בבוקר", לוח זמנים של קו X, כל כמה זמן יוצא קו X, אוטובוס ראשון/אחרון). Always pass origin_city, destination_city, from_time, and to_time when mentioned! NEVER substitute google_maps_route when the caller asks about a specific line number timetable.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודקת את לוח הזמנים של קו 210 מול משרד התחבורה"' },
-      line_number: { type: 'STRING', description: 'Bus line number (e.g. "210", "480", "300")' },
-      city: { type: 'STRING', description: 'Optional city name in Hebrew to narrow down the line (e.g. "מודיעין עילית", "ירושלים", "בני ברק")' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "בודק את לוח הזמנים של קו 15 מול משרד התחבורה"' },
+      line_number: { type: 'STRING', description: 'Bus line number (e.g. "15", "210", "480", "300")' },
+      origin_city: { type: 'STRING', description: 'Origin city/neighborhood in Hebrew if specified (e.g. "מודיעין עילית")' },
+      destination_city: { type: 'STRING', description: 'Destination city/neighborhood in Hebrew if specified (e.g. "מודיעין", "ירושלים")' },
+      city: { type: 'STRING', description: 'Optional general city name in Hebrew if origin/destination not separated' },
       agency: { type: 'STRING', description: 'Optional operator name in Hebrew (e.g. "קווים", "אגד", "דן", "מטרופולין")' },
       date: { type: 'STRING', description: 'Optional date YYYY-MM-DD (defaults to today in Israel)' },
       from_time: { type: 'STRING', description: 'Optional start hour HH:MM in Israel time to list departures from (e.g. "07:00", "19:30")' },
-      hours_ahead: { type: 'INTEGER', description: 'Hours window to check ahead (default 6, max 18)' }
+      to_time: { type: 'STRING', description: 'Optional end hour HH:MM in Israel time for a range (e.g. "10:00" for "בין 7 ל-10 בבוקר")' },
+      hours_ahead: { type: 'INTEGER', description: 'Hours window to check ahead when to_time is not given (default 6, max 18)' }
     },
     required: ['action_announcement', 'line_number']
   }
@@ -2106,22 +2333,25 @@ const BUS_LINE_SCHEDULE_DECL = {
 async function runBusLineSchedule(args, s, deadline) {
   const res = await queryMotLineSchedule({
     lineNumber: args.line_number,
+    originCity: args.origin_city || '',
+    destinationCity: args.destination_city || '',
     city: args.city || '',
     agency: args.agency || '',
     dateStr: args.date || '',
     fromTime: args.from_time || '',
+    toTime: args.to_time || '',
     hoursAhead: Number(args.hours_ahead) || 6
   });
   if (res.error) return res;
   const mdLines = [
-    `# לוח זמנים קו ${res.line} (${res.date})`,
+    `# לוח זמנים קו ${(res.matched_lines && res.matched_lines.join('/')) || res.line} (${res.date})`,
     '',
-    '| מפעיל | מסלול | ראשון | אחרון | תדירות | יציאות קרובות |',
-    '|---|---|---|---|---|---|',
-    ...res.schedules.map(sc => `| ${sc.agency || '-'} | ${sc.route_name} | ${sc.first_departure || '-'} | ${sc.last_departure || '-'} | ${sc.avg_frequency_min ? `כל ~${sc.avg_frequency_min} דק'` : '-'} | ${(sc.upcoming_departures || []).join(', ') || 'אין נסיעות בטווח'} |`)
+    '| קו | מפעיל | מסלול | ראשון | אחרון | תדירות | יציאות בטווח |',
+    '|---|---|---|---|---|---|---|',
+    ...res.schedules.map(sc => `| ${sc.line} | ${sc.agency || '-'} | ${sc.route_name} | ${sc.first_departure || '-'} | ${sc.last_departure || '-'} | ${sc.avg_frequency_min ? `כל ~${sc.avg_frequency_min} דק'` : '-'} | ${(sc.upcoming_departures || []).join(', ') || 'אין נסיעות בטווח'} |`)
   ];
   const sfRec = registerSessionFile(s, {
-    filename: `schedule_line_${String(res.line).replace(/[^a-zA-Z0-9]/g, '')}.md`,
+    filename: `schedule_line_${String(res.line).replace(/[^a-zA-Z0-9א-ת]/g, '')}.md`,
     kind: 'document',
     textContent: mdLines.join('\n'),
     title: `לוח זמנים קו ${res.line}`,
@@ -2131,51 +2361,70 @@ async function runBusLineSchedule(args, s, deadline) {
   return {
     status: 'ok',
     line: res.line,
+    matched_lines: res.matched_lines,
     date: res.date,
+    window: res.window,
     schedules: compactSchedules,
+    recommended_spoken_response: res.recommended_spoken_response || '',
+    instruction_to_model: 'הקרא למתקשר את הזמנים המדויקים מתוך recommended_spoken_response בצורה בהירה וקצרה, והצע לבדוק גם מסלול הגעה מנקודה לנקודה אם ירצה.',
     ...(sfRec ? { session_file_id: sfRec.id } : {})
   };
 }
 
 const MAPS_DECL = {
   name: 'google_maps_route',
-  description: 'ONLY for point-to-point route planning from Origin A to Destination B ("איך מגיעים מ... ל...", "איזה אוטובוס לוקחים מ... ל...", "מה הדרך הקצרה ביותר מ... ל..."). DO NOT use for bus line timetables (use bus_line_schedule) or single-stop live arrivals (use bus_stop_info). Supports street addresses, landmarks, saved place "בית", and 4-5 digit Israeli stop codes. Can be called MULTIPLE TIMES IN PARALLEL to compare two routes!',
+  description: 'Point-to-point route & latest-departure planner from Origin A to Destination B ("איך מגיעים מ... ל...", "מתי הכי מאוחר לצאת מ... ל... כדי להגיע עד שעה X", "באיזו שעה לצאת"). Supports transit (default), driving, and walking, as well as street addresses, landmarks, saved place "בית", and 4-5 digit Israeli stop codes. DO NOT use for bus line timetables (use bus_line_schedule) or single-stop live arrivals (use bus_stop_info). Can be called MULTIPLE TIMES IN PARALLEL to compare routes.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming origin & destination, e.g. "מחפשת לך נסיעה מתחנה 61518 לתחנה 3014"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement naming origin & destination, e.g. "בודק לך מתי לצאת ממודיעין עילית לירושלים כדי להגיע עד 10:00"' },
       origin: { type: 'STRING', description: 'Starting address, station, "בית", or 4-5 digit stop code in Israel' },
       destination: { type: 'STRING', description: 'Destination address, station, "בית", or 4-5 digit stop code in Israel' },
       origin_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli origin bus stop code (מספר תחנת מוצא), e.g. "61518"' },
       destination_stop_code: { type: 'STRING', description: 'Optional 4-5 digit Israeli destination bus stop code (מספר תחנת יעד), e.g. "3014"' },
       mode: { type: 'STRING', description: '"transit" (default), "walking", or "driving"' },
-      departure_time: { type: 'STRING', description: 'Optional: "now", "HH:MM", "+30m", or ISO-8601' },
-      arrival_time: { type: 'STRING', description: 'Optional (transit): desired arrival time in "HH:MM" or ISO-8601' }
+      departure_time: { type: 'STRING', description: 'Optional: "now", "HH:MM", "+30m", or ISO-8601. OMIT when arrival_time is given!' },
+      arrival_time: { type: 'STRING', description: 'Optional desired arrive-by deadline for transit, driving, OR walking when the caller asks when is the latest time to leave to arrive by a target hour ("מתי הכי מאוחר לצאת כדי להגיע עד X"), e.g. "10:00", "מחר 08:30", or ISO-8601' },
+      date: { type: 'STRING', description: 'Optional target date for departure_time or arrival_time: "היום", "מחר", "מחרתיים", "יום ראשון".."יום שבת", or "YYYY-MM-DD"' },
+      safety_buffer_minutes: { type: 'NUMBER', description: 'Optional safety margin in minutes to arrive BEFORE arrival_time (e.g. 10 or 15). Default 0.' }
     },
     required: ['action_announcement']
   }
 };
 
 async function computeRoutesV2Call(originSpec, destSpec, travelMode, depIso, arrIso, deadline) {
-  const body = {
+  const baseBody = {
     origin: originSpec, destination: destSpec, travelMode,
     computeAlternativeRoutes: true, languageCode: 'he', regionCode: 'IL', units: 'METRIC'
   };
-  if (arrIso && travelMode === 'TRANSIT') body.arrivalTime = arrIso;
-  else if (depIso) body.departureTime = depIso;
+  if (arrIso && travelMode === 'TRANSIT') baseBody.arrivalTime = arrIso;
+  else if (depIso) baseBody.departureTime = depIso;
+  if (travelMode === 'DRIVE' && depIso && new Date(depIso).getTime() > Date.now() + 60000) {
+    baseBody.routingPreference = 'TRAFFIC_AWARE';
+  }
 
-  const r = await http('https://routes.googleapis.com/directions/v2:computeRoutes', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': MAPS_KEY,
-      'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.localizedValues,routes.legs.duration,routes.legs.localizedValues,routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.localizedValues,routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails',
-      'User-Agent': CRAWLER_UA
-    },
-    body: JSON.stringify(body)
-  }, 15000, deadline);
-  const j = await r.json().catch(() => ({}));
-  return { ok: r.ok, status: r.status, routes: j.routes || [], errorMsg: (j.error && j.error.message) || '' };
+  const doFetch = async bodyObj => {
+    const r = await http('https://routes.googleapis.com/directions/v2:computeRoutes', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': MAPS_KEY,
+        'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.localizedValues,routes.legs.duration,routes.legs.localizedValues,routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.localizedValues,routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails',
+        'User-Agent': CRAWLER_UA
+      },
+      body: JSON.stringify(bodyObj)
+    }, 15000, deadline);
+    const j = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, routes: j.routes || [], errorMsg: (j.error && j.error.message) || '' };
+  };
+
+  let res = await doFetch(baseBody);
+  if (!res.ok && res.status === 400 && baseBody.routingPreference) {
+    const retryBody = { ...baseBody };
+    delete retryBody.routingPreference;
+    res = await doFetch(retryBody);
+  }
+  return res;
 }
 
 function resolveSavedPlaceText(raw, mem) {
@@ -2207,7 +2456,7 @@ function parseGpsPlaceSpec(str) {
 async function runGoogleMapsRoute(args, s, deadline) {
   if (!MAPS_KEY) return { error: 'GOOGLE_MAPS_API_KEY is not configured' };
   const mem = s && s.callerMem;
-  let modeInput = String(args.mode || 'transit').toLowerCase();
+  let modeInput = String(args.mode || 'transit').toLowerCase().trim();
   const originStopArg = String(args.origin_stop_code || '').replace(/\D/g, '');
   const destStopArg = String(args.destination_stop_code || '').replace(/\D/g, '');
   let originRaw = String(args.origin || originStopArg || '').trim();
@@ -2249,13 +2498,27 @@ async function runGoogleMapsRoute(args, s, deadline) {
   const destGps = parseGpsPlaceSpec(destRaw);
   const originInitSpec = originStop ? originStop.spec : (originGps ? originGps.spec : { address: originRaw });
   const destInitSpec = destStop ? destStop.spec : (destGps ? destGps.spec : { address: destRaw });
+  let activeOriginSpec = originInitSpec;
+  let activeDestSpec = destInitSpec;
 
-  const modeMap = { transit: 'TRANSIT', walking: 'WALK', driving: 'DRIVE', bicycling: 'BICYCLE' };
+  const modeMap = {
+    transit: 'TRANSIT', 'תחבורה ציבורית': 'TRANSIT',
+    walking: 'WALK', walk: 'WALK', 'הליכה': 'WALK',
+    driving: 'DRIVE', drive: 'DRIVE', car: 'DRIVE', 'רכב': 'DRIVE', 'נסיעה ברכב': 'DRIVE',
+    bicycling: 'BICYCLE', bicycle: 'BICYCLE', 'אופניים': 'BICYCLE'
+  };
   const travelMode = modeMap[modeInput] || 'TRANSIT';
   let originClean = cleanTransitHe(originStop ? originStop.label : (originGps ? originGps.label : originRaw));
   let destClean = cleanTransitHe(destStop ? destStop.label : (destGps ? destGps.label : destRaw));
-  const depIso = parseIsraelTimeInput(args.departure_time);
-  const arrIso = parseIsraelTimeInput(args.arrival_time);
+
+  const dateHint = String(args.date || '').trim();
+  const depIso = parseIsraelTimeInput(args.departure_time, dateHint);
+  const arrIso = parseIsraelTimeInput(args.arrival_time, dateHint);
+  const bufferMin = Math.max(0, Math.min(90, Math.round(Number(args.safety_buffer_minutes) || 0)));
+
+  if (String(args.arrival_time || '').trim() && !/^now$/i.test(String(args.arrival_time).trim()) && !arrIso && !depIso) {
+    return { error: 'שעת ההגעה או התאריך שצוינו כבר עברו או לא זוהו. נסה לציין שעה עתידית, למשל 10:00 או מחר ב-08:30.' };
+  }
 
   let notePrefix = '';
   if (originStop || destStop) {
@@ -2264,49 +2527,195 @@ async function runGoogleMapsRoute(args, s, deadline) {
     notePrefix = `${oPart} ${dPart}.`;
   }
 
-  const liveSiriPromise = (originStop && travelMode === 'TRANSIT' && !depIso && !arrIso)
-    ? fetchLiveStopArrivals(originStop.code, 4800).catch(() => null)
-    : Promise.resolve(null);
+  const resolvePlacesAndRetry = async (depArg, arrArg) => {
+    let resp = await computeRoutesV2Call(activeOriginSpec, activeDestSpec, travelMode, depArg, arrArg, deadline);
+    if ((!resp.routes || !resp.routes.length) && MAPS_KEY && (!(originStop || originGps) || !(destStop || destGps))) {
+      const [oPlaces, dPlaces] = await Promise.all([
+        (originStop || originGps) ? Promise.resolve([]) : queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
+        (destStop || destGps) ? Promise.resolve([]) : queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
+      ]);
+      if (oPlaces.length || dPlaces.length) {
+        activeOriginSpec = originStop ? originStop.spec : (originGps ? originGps.spec : (oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw }));
+        activeDestSpec = destStop ? destStop.spec : (destGps ? destGps.spec : (dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw }));
+        if (!originStop && oPlaces[0] && oPlaces[0].name) originClean = oPlaces[0].name;
+        if (!destStop && dPlaces[0] && dPlaces[0].name) destClean = dPlaces[0].name;
+        resp = await computeRoutesV2Call(activeOriginSpec, activeDestSpec, travelMode, depArg, arrArg, deadline);
+      }
+    }
+    return resp;
+  };
 
-  let [v2, liveSiri] = await Promise.all([
-    computeRoutesV2Call(originInitSpec, destInitSpec, travelMode, depIso, arrIso, deadline),
-    liveSiriPromise
-  ]);
+  let polished = [];
+  let liveSiri = null;
+  let arriveByOpts = null;
+  let tooLateFlag = false;
 
-  if ((!v2.routes || !v2.routes.length) && MAPS_KEY && (!(originStop || originGps) || !(destStop || destGps))) {
-    const [oPlaces, dPlaces] = await Promise.all([
-      (originStop || originGps) ? Promise.resolve([]) : queryGooglePlacesIL(originRaw, 1, deadline).catch(() => []),
-      (destStop || destGps) ? Promise.resolve([]) : queryGooglePlacesIL(destRaw, 1, deadline).catch(() => [])
+  if (arrIso && !depIso) {
+    // ---- מצב מתכנן יציאה חכם ("הגעה עד שעה X" — מתי הכי מאוחר לצאת) ----
+    const targetArrMs = new Date(arrIso).getTime();
+    const effectiveArrMs = targetArrMs - bufferMin * 60000;
+    const effectiveArrIso = new Date(effectiveArrMs).toISOString();
+    const targetArrText = fmtTimeIL(targetArrMs);
+    arriveByOpts = { targetArrMs, effectiveArrMs, targetArrText, bufferMin };
+
+    if (travelMode === 'TRANSIT') {
+      const useArriveTime = effectiveArrMs > Date.now() + 30000;
+      const v2 = await resolvePlacesAndRetry(null, useArriveTime ? effectiveArrIso : null);
+      if (v2.ok === false) {
+        return { error: 'שירות המפות לא זמין כרגע (' + v2.status + '). לא ניתן לדעת מתי הכי מאוחר לצאת.' };
+      }
+
+      const allRawBuilt = useArriveTime
+        ? (v2.routes || []).map(rt => buildPolishedRouteV2(rt, originClean, destClean, { mode: 'TRANSIT' }))
+        : [];
+
+      const onTimeFuture = allRawBuilt
+        .filter(r => r.finalArrivalMs && r.finalArrivalMs <= effectiveArrMs + 60000 && r.startLeaveMs >= Date.now() - 60000)
+        .sort((a, b) => (b.startLeaveMs - a.startLeaveMs) || (a.totalSec - b.totalSec));
+      const best = onTimeFuture[0];
+
+      if (best && deadline - Date.now() > 7000) {
+        const distinctEarlierCount = onTimeFuture.filter(r => r.startLeaveMs <= best.startLeaveMs - 5 * 60000).length;
+        const probes = [];
+        if (effectiveArrMs - best.finalArrivalMs >= 8 * 60000) {
+          const probeDepMs = Math.max(Date.now() + 60000, best.startLeaveMs + 4 * 60000);
+          if (probeDepMs < effectiveArrMs - 60000) {
+            probes.push(computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'TRANSIT', new Date(probeDepMs).toISOString(), null, deadline).catch(() => null));
+          }
+        }
+        if (distinctEarlierCount < 1) {
+          const backupArrMs = Math.max(Date.now() + 120000, best.finalArrivalMs - 10 * 60000);
+          probes.push(computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'TRANSIT', null, new Date(backupArrMs).toISOString(), deadline).catch(() => null));
+        }
+        if (probes.length) {
+          const probeResults = await Promise.all(probes);
+          for (const pr of probeResults) {
+            if (pr && Array.isArray(pr.routes)) {
+              for (const rt of pr.routes) {
+                allRawBuilt.push(buildPolishedRouteV2(rt, originClean, destClean, { mode: 'TRANSIT' }));
+              }
+            }
+          }
+        }
+      }
+
+      polished = finalizeTopRoutes(allRawBuilt, originClean, destClean, {
+        arriveByMs: targetArrMs, effectiveArriveByMs: effectiveArrMs, bufferMin, mode: 'TRANSIT'
+      });
+
+      if (!polished.length) {
+        let nowTry = !useArriveTime ? v2 : await computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'TRANSIT', null, null, deadline);
+        let noNightBus = false;
+        if ((!nowTry.routes || !nowTry.routes.length) && nowTry.ok !== false && deadline - Date.now() > 5000) {
+          const morningTry = await computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
+          if (morningTry.routes && morningTry.routes.length) { nowTry = morningTry; noNightBus = true; }
+        }
+        if (nowTry.routes && nowTry.routes.length) {
+          const nowBuilt = nowTry.routes.map(rt => buildPolishedRouteV2(rt, originClean, destClean, { mode: 'TRANSIT' }));
+          polished = finalizeTopRoutes(nowBuilt, originClean, destClean, { mode: 'TRANSIT' });
+          if (polished.length) {
+            tooLateFlag = true;
+            const lateMins = Math.max(1, Math.round((polished[0].finalArrivalMs - targetArrMs) / 60000));
+            const reasonPrefix = noNightBus
+              ? `כעת אין אוטובוסים פעילים ולא ניתן להגיע עד ${targetArrText}. האפשרות הראשונה בבוקר תגיע ב-${polished[0].arrival}: `
+              : `כבר מאוחר מדי להגיע עד ${targetArrText}${bufferMin ? ' עם מרווח הביטחון המבוקש' : ''} — היציאה הכי מהירה מעכשיו תגיע ב-${polished[0].arrival} (איחור של כ-${lateMins} דקות). `;
+            notePrefix = `${notePrefix ? notePrefix + ' ' : ''}${reasonPrefix}`;
+            arriveByOpts = null;
+          }
+        }
+      }
+    } else {
+      // DRIVE / WALK / BICYCLE: חישוב אחורנית + איטרציית עומסי תנועה בנהיגה
+      const depGuess1 = travelMode === 'DRIVE'
+        ? Math.max(Date.now() + 120000, effectiveArrMs - 45 * 60000)
+        : 0;
+      let v2 = await resolvePlacesAndRetry(depGuess1 ? new Date(depGuess1).toISOString() : null, null);
+      if (v2.ok === false) {
+        return { error: 'שירות המפות לא זמין כרגע (' + v2.status + '). לא ניתן לדעת מתי הכי מאוחר לצאת.' };
+      }
+      if (!v2.routes || !v2.routes.length) {
+        return { status: 'no_routes_found', details: v2.errorMsg || 'לא נמצאו מסלולים זמינים בין נקודות אלו.' };
+      }
+
+      const dur1 = parseSeconds((v2.routes[0] && v2.routes[0].duration) || (v2.routes[0] && v2.routes[0].legs && v2.routes[0].legs[0] && v2.routes[0].legs[0].duration));
+      const depGuess2 = effectiveArrMs - dur1 * 1000;
+      if (travelMode === 'DRIVE' && depGuess2 > Date.now() + 120000 && Math.abs(depGuess2 - depGuess1) > 10 * 60000 && deadline - Date.now() > 6000) {
+        const v2_2 = await computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'DRIVE', new Date(depGuess2).toISOString(), null, deadline).catch(() => null);
+        if (v2_2 && v2_2.ok && v2_2.routes && v2_2.routes.length) v2 = v2_2;
+      }
+
+      const rawModeBuilt = (v2.routes || []).map(rt => {
+        const rtSec = parseSeconds(rt.duration || (rt.legs && rt.legs[0] && rt.legs[0].duration));
+        return buildPolishedRouteV2(rt, originClean, destClean, {
+          mode: travelMode,
+          fixedDepartureMs: effectiveArrMs - rtSec * 1000
+        });
+      });
+
+      polished = finalizeTopRoutes(rawModeBuilt, originClean, destClean, {
+        arriveByMs: targetArrMs, effectiveArriveByMs: effectiveArrMs, bufferMin, mode: travelMode
+      });
+
+      if (!polished.length) {
+        const nowResp = (travelMode === 'DRIVE' && depGuess1 > Date.now() + 180000 && deadline - Date.now() > 5000)
+          ? await computeRoutesV2Call(activeOriginSpec, activeDestSpec, travelMode, null, null, deadline).catch(() => v2)
+          : v2;
+        const nowRoutes = (nowResp && nowResp.routes && nowResp.routes.length) ? nowResp.routes : v2.routes;
+        const nowBuilt = nowRoutes.map(rt => buildPolishedRouteV2(rt, originClean, destClean, {
+          mode: travelMode,
+          fixedDepartureMs: Date.now()
+        }));
+        polished = finalizeTopRoutes(nowBuilt, originClean, destClean, { mode: travelMode });
+        if (polished.length) {
+          tooLateFlag = true;
+          const lateMins = Math.max(1, Math.round((polished[0].finalArrivalMs - targetArrMs) / 60000));
+          notePrefix = `${notePrefix ? notePrefix + ' ' : ''}כבר מאוחר מדי להגיע עד ${targetArrText}${bufferMin ? ' עם מרווח הביטחון המבוקש' : ''} — היציאה הכי מהירה מעכשיו תגיע ב-${polished[0].arrival} (איחור של כ-${lateMins} דקות). `;
+          arriveByOpts = null;
+        }
+      }
+    }
+  } else {
+    // ---- מצב רגיל (יציאה עכשיו או בשעה מבוקשת) ----
+    const liveSiriPromise = (originStop && travelMode === 'TRANSIT' && !depIso && !arrIso)
+      ? fetchLiveStopArrivals(originStop.code, 4800).catch(() => null)
+      : Promise.resolve(null);
+
+    let [v2, fetchedSiri] = await Promise.all([
+      resolvePlacesAndRetry(depIso, arrIso),
+      liveSiriPromise
     ]);
-    if (oPlaces.length || dPlaces.length) {
-      const oSpec = originStop ? originStop.spec : (originGps ? originGps.spec : (oPlaces[0] && oPlaces[0].placeId ? { placeId: oPlaces[0].placeId } : { address: originRaw }));
-      const dSpec = destStop ? destStop.spec : (destGps ? destGps.spec : (dPlaces[0] && dPlaces[0].placeId ? { placeId: dPlaces[0].placeId } : { address: destRaw }));
-      if (!originStop && oPlaces[0] && oPlaces[0].name) originClean = oPlaces[0].name;
-      if (!destStop && dPlaces[0] && dPlaces[0].name) destClean = dPlaces[0].name;
-      v2 = await computeRoutesV2Call(oSpec, dSpec, travelMode, depIso, arrIso, deadline);
+    liveSiri = fetchedSiri;
+
+    if (v2.ok && (!v2.routes || !v2.routes.length) && travelMode === 'TRANSIT' && !depIso && !arrIso) {
+      const morningTry = await computeRoutesV2Call(activeOriginSpec, activeDestSpec, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
+      if (morningTry.routes && morningTry.routes.length) {
+        v2 = morningTry;
+        notePrefix = `${notePrefix ? notePrefix + ' ' : ''}כעת אין אוטובוסים פעילים, בבוקר הקרוב:`;
+      }
     }
-  }
 
-  if (v2.ok && (!v2.routes || !v2.routes.length) && travelMode === 'TRANSIT' && !depIso && !arrIso) {
-    const morningTry = await computeRoutesV2Call(originInitSpec, destInitSpec, 'TRANSIT', nextMorningIsraelIso(), null, deadline);
-    if (morningTry.routes && morningTry.routes.length) {
-      v2 = morningTry;
-      notePrefix = `${notePrefix ? notePrefix + ' ' : ''}כעת אין אוטובוסים פעילים, בבוקר הקרוב:`;
+    if (v2.ok === false) {
+      return { error: 'שירות המפות לא זמין כרגע (' + v2.status + '). לא ניתן לדעת אם יש מסלולים.' };
     }
+
+    if (!v2.routes || !v2.routes.length) {
+      return { status: 'no_routes_found', details: v2.errorMsg || 'לא נמצאו מסלולים זמינים בין נקודות אלו.' };
+    }
+
+    const baseDepMs = depIso ? new Date(depIso).getTime() : Date.now();
+    const built = v2.routes.map(rt => buildPolishedRouteV2(rt, originClean, destClean, {
+      mode: travelMode,
+      fixedDepartureMs: baseDepMs
+    }));
+    polished = finalizeTopRoutes(built, originClean, destClean, { mode: travelMode });
   }
 
-  if (v2.ok === false) {
-    return { error: 'שירות המפות לא זמין כרגע (' + v2.status + '). לא ניתן לדעת אם יש מסלולים.' };
+  if (!polished || !polished.length) {
+    return { status: 'no_routes_found', details: 'לא נמצאו מסלולים זמינים בין נקודות אלו.' };
   }
 
-  if (!v2.routes || !v2.routes.length) {
-    return { status: 'no_routes_found', details: v2.errorMsg || 'לא נמצאו מסלולים זמינים בין נקודות אלו.' };
-  }
-
-  const built = v2.routes.map(rt => buildPolishedRouteV2(rt, originClean, destClean));
-  const polished = finalizeTopRoutes(built, originClean, destClean);
   const liveNote = liveSiri && liveSiri.summaryHe ? liveSiri.summaryHe : '';
-  const overviewSpeech = buildInitialTransitSpeech(polished, originClean, destClean, notePrefix, liveNote);
+  const overviewSpeech = buildInitialTransitSpeech(polished, originClean, destClean, notePrefix, liveNote, arriveByOpts);
 
   if (s) {
     s.routeCallCount = (s.routeCallCount || 0) + 1;
@@ -2322,12 +2731,14 @@ async function runGoogleMapsRoute(args, s, deadline) {
     s.routeObjects = polished;
     s.routeAlternatives = polished.map(x => x.fullText);
     s.routeOverviewSpeech = overviewSpeech;
-    s.routeEmailBody = buildTransitEmailBody(polished, originClean, destClean, liveNote);
+    s.routeEmailBody = buildTransitEmailBody(polished, originClean, destClean, liveNote, arriveByOpts);
     s.routeQueryMeta = {
       origin: originStop ? originStop.code : originRaw,
       destination: destStop ? destStop.code : destRaw,
       mode: args.mode || 'transit',
-      baseDepMs: polished[0].firstDepMs || Date.now()
+      baseDepMs: polished[0].firstDepMs || Date.now(),
+      arrivalTargetMs: arriveByOpts ? arriveByOpts.targetArrMs : 0,
+      bufferMin: arriveByOpts ? bufferMin : 0
     };
     s.routeAudioCache = {};
     s.selectedRouteIdx = 0;
@@ -2341,6 +2752,10 @@ async function runGoogleMapsRoute(args, s, deadline) {
     origin: originClean,
     destination: destClean,
     mode: travelMode,
+    arrive_by_target: arriveByOpts ? arriveByOpts.targetArrText : null,
+    latest_departure: polished[0] ? (polished[0].startLeaveText || polished[0].departure) : null,
+    safety_buffer_minutes: bufferMin,
+    too_late: !!tooLateFlag,
     fastest_duration_sec: polished[0].durSec || 0,
     fastest_summary: polished[0].fullText,
     origin_stop: originStop || null,
@@ -2490,7 +2905,7 @@ const FETCH_WEBPAGE_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "קוראת את המידע מתוך האתר שנמצא"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "קורא את המידע מתוך האתר שנמצא"' },
       url: { type: 'STRING', description: 'Primary http/https URL' },
       urls: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional, up to 4 URLs' },
       focus: { type: 'STRING', description: 'Hebrew keywords of what you are looking for' }
@@ -2558,7 +2973,7 @@ const DEEP_REASONING_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מפעילה מודל חשיבה עמוקה לבניית התוכנה"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מפעיל מודל חשיבה עמוקה לבניית התוכנה"' },
       task_prompt: { type: 'STRING', description: 'MUST be written in ENGLISH: the complete task specification, constraints and desired output' },
       title: { type: 'STRING', description: 'Short Hebrew title for the result' }
     },
@@ -3457,7 +3872,7 @@ const GEN_AUDIO_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מקליטה ומכינה לך את קריינות השמע"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מקליט ומכין לך את קריינות השמע"' },
       script_text: { type: 'STRING', description: 'Exact Hebrew text to synthesize' },
       delivery: { type: 'STRING', description: '"play", "email", or "both"' },
       voice_gender: { type: 'STRING', description: '"male" or "female"' },
@@ -3996,7 +4411,7 @@ const GENERATE_MUSIC_LYRIA_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מפעילה את ליריה ליצירת השיר שביקשת"' },
+      action_announcement: { type: 'STRING', description: 'Specific Hebrew announcement, e.g. "מפעיל את ליריה ליצירת השיר שביקשת"' },
       prompt: { type: 'STRING', description: 'Detailed description of the song/music (genre, mood, instruments, tempo, language)' },
       lyrics: { type: 'STRING', description: 'Optional lyrics for the song' },
       style: { type: 'STRING', description: 'Optional musical style' },
@@ -4537,7 +4952,7 @@ const FIND_SONGS_DECL = {
   parameters: {
     type: 'OBJECT',
     properties: {
-      action_announcement: { type: 'STRING', description: 'e.g. "מחפשת שיר חדש של בערי וובר"' },
+      action_announcement: { type: 'STRING', description: 'e.g. "מחפש שיר חדש של בערי וובר"' },
       artist: { type: 'STRING', description: 'Artist name in Hebrew' },
       artist_aliases: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Alternative spellings in Hebrew and English, e.g. ["בערי וועבר","Beri Weber"]' },
       song_title: { type: 'STRING', description: 'Only if the caller named a song' }
@@ -4790,10 +5205,10 @@ async function runFindSongs(args, s, deadline) {
     commercial_releases: res.commercial_releases,
     youtube_results: ytViews,
     instruction_to_model: songs.length
-      ? 'הציגי את השירים עם תאריך הפרסום. להשמעה: play_media_item עם item_id, לשליחה במייל (MP3/MP4): email_media.'
+      ? 'הצג את השירים עם תאריך הפרסום. להשמעה: play_media_item עם item_id, לשליחה במייל (MP3/MP4): email_media.'
       : (ytViews.length
-        ? 'נמצאו תוצאות ביוטיוב שאפשר גם להשמיע (play_media_item) וגם לשלוח במייל כקובץ שמע MP3 או וידאו MP4 עם בחירת איכות (email_media). הציעי למתקשר.'
-        : 'לא נמצא שיר מלא להורדה. אמרי זאת בכנות, ציינו אילו מקורות נבדקו ומה כן נמצא, והציעי מעקב עם צנתוק. אל תשמיעי שיר אחר.')
+        ? 'נמצאו תוצאות ביוטיוב שאפשר גם להשמיע (play_media_item) וגם לשלוח במייל כקובץ שמע MP3 או וידאו MP4 עם בחירת איכות (email_media). הצע למתקשר.'
+        : 'לא נמצא שיר מלא להורדה. אמור זאת בכנות, ציין אילו מקורות נבדקו ומה כן נמצא, והצע מעקב עם צנתוק. אל תשמיע שיר אחר.')
   };
 }
 
@@ -4834,7 +5249,7 @@ async function runBrowsePodcasts(args, s) {
   } else {
     shows = await searchPodcastsDirectory(q, RADIO_FEEDS);
   }
-  if (!shows.length) return { status: 'not_found', message: 'לא נמצאה תוכנית תואמת. אל תציעי תוכנית אחרת כאילו היא המבוקשת.' };
+  if (!shows.length) return { status: 'not_found', message: 'לא נמצאה תוכנית תואמת. אל תציע תוכנית אחרת כאילו היא המבוקשת.' };
   const out = { status: 'ok', shows: shows.slice(0, 8).map(sh => showView(s, sh)) };
   const top = shows[0];
   if ((q || args.show_id) && top.type !== 'live_stream') {
@@ -4875,7 +5290,7 @@ async function runPlayMediaItem(args, s, deadline) {
   }
 
   let item = args.item_id ? findMediaItem(s, String(args.item_id).trim()) : null;
-  if (args.item_id && !item) return { error: 'הפריט לא נמצא. חפשי אותו מחדש ואל תשמיעי פריט אחר.' };
+  if (args.item_id && !item) return { error: 'הפריט לא נמצא. חפש אותו מחדש ואל תשמיע פריט אחר.' };
 
   if (!item && args.show_id) {
     const show = await findShow(String(args.show_id));
@@ -4896,7 +5311,7 @@ async function runPlayMediaItem(args, s, deadline) {
       if (!feed.headlines.length) return { error: 'לא נמצאו פרקים או מבזקים בפיד' };
       return {
         status: 'headlines_ready_to_read', station: showName, headlines: feed.headlines.slice(0, 7),
-        instruction_to_model: 'אין קובץ שמע. הקריאי את הכותרות עם התאריך שלהן.'
+        instruction_to_model: 'אין קובץ שמע. הקרא את הכותרות עם התאריך שלהן.'
       };
     }
     const wanted = String(args.episode || (args.resume ? 'resume' : 'latest')).trim().toLowerCase();
@@ -4941,19 +5356,13 @@ function playerIni(title) {
     'start=min',
     'last_play_auto=yes',
     'last_play_stop_type=exit,hangup,bookmark',
-    // 0 חוזר לשיחה עם תהילה; * לתפריט הראשי; 4 שליחה למייל בזמן השמעה; 6 העברה לתת-תיקייה; 7 לנגן ההשמעות השמורות; 8 ו-9 שמירת מיקום/סימנייה
+    // מקשי השמעה רגילים! 0 חוזר לשיחה עם נחום; * לתפריט הראשי; 8 מרכז את כל הפעולות (מייל, תיקיות, סימניות, נגן והסבר)
     'control_play0=go_to_folder',
     `playfile_control_play_0_goto=/${CHAT_EXT}`,
     'control_play*=go_to_folder',
     'playfile_control_play_*_goto=/',
-    api ? 'control_play4=send_api' : '',
-    api ? 'control_play6=send_api' : '',
-    api ? 'control_play7=send_api' : 'control_play7=go_to_folder',
-    api ? '' : `playfile_control_play_7_goto=/${MEDIA_PLAYER_EXT}`,
     api ? 'control_play8=send_api' : 'control_play8=go_to_folder',
-    api ? '' : `playfile_control_play_8_goto=/${CHAT_EXT}`,
-    api ? 'control_play9=send_api' : 'control_play9=go_to_folder',
-    api ? '' : `playfile_control_play_9_goto=/${BOOKMARKS_EXT || (HISTORY_EXT ? HISTORY_EXT + '/8' : CHAT_EXT)}`,
+    api ? '' : `playfile_control_play_8_goto=/${MEDIA_PLAYER_EXT}`,
     api ? `api_link=${PUBLIC_URL}/player${API_SECRET ? '?key=' + encodeURIComponent(API_SECRET) : ''}` : '',
     api ? `api_end_goto=/${CHAT_EXT}` : '',
     `playfile_end_goto=/${MEDIA_PLAYER_EXT}`,
@@ -5061,16 +5470,16 @@ async function trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel = '
       if (!announcedInitialEta && (Date.now() - loopStart) >= 3500 && Number.isFinite(st.etaSec) && st.etaSec >= 12 && pct < 20) {
         announcedInitialEta = true;
         lastProgressTextAt = Date.now();
-        pushJobProgress(job, sOrTurn, `מורידה את ${typeLabel}, צפי הורדה ${etaTxt}`, { force: true, kind: 'percent' });
+        pushJobProgress(job, sOrTurn, `מוריד את ${typeLabel}, צפי הורדה ${etaTxt}`, { force: true, kind: 'percent' });
       } else if (milestone >= 20 && milestone <= 80 && milestone > lastPctMilestone) {
         lastPctMilestone = milestone;
         announcedInitialEta = true;
         lastProgressTextAt = Date.now();
-        pushJobProgress(job, sOrTurn, `מורידה את ${typeLabel}, ${milestone} אחוז הושלמו${etaTxt ? ', ' + etaTxt : ''}`, { force: true, kind: 'percent' });
+        pushJobProgress(job, sOrTurn, `מוריד את ${typeLabel}, ${milestone} אחוז הושלמו${etaTxt ? ', ' + etaTxt : ''}`, { force: true, kind: 'percent' });
       } else if (Date.now() - lastProgressTextAt >= 18000) {
         lastProgressTextAt = Date.now();
         const pctPart = pct > 0 ? `, ${pct} אחוז הושלמו` : '';
-        pushJobProgress(job, sOrTurn, `עדיין מורידה את ${typeLabel}${pctPart}${etaTxt ? ', ' + etaTxt : ''}`, { kind: 'percent' });
+        pushJobProgress(job, sOrTurn, `עדיין מוריד את ${typeLabel}${pctPart}${etaTxt ? ', ' + etaTxt : ''}`, { kind: 'percent' });
       }
     } else if (st.phase === 'converting') {
       const convPct = Number(st.convertPercent) || 0;
@@ -5078,18 +5487,18 @@ async function trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel = '
       if (!announcedConvert) {
         announcedConvert = true;
         lastProgressTextAt = Date.now();
-        pushJobProgress(job, sOrTurn, `ההורדה הסתיימה במאה אחוז, כעת ממירה את הקובץ ל-${formatLabel}${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'phase' });
+        pushJobProgress(job, sOrTurn, `ההורדה הסתיימה במאה אחוז, כעת ממיר את הקובץ ל-${formatLabel}${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'phase' });
       } else {
         const convMilestone = Math.floor(convPct / 25) * 25;
         if (convMilestone >= 25 && convMilestone <= 75 && convMilestone > lastConvertMilestone) {
           lastConvertMilestone = convMilestone;
           lastProgressTextAt = Date.now();
-          pushJobProgress(job, sOrTurn, `ממירה את הקובץ ל-${formatLabel}, ${convMilestone} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'percent' });
+          pushJobProgress(job, sOrTurn, `ממיר את הקובץ ל-${formatLabel}, ${convMilestone} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`, { force: true, kind: 'percent' });
         } else if (Date.now() - lastProgressTextAt >= 16000) {
           lastProgressTextAt = Date.now();
           const msg = convPct >= 5
-            ? `עדיין ממירה ל-${formatLabel}, ${convPct} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`
-            : `עדיין ממירה ומעבדת את הקובץ ל-${formatLabel}`;
+            ? `עדיין ממיר ל-${formatLabel}, ${convPct} אחוז מההמרה הושלמו${convEta ? ', ' + convEta : ''}`
+            : `עדיין ממיר ומעבד את הקובץ ל-${formatLabel}`;
           pushJobProgress(job, sOrTurn, msg, { kind: 'percent' });
         }
       }
@@ -5097,7 +5506,7 @@ async function trackFonDownloaderProgress(dlJobId, { job, sOrTurn, typeLabel = '
       announcedSplit = true;
       lastProgressTextAt = Date.now();
       const est = st.partCountEst > 1 ? `ל-${st.partCountEst} חלקים נקיים` : 'לחלקים נקיים';
-      pushJobProgress(job, sOrTurn, `הקובץ גדול ממגבלת המייל, מפצלת ${est} ללא פגיעה באיכות`, { force: true, kind: 'phase' });
+      pushJobProgress(job, sOrTurn, `הקובץ גדול ממגבלת המייל, מפצל ${est} ללא פגיעה באיכות`, { force: true, kind: 'phase' });
     }
 
     if (Date.now() - localLastActive > 6 * 60 * 1000) {
@@ -5274,7 +5683,7 @@ async function prepareLibraryEntry(s, item, deadline) {
   let background = false;
   const maxSec = item.maxDurationSec ? Math.min(item.maxDurationSec, MEDIA_MAX_SEC) : MEDIA_MAX_SEC;
   try {
-    pushJobProgress(job, s, 'מורידה את קובץ השמע להשמעה', { force: true, kind: 'phase' });
+    pushJobProgress(job, s, 'מוריד את קובץ השמע להשמעה', { force: true, kind: 'phase' });
     let directWavReady = false;
     if (item.maxDurationSec && item.maxDurationSec <= 360 && FFMPEG && item.audioUrl && !item.youtubeUrl) {
       try {
@@ -5317,7 +5726,7 @@ async function prepareLibraryEntry(s, item, deadline) {
       await upload(String(i).padStart(3, '0'), buf, partDeadline, dir, 70000);
     };
 
-    pushJobProgress(job, s, 'מעבירה לנגן האישי שלך', { force: true, kind: 'phase' });
+    pushJobProgress(job, s, 'מעביר לנגן האישי שלך', { force: true, kind: 'phase' });
     if (!(await writeYemotText(`ivr2:${root}/ext.ini`, `type=playfile\nplayfile_end_goto=/${CHAT_EXT}\nplayfile_error_goto=/${CHAT_EXT}`))) {
       throw new UserError('לא ניתן היה להגדיר את הנגן בימות המשיח');
     }
@@ -5338,7 +5747,8 @@ async function prepareLibraryEntry(s, item, deadline) {
       truncatedAtSec: duration > maxSec ? maxSec : 0,
       addedAt: Date.now(), lastPlayedAt: 0,
       favorite: !!(existing && existing.favorite),
-      resume: null, bookmark: null
+      resume: null, bookmark: null,
+      cleanIniV71: true
     };
 
     let evicted = [];
@@ -5393,7 +5803,7 @@ function markPlayed(s, entry) {
   }).catch(() => {});
 }
 
-const PLAYER_CONTROLS = 'להרצה אחורה הקש 1, קדימה 3, לשליחה למייל בזמן השמעה 4, לעצירה 5, להעברה לתת תיקייה 6, לנגן ההשמעות השמורות 7, לחזרה לנחום 8 או 0, ולשמירה בסימניות 9';
+const PLAYER_CONTROLS = 'מקשי ההשמעה רגילים. לתפריט פעולות, שליחה למייל, תיקיות והסבר מקשים הקש 8, לחזרה לנחום הקש 0';
 
 const DEFAULT_LIBRARY_FOLDERS = ['כללי', 'מוזיקה', 'הקלטות', 'פודקאסטים ושיעורים', 'מועדפים'];
 function defaultFolderForEntry(e) {
@@ -5412,9 +5822,22 @@ function getAllLibraryFolders(mem) {
 
 // בונה את תשובת ההעברה לנגן. s.inPlayer נקבע רק כשהתשובה נשלחת בפועל (ראו applyPlayerTransfer)
 async function buildPlayerTransfer(s, entry, position) {
+  if (entry && entry.dir && !entry.cleanIniV71 && TOKEN) {
+    try {
+      if (await writeYemotText(`ivr2:${entry.dir}/ext.ini`, playerIni(entry.title), 8000)) {
+        entry.cleanIniV71 = true;
+        if (s && s.ph) {
+          updateCallerMemory(s.ph, m => {
+            const e = (m.library || []).find(x => x.id === entry.id || x.dir === entry.dir);
+            if (e) e.cleanIniV71 = true;
+          }).catch(() => {});
+        }
+      }
+    } catch (e) {}
+  }
   const pos = position || entry.resume;
   const resumeAt = pos && pos.ms > 0 && process.env.RESUME_WITH_MS !== '0' ? pos : null;
-  let intro = resumeAt ? `ממשיכה את ${entry.title} מהמקום שעצרת` : `מפעילה את ${entry.title}`;
+  let intro = resumeAt ? `ממשיך את ${entry.title} מהמקום שעצרת` : `מפעיל את ${entry.title}`;
   if (entry.truncatedAtSec) intro += `. הקובץ ארוך, ולכן הועלו רק ${Math.round(entry.truncatedAtSec / 60)} הדקות הראשונות`;
   if (!s.playerExplained) intro += '. ' + PLAYER_CONTROLS;
   const ref = await sysClip(s, intro, 18000);
@@ -6516,12 +6939,12 @@ async function runEmailMedia(args, sOrTurn, deadline) {
   const splitDir = path.join(os.tmpdir(), 'ems_' + crypto.randomBytes(4).toString('hex'));
   const longDeadline = Date.now() + 60 * 60 * 1000;
   try {
-    pushJobProgress(job, sOrTurn, 'מורידה את קובץ השמע לשליחה למייל', { force: true, kind: 'phase' });
+    pushJobProgress(job, sOrTurn, 'מוריד את קובץ השמע לשליחה למייל', { force: true, kind: 'phase' });
     await downloadMediaSmart(item, tmp + '.in', longDeadline, 150 * 1024 * 1024, sOrTurn);
     let ext = (/\.(mp3|m4a|aac|ogg|opus|wav|mp4)(?=\?|$)/i.exec(item.audioUrl) || [])[1] || '';
     let outPath = tmp + '.in';
     if ((!ext || !/^(mp3|m4a)$/i.test(ext)) && FFMPEG) {
-      pushJobProgress(job, sOrTurn, 'ממירה את קובץ השמע ל-MP3', { force: true, kind: 'phase' });
+      pushJobProgress(job, sOrTurn, 'ממיר את קובץ השמע ל-MP3', { force: true, kind: 'phase' });
       await execFileP(FFMPEG, ['-y', '-v', 'error', '-threads', '1', '-i', tmp + '.in', '-vn', '-b:a', '128k', '-metadata', `title=${item.title || ''}`, tmp + '.mp3'], { timeout: 10 * 60 * 1000 });
       outPath = tmp + '.mp3';
       ext = 'mp3';
@@ -6535,7 +6958,7 @@ async function runEmailMedia(args, sOrTurn, deadline) {
 
     let partFiles = [outPath];
     if (sz > rawLimit && FFMPEG) {
-      pushJobProgress(job, sOrTurn, 'הקובץ גדול ממגבלת המייל, מפצלת לחלקים נקיים ללא פגיעה באיכות', { force: true, kind: 'phase' });
+      pushJobProgress(job, sOrTurn, 'הקובץ גדול ממגבלת המייל, מפצל לחלקים נקיים ללא פגיעה באיכות', { force: true, kind: 'phase' });
       fs.mkdirSync(splitDir, { recursive: true });
       const dur = await ffmpegDuration(outPath) || 300;
       const segSec = Math.max(30, Math.floor(dur * ((rawLimit * 0.85) / sz)));
@@ -7189,7 +7612,7 @@ function launchDetachedBackgroundAgent({ phone, originConvId, historySnapshot, s
     try {
       const res = await askModel(t, [{
         role: 'user',
-        parts: [{ text: `בצעי כעת במלואה את משימת הרקע הבאה, וסכמי בבהירות מה בוצע ומה לא הצליח: ${detailedMission}` }]
+        parts: [{ text: `בצע כעת במלואה את משימת הרקע הבאה, וסכם בבהירות מה בוצע ומה לא הצליח: ${detailedMission}` }]
       }], bgDeadline, { isBackground: true });
       speech = parseCtl(responseText(res)).text;
       if (!speech) throw new Error('לא התקבלה תשובה מהמודל');
@@ -7375,7 +7798,7 @@ async function executeTool(fname, args, t, deadline) {
           status: 'already_registered',
           list_name: cur.listName,
           active: cur.active,
-          instruction_to_model: 'עדכן את המתקשר שהוא כבר רשום ופעיל לצנתוקים בחינם, והציעי לשלוח צנתוק ניסיון אם ירצה.'
+          instruction_to_model: 'עדכן את המתקשר שהוא כבר רשום ופעיל לצנתוקים בחינם, והצע לשלוח צנתוק ניסיון אם ירצה.'
         };
       }
       const regExt = await ensurePersonalTzintukExt(t.ph);
@@ -8149,8 +8572,9 @@ async function sysClip(s, text, timeoutMs, semanticId = '') {
   if (!cleanText) return readyCoreClip();
   const dir = (s && s.d) || ('/' + CHAT_EXT);
   const voice = (s && s.vc && VOICE_BY[s.vc]) || VOICE;
+  const vKey = ttsVoiceKey(voice);
   const fixed = !!semanticId || FIXED_PROMPTS.has(cleanText);
-  const name = clipHashName(ttsVoiceKey(voice), cleanText, fixed ? 'sp' : 'dy');
+  const name = clipHashName(vKey, cleanText, fixed ? 'sp' : 'dy');
   const key = dir + '/' + name;
 
   if (sysReady[key]) return 'f-' + key;
@@ -8163,7 +8587,7 @@ async function sysClip(s, text, timeoutMs, semanticId = '') {
       await upload(name, pcm, dl, dir, waitMs);
       sysReady[key] = true;
       if (fixed) {
-        sysRegistry[key] = { name, dir, text: cleanText, voice, semanticId: semanticId || 'fixed', updatedAt: Date.now() };
+        sysRegistry[key] = { name, dir, text: cleanText, voice: vKey, semanticId: semanticId || 'fixed', updatedAt: Date.now() };
         registryDirty = true;
         if (semanticId === 'sys_err') fallbackErrClipRef = 'f-' + key;
         persistAudioRegistry().catch(() => {});
@@ -8303,6 +8727,7 @@ async function ensureElevatorMusicClip(dir = '/' + CHAT_EXT) {
 }
 
 const MENU_OPEN = 'להקלטת בקשה הקש 1, להקלדה 2, לחדשות 5, לתחזית מזג האוויר 6, לקיצורים ותדריך בוקר 8, להיסטוריה 9, לנגן ההשמעות השמורות 0, ולתפריט הראשי של הקו הקש כוכבית סולמית';
+const joinGreeting = g => `${String(g || DEFAULT_GREET).replace(/\.+$/, '').trim()}. ${MENU_OPEN}`;
 const MENU = 'להקלטה הקש 1, להקלדה 2, לחדשות 5, לתחזית 6, לקיצורים ושגרות 8, לנגן השמורות 0';
 const KB_MORE = 'לבקשה נוספת, הקש 1 להקלטה או 2 להקלדה';
 const KB_START = 'הקלד את הבקשה. מקש 1 מפריד בין אותיות באותו מקש, 11 ומעלה לסימנים, פעמיים כוכבית למספרים, ובסיום הקש סולמית';
@@ -8319,7 +8744,7 @@ const FIXED_PROMPTS = new Set([
   'שליחת המייל בוטלה. ' + MENU, `${AGAIN}. ${MENU}`, 'הבקשה בוטלה. ' + MENU,
   `${BG_MOVED}. ${MENU}`, 'לא הספקתי להשלים את הבקשה בזמן. ' + MENU,
   // הברכה נטענת מהדיסק בכל שיחה ולא מופקת מחדש
-  ...[...Object.values(EXTS), EXT_FIRST].map(e => `${e.g}. ${MENU_OPEN}`)
+  ...[...Object.values(EXTS), EXT_FIRST].map(e => joinGreeting(e.g))
 ]);
 
 const idOf = q => String(q.ApiCallId || 'x').replace(/[^a-zA-Z0-9]/g, '').slice(-24) || 'x';
@@ -8399,12 +8824,13 @@ const emailConfirmFor = (s, pre) => { s.n++; s.mode = 'confirm_email'; s.p = 'E'
 const bgResumeChoiceFor = (s, pre) => { s.n++; s.mode = 'bg_resume_choice'; s.p = 'B' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
 const newsHubFor = (s, pre) => { s.n++; s.mode = 'news_hub'; s.p = 'N' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
 const shortcutsFor = (s, pre) => { s.n++; s.mode = 'shortcuts'; s.p = 'SC' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
+const socialFollowsFor = (s, pre) => { s.n++; s.mode = 'social_follows'; s.p = 'SF' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,10' + TAP_EMPTY; };
 const smartChoiceFor = (s, pre) => { s.n++; s.mode = 'smart_choice'; s.p = 'CH' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,12' + TAP_EMPTY; };
 const renderConfirmFor = (s, pre) => { s.n++; s.mode = 'render_confirm'; s.p = 'RC' + s.e + s.n; return 'read=' + pre + '=' + s.p + ',no,1,1,12' + TAP_EMPTY; };
 const BUILDERS = {
   ans: ansFor, route: routeChoiceFor, email_confirm: emailConfirmFor,
   bg_resume: bgResumeChoiceFor, news_hub: newsHubFor, shortcuts: shortcutsFor,
-  smart_choice: smartChoiceFor, render_confirm: renderConfirmFor
+  social_follows: socialFollowsFor, smart_choice: smartChoiceFor, render_confirm: renderConfirmFor
 };
 
 // מקלדת חכמה: ללא אותיות סופיות במקשים (המערכת הופכת אוטומטית בסוף מילה),
@@ -8519,7 +8945,7 @@ function startJob(s, work, firstStatus) {
     queue: firstStatus ? [firstStatus] : [],
     progressQueue: [],
     latestProgress: '',
-    currentAction: 'מעבדת את הבקשה שלך',
+    currentAction: 'מעבד את הבקשה שלך',
     lastProgressSentAt: 0,
     lastStatusUpdateAt: Date.now(),
     lastActivityAt: Date.now(),
@@ -8717,14 +9143,14 @@ async function doTurn(t, job, typed, recVal, recName) {
   let userParts, userText = '', audioReplacement = '';
 
   if (typed) {
-    job.currentAction = 'קוראת את ההקלדה שלך';
+    job.currentAction = 'קורא את ההקלדה שלך';
     let tq = typed, m;
     if ((m = SHORT_RE.exec(tq))) { s.len = 'short'; tq = tq.slice(m[0].length).trim() || 'אשר בקצרה'; }
-    else if ((m = LONG_RE.exec(tq))) { s.len = ''; tq = tq.slice(m[0].length).trim() || 'אשרי בהרחבה'; }
+    else if ((m = LONG_RE.exec(tq))) { s.len = ''; tq = tq.slice(m[0].length).trim() || 'אשר בהרחבה'; }
     userText = tq;
     userParts = [{ text: 'הבקשה הוקלדה במקשי הטלפון: ' + tq }];
   } else {
-    job.currentAction = 'מתמללת את ההקלטה שלך';
+    job.currentAction = 'מתמלל את ההקלטה שלך';
     let audio;
     try { audio = await download(recName, deadline, s.d, recVal, s.apiExt); }
     finally { del(recName, s.d); }
@@ -8749,7 +9175,7 @@ async function doTurn(t, job, typed, recVal, recName) {
   const context = buildTurnContext(t, t.groups) + (summary ? '\nתקציר מוקדם יותר בשיחה:\n' + summary : '');
   s.interruptedLast = false;
 
-  job.currentAction = 'חושבת על התשובה';
+  job.currentAction = 'חושב על התשובה';
   const a = await askModel(
     t,
     [...recent, { role: 'user', parts: [...userParts, { text: `[הקשר מערכת, לא להקראה]\n${context}` }] }],
@@ -8791,10 +9217,18 @@ async function doTurn(t, job, typed, recVal, recName) {
   const ctl = parseCtl(text);
   text = ctl.text || 'לא קיבלתי תשובה ברורה, נסו שוב';
 
-  // תשובת תחבורה יחידה מתחילה ישר ב"המסלול המהיר ביותר:" (לא בהשוואה מרובת מסלולים)
+  // תשובת תחבורה יחידה (גם הגעה-עד) משתמשת ישירות בניסוח המדויק בלי הקדמות (לא בהשוואה מרובה)
   if (t.awaitingRouteChoice && !t.isMultiToolComparison) {
-    const at = text.indexOf('המסלול המהיר ביותר:');
-    if (at > 0 && at < 120) text = text.slice(at);
+    const routeOnlyTools = (t.toolLog || []).length > 0 &&
+      (t.toolLog || []).every(x => ['google_maps_route', 'load_tools', 'google_places_search'].includes(x.name));
+    if (routeOnlyTools && t.routeOverviewSpeech && !t.awaitingEmailConfirm) {
+      text = t.routeOverviewSpeech;
+    } else {
+      const atFast = text.indexOf('המסלול המהיר ביותר:');
+      const atArr = text.indexOf('כדי להגיע אל ');
+      const at = atFast >= 0 ? atFast : atArr;
+      if (at > 0 && at < 120) text = text.slice(at);
+    }
   }
   const notes = failedActionNotes(t.toolLog);
   if (notes) text += ' ' + notes;
@@ -9104,13 +9538,16 @@ const emailRetryPrompt = (s, lead, deadline) =>
   speakAndReturn(s, `${lead}. לאישור ושליחה הקש 1, להקלטה חוזרת של הכתובת 2, לביטול 0.`, deadline, 'email_confirm', '');
 
 // ============================================================================
-// תפריט מקשי התחבורה הציבורית (1,2,3, 4=מייל, 5=הרחבה והליכה, 8=אוטובוס הבא)
+// תפריט מקשי התחבורה הציבורית (1,2,3=חלופות, 4=שמירה, 5=הליכה, 6=מייל, 7=תזכורת יציאה, 8=הבא/מוקדם יותר)
 // ============================================================================
 async function handleRouteMenuKey(s, q) {
   const d = digitsOf(q[s.p]);
   const routes = s.routeObjects || [];
   const alts = s.routeAlternatives || [];
-  const menuReminder = ' לחלופה אחרת הקש 1 עד 3, למייל 4, להליכה 5, לשמירת המסלול 6, לאוטובוס הבא 8, לשאלה חדשה 0.';
+  const isArriveBy = !!(s.routeQueryMeta && s.routeQueryMeta.arrivalTargetMs);
+  const menuReminder = isArriveBy
+    ? ' לחלופה 1, 2 או 3 הקש 1 עד 3, לביאור הליכה הקש 5, לשליחה למייל הקש 6, לתזכורת יציאה בצנתוק הקש 7, ליציאה מוקדמת ובטוחה יותר ב-15 דקות הקש 8, לשמירת המסלול 4, לשאלה חדשה 0.'
+    : ' לחלופה 1, 2 או 3 הקש 1 עד 3, לביאור הליכה הקש 5, לשליחה למייל הקש 6, לשמירת המסלול 4, לאוטובוס הבא 8, לשאלה חדשה 0.';
 
   const idx = parseInt(d, 10) - 1;
   if (idx >= 0 && idx < alts.length) {
@@ -9118,7 +9555,7 @@ async function handleRouteMenuKey(s, q) {
     return await speakAndReturn(s, `חלופה ${idx + 1}: ${alts[idx]}${menuReminder}`, Date.now() + 45000, 'route', 'alt_' + idx);
   }
 
-  if (d === '4') {
+  if (d === '6') {
     const toMail = defaultRecipient(s);
     const originClean = (routes[0] && routes[0].originClean) || 'מוצא';
     const destClean = (routes[0] && routes[0].destClean) || 'יעד';
@@ -9141,7 +9578,7 @@ async function handleRouteMenuKey(s, q) {
     return await speakAndReturn(s, `לשלוח את המסלולים לכתובת: ${spelled}? לאישור ושליחה הקש 1, להחלפת כתובת הקש 2, לביטול הקש 0.`, Date.now() + 40000, 'email_confirm', '');
   }
 
-  if (d === '6' && s.ph && s.routeQueryMeta) {
+  if (d === '4' && s.ph && s.routeQueryMeta) {
     const meta = s.routeQueryMeta;
     const label = `${cleanTransitHe(meta.origin)} אל ${cleanTransitHe(meta.destination)}`.slice(0, 50);
     const saved = await updateCallerMemory(s.ph, mem => {
@@ -9159,8 +9596,55 @@ async function handleRouteMenuKey(s, q) {
     return await speakAndReturn(s, `חלופה ${sel.option} — ${sel.walkDetailSpeech}${menuReminder}`, Date.now() + 40000, 'route', 'walk_' + (s.selectedRouteIdx || 0));
   }
 
+  if (d === '7' && routes.length) {
+    if (!s.ph) {
+      return await speakAndReturn(s, 'תזכורת יציאה בצנתוק זמינה רק למספר טלפון מזוהה.' + menuReminder, Date.now() + 25000, 'route', 'rem_no_ph');
+    }
+    const sel = routes[s.selectedRouteIdx || 0] || routes[0];
+    if (!sel.startLeaveMs || sel.startLeaveMs <= Date.now() + 2 * 60000) {
+      return await speakAndReturn(s, 'מועד היציאה קרוב מדי או שכבר עבר, ולכן לא ניתן לקבוע תזכורת ל-10 דקות לפני היציאה.' + menuReminder, Date.now() + 25000, 'route', 'rem_soon');
+    }
+    const remDueMs = Math.max(Date.now() + 60000, sel.startLeaveMs - 10 * 60000);
+    const rem = {
+      id: newId('rem'),
+      text: clip(`זמן לצאת לדרך ב-${sel.startLeaveText}: ${sel.originClean} אל ${sel.destClean} (${sel.lines})`, 200),
+      dueMs: remDueMs,
+      dueHe: fmtTimeIL(remDueMs),
+      fired: false
+    };
+    const r = await updateCallerMemory(s.ph, mem => {
+      mem.reminders = [rem, ...(mem.reminders || []).filter(x => !x.fired)].slice(0, 15);
+    });
+    s.callerMem = r.mem || s.callerMem;
+    if (r.saved) {
+      const memIdx = await loadReminderIndex().catch(() => null);
+      if (memIdx) {
+        memIdx.add(s.ph);
+        if (REMINDERS_INDEX) await writeYemotText(REMINDERS_INDEX, JSON.stringify({ phones: [...memIdx] })).catch(() => {});
+      }
+      return await speakAndReturn(s, `קבעתי עבורך תזכורת יציאה בצנתוק לשעה ${rem.dueHe}, עשר דקות לפני היציאה ב-${sel.startLeaveText}.${menuReminder}`, Date.now() + 30000, 'route', 'rem_ok');
+    }
+    return await speakAndReturn(s, 'לא הצלחתי לשמור את התזכורת כעת.' + menuReminder, Date.now() + 25000, 'route', 'rem_err');
+  }
+
   if (d === '8' && s.routeQueryMeta) {
     const meta = s.routeQueryMeta;
+    if (meta.arrivalTargetMs) {
+      const newBuf = (meta.bufferMin || 0) + 15;
+      startJob(s, async t => {
+        const dl = Date.now() + 55000;
+        const res = await runGoogleMapsRoute({
+          origin: meta.origin,
+          destination: meta.destination,
+          mode: meta.mode,
+          arrival_time: new Date(meta.arrivalTargetMs).toISOString(),
+          safety_buffer_minutes: newBuf
+        }, t, dl);
+        if (res.status !== 'ok') return { error: res.error || res.details || 'לא נמצאו חלופות מוקדמות יותר' };
+        return { pending: await synthesizeReply(t, res.recommended_spoken_response, dl, 'route', 'overview'), text: res.recommended_spoken_response };
+      }, 'מחפש עבורך יציאה מוקדמת ובטוחה יותר ב-15 דקות');
+      return await holdStep(s, null);
+    }
     const nextMs = (meta.baseDepMs || Date.now()) + 30 * 60000;
     startJob(s, async t => {
       const dl = Date.now() + 55000;
@@ -9281,13 +9765,13 @@ async function enterSocialFollowsHub(s) {
       ''
     );
   }
-  const spokenList = list.slice(0, 8).map((f, idx) => {
+  const spokenList = list.slice(0, 7).map((f, idx) => {
     const modeHe = f.notify === 'both' ? 'צנתוק ומייל' : (f.notify === 'email' ? 'מייל' : 'צנתוק');
     return `לביטול המעקב אחרי ${f.label} (${modeHe}) הקש ${idx + 1}`;
   }).join(', ');
   return await speakAndReturn(
     s,
-    `יש לך ${list.length} מעקבים קבועים פעילים: ${spokenList}. להוספת מעקב חדש בדיבור הקש 9, לבדיקת עדכונים כעת הקש כוכבית, לחזרה לקיצורים הקש 0.`,
+    `יש לך ${list.length} מעקבים קבועים פעילים: ${spokenList}. להוספת מעקב חדש בדיבור הקש 9, לבדיקת עדכונים כעת הקש 8, לחזרה לקיצורים הקש 0.`,
     Date.now() + 35000,
     'social_follows',
     ''
@@ -9300,7 +9784,7 @@ async function handleSocialFollowsKey(s, q) {
   if (d === '9') {
     return await askFor(s, 'אמור אחרי איזה ערוץ טלגרם או נושא תרצה שאעקוב בקביעות, ואם תרצה לקבל התרעה בצנתוק, במייל, או בשניהם');
   }
-  if (d === '*') {
+  if (d === '8') {
     startJob(s, async t => {
       const dl = Date.now() + 45000;
       const res = await runFollowSocialTopic({ action: 'check_now' }, t, dl);
@@ -9315,7 +9799,7 @@ async function handleSocialFollowsKey(s, q) {
     }, 'בודק כעת עדכונים חדשים במעקבים הקבועים שלך');
     return await holdStep(s, null);
   }
-  const idx = /^[1-8]$/.test(d) ? parseInt(d, 10) - 1 : -1;
+  const idx = /^[1-7]$/.test(d) ? parseInt(d, 10) - 1 : -1;
   if (idx >= 0 && s.ph) {
     s.callerMem = await loadCallerMemory(s.ph);
     const list = Array.isArray(s.callerMem && s.callerMem.socialFollows) ? s.callerMem.socialFollows : [];
@@ -9340,11 +9824,9 @@ async function enterShortcutsHub(s) {
     const stepTag = Array.isArray(item.steps) && item.steps.length > 1 ? ` (שגרה של ${item.steps.length} צעדים)` : '';
     return `ל${item.label || item.prompt}${stepTag} הקש ${k}`;
   }).join(', ');
-  const hasBuiltinOn1 = sc['1'] && sc['1'].builtin === 'morning_briefing';
-  const extraMorning = hasBuiltinOn1 ? '' : ' לתדריך הבוקר האישי המהיר הקש כוכבית.';
   return await speakAndReturn(
     s,
-    `שלוחת הקיצורים והשגרות של נחום: ${itemsText}.${extraMorning} להגדרת קיצור או שגרה מרובת צעדים בדיבור הקש 9, לחזרה לתפריט הקש 0.`,
+    `שלוחת הקיצורים והשגרות של נחום: ${itemsText}. להגדרת קיצור או שגרה מרובת צעדים בדיבור הקש 9, לחזרה לתפריט הקש 0.`,
     Date.now() + 35000,
     'shortcuts',
     ''
@@ -9577,7 +10059,7 @@ async function greet(s) {
   const alert = mem && mem.alerts && mem.alerts[0];
   if (alert) options.push(`יצא שיר חדש של ${alert.artist}: ${clip(alert.item.title, 70)}. להשמעה הקש 7`);
 
-  const opening = await sysClip(s, `${s.g}. ${MENU_OPEN}`);
+  const opening = await sysClip(s, joinGreeting(s.g));
   if (!options.length) return menuRead(s, opening);
   return menuRead(s, opening + '.' + await sysClip(s, options.join(', ')));
 }
@@ -10055,9 +10537,10 @@ async function handleWeather(req, res) {
   const say = async (text, prefix = 'WV', wait = 9) => {
     cleanupReplyFiles(ws);
     ws.n++; ws.p = prefix + ws.e + ws.n;
-    const built = await ttsUploadChain(ws, text, Date.now() + 50000, { voice: VOICE_BY[ws.vc], pace: ws.pace }, prefix.toLowerCase() + ws.e + ws.n);
-    ws.rFiles = built.files;
-    return res.send('read=' + built.chain + '=' + ws.p + ',no,1,1,' + wait + TAP_EMPTY);
+    const built = await ttsUploadChain(ws, text, Date.now() + 50000, { voice: VOICE_BY[ws.vc], pace: ws.pace }, prefix.toLowerCase() + ws.e + ws.n).catch(() => null);
+    ws.rFiles = (built && built.files) ? built.files : [];
+    const chain = (built && built.chain) ? built.chain : await sysClip({ d: chatDir }, text, 15000);
+    return res.send('read=' + chain + '=' + ws.p + ',no,1,1,' + wait + TAP_EMPTY);
   };
 
   const ensureData = async (force = false) => {
@@ -10374,7 +10857,7 @@ async function emailSavedLibraryEntry(ph, entry, toEmail) {
 }
 
 // ============================================================================
-// דיווחי הנגן (מקשים 4=מייל בזמן האזנה, 6=העברה לתיקייה, 7=נגן השמורות, 8=חזרה, 9=סימניה)
+// דיווחי הנגן (מקשי הנגן 1,3,4,5,6,7,9 רגילים; מקש 8 פותח תפריט פעולות והסבר מאוחד)
 // ============================================================================
 const pendingMediaPlayerAction = new Map();
 const mediaPlayerSessions = {};
@@ -10415,7 +10898,24 @@ async function handlePlayer(req, res) {
     }).catch(e => console.error('player position:', e.message));
   }
 
-  // מקש 4: שליחה למייל תוך כדי האזנה וחזרה מיידית לאותה נקודה!
+  // מקש 8 המאוחד: תפריט פעולות והסבר בזמן האזנה (מייל, העברת תיקייה, מועדפים, הסבר מקשים, חזרה)
+  if (key === '8') {
+    if (ph) {
+      const mem = await loadCallerMemory(ph).catch(() => null);
+      const entry = mem && (mem.library || []).find(e => e.dir === dir);
+      pendingMediaPlayerAction.set(ph, {
+        action: 'in_play_actions',
+        entryId: (entry && entry.id) || '',
+        returnDir: dir,
+        returnPos: position,
+        at: Date.now()
+      });
+      return res.send(`go_to_folder=/${MEDIA_PLAYER_EXT}`);
+    }
+    return res.send(`go_to_folder=/${CHAT_EXT}`);
+  }
+
+  // תמיכה לאחור בתיקיות ישנות עד להשלמת המעבר הרקעי ל-playerIni הנקי:
   if (key === '4' && ph) {
     const mem = await loadCallerMemory(ph).catch(() => null);
     const entry = mem && (mem.library || []).find(e => e.dir === dir);
@@ -10433,7 +10933,6 @@ async function handlePlayer(req, res) {
     return res.send(position ? `id_list_message=${ref}&go_to_folder_and_play=${dir},${position.file},${position.ms}` : `id_list_message=${ref}&go_to_folder=${dir}`);
   }
 
-  // מקש 6: העברה לתת-תיקייה וחזרה מיידית להשמעה
   if (key === '6' && ph) {
     const mem = await loadCallerMemory(ph).catch(() => null);
     const entry = mem && (mem.library || []).find(e => e.dir === dir);
@@ -10443,10 +10942,7 @@ async function handlePlayer(req, res) {
     }
   }
 
-  // מקש 7: מעבר ישיר לנגן ההשמעות השמורות
   if (key === '7') return res.send(`go_to_folder=/${MEDIA_PLAYER_EXT}`);
-  // מקש 8: חזרה לשיחה עם נחום
-  if (key === '8') return res.send(`go_to_folder=/${CHAT_EXT}`);
   return res.send('noop');
 }
 
@@ -10525,12 +11021,26 @@ async function handleMediaPlayer(req, res) {
     return say(`העברת ${clip(entry.title, 45)} לתת תיקייה: ${opts}, ליצירת תת תיקייה חדשה בהקלטה הקש 9, לביטול הקש 0.`, 'MPM', 12);
   };
 
-  // בדיקת בקשה מיידית מתוך האזנה (מקש 4 או מקש 6 בזמן ניגון)
+  // בדיקת בקשה מיידית מתוך האזנה (מקש 8 המאוחד, או מקשים 4/6 בתיקיות ישנות)
   const pendingAct = pendingMediaPlayerAction.get(ph);
-  if (pendingAct && !ms.p) {
+  if (pendingAct && (!ms.p || q[ms.p] === undefined)) {
     pendingMediaPlayerAction.delete(ph);
     if (Date.now() - pendingAct.at < 45000) {
       const targetEntry = (mem.library || []).find(e => e.id === pendingAct.entryId);
+      if (pendingAct.action === 'in_play_actions' && (targetEntry || pendingAct.returnDir)) {
+        ms.state = 'in_play_actions';
+        ms.pendingEntryId = (targetEntry && targetEntry.id) || '';
+        ms.pendingReturn = {
+          returnDir: pendingAct.returnDir || (targetEntry && targetEntry.dir),
+          returnPos: pendingAct.returnPos
+        };
+        const titleTxt = targetEntry ? clip(targetEntry.title, 45) : 'ההשמעה הנוכחית';
+        return say(
+          `תפריט פעולות והסבר בזמן האזנה ל${titleTxt}. להמשך האזנה מאותה נקודה הקש 1, לשליחה למייל הקש 2, להעברה לתת תיקייה הקש 3, לשמירה במועדפים הקש 4, להסבר על מקשי הניגון הרגילים הקש 5, למעבר לנגן ההשמעות השמורות הקש 7, ולחזרה לשיחה עם נחום הקש 0.`,
+          'MPA',
+          12
+        );
+      }
       if (targetEntry) {
         ms.pendingReturn = { returnDir: pendingAct.returnDir, returnPos: pendingAct.returnPos };
         ms.pendingEntryId = targetEntry.id;
@@ -10551,6 +11061,77 @@ async function handleMediaPlayer(req, res) {
   if (ms.state !== 'record_folder' && ms.state !== 'record_email' && isRootMenuKey(d)) {
     dropSession(mediaPlayerSessions, id);
     return res.send('go_to_folder=/');
+  }
+
+  // ---- תפריט פעולות והסבר מאוחד בזמן האזנה (נפתח במקש 8) ----
+  if (ms.state === 'in_play_actions') {
+    const entry = (mem.library || []).find(e => e.id === ms.pendingEntryId);
+    if (d === '0') {
+      dropSession(mediaPlayerSessions, id);
+      return res.send(`go_to_folder=${chatDir}`);
+    }
+    if (d === '1' || !d) {
+      const ret = await returnToPlaybackIfPending('ממשיכים בהשמעה');
+      if (ret) return ret;
+      return leave('חוזר לשיחה עם נחום', ms);
+    }
+    if (d === '2') {
+      if (!entry) {
+        const ret = await returnToPlaybackIfPending('לא זיהיתי את קובץ ההשמעה. ממשיכים בהשמעה');
+        if (ret) return ret;
+        return leave('לא זיהיתי את קובץ ההשמעה. חוזר לשיחה', ms);
+      }
+      const toMail = defaultRecipient({ ph, callerMem: mem });
+      if (!toMail) {
+        ms.state = 'record_email';
+        ms.n++; ms.p = 'MPE' + ms.e + ms.n; ms.recName = 'mpe' + ms.e + 'n' + ms.n;
+        const ref = await sysClip(ms, 'עדיין לא שמורה לך כתובת מייל. אמור כעת באנגלית את כתובת המייל שלך ובסיום הקש סולמית', 14000);
+        return res.send(`read=${ref}=${ms.p},no,record,${mpDir},${ms.recName},no,,,3,45`);
+      }
+      ms.pendingEmailTo = toMail;
+      ms.state = 'confirm_email';
+      return say(`לשלוח את ${clip(entry.title, 45)} לכתובת: ${spellEmailForHebrewSpeech(toMail)}? לאישור ושליחה הקש 1, לביטול הקש 0.`, 'MPC', 12);
+    }
+    if (d === '3') {
+      if (entry) return await promptMoveFolder(entry);
+      const ret = await returnToPlaybackIfPending('לא ניתן להעביר קובץ זה לתיקייה כעת. ממשיכים בהשמעה');
+      if (ret) return ret;
+      return leave('חוזר לשיחה', ms);
+    }
+    if (d === '4') {
+      if (entry) {
+        const bmPos = ms.pendingReturn && ms.pendingReturn.returnPos;
+        await updateCallerMemory(ph, m => {
+          const e = (m.library || []).find(x => x.id === entry.id);
+          if (e) { e.favorite = true; if (bmPos) e.bookmark = bmPos; }
+        }).catch(() => {});
+        const ret = await returnToPlaybackIfPending(`${clip(entry.title, 45)} נשמר במועדפים ובסימניות. ממשיכים בהשמעה`);
+        if (ret) return ret;
+      }
+      const ret = await returnToPlaybackIfPending('נשמר במועדפים. ממשיכים בהשמעה');
+      if (ret) return ret;
+      return leave('נשמר במועדפים. חוזר לשיחה', ms);
+    }
+    if (d === '5') {
+      return say(
+        'מקשי הנגן הרגילים בזמן האזנה: 1 אחורה 15 שניות, 3 קדימה 15 שניות, 5 השהיה והמשך, 4 האטה, 6 האצה, 7 התחלה מחדש, 9 דקה אחורה, 0 חזרה לנחום, כוכבית לתפריט הראשי, ומקש 8 לתפריט פעולות זה. להמשך האזנה הקש 1, למייל 2, לתיקייה 3, למועדפים 4, לנגן השמורות 7, לנחום 0.',
+        'MPH',
+        12
+      );
+    }
+    if (d === '7') {
+      ms.pendingReturn = null;
+      ms.pendingEntryId = '';
+      ms.state = 'browse';
+      ms.p = '';
+    } else {
+      const titleTxt = entry ? clip(entry.title, 45) : 'ההשמעה הנוכחית';
+      return say(
+        `תפריט פעולות בזמן האזנה ל${titleTxt}. להמשך האזנה הקש 1, למייל 2, לתת תיקייה 3, למועדפים 4, להסבר המקשים 5, לנגן השמורות 7, לחזרה לנחום 0.`,
+        'MPA',
+        12
+      );
+    }
   }
 
   // ---- מצב הקלטת שם תת-תיקייה חדשה ----
@@ -10815,7 +11396,7 @@ async function handleBookmarks(req, res) {
   if (!PLAYER_API_ENABLED && !bookmarkSessions[id] && active && active.inPlayer && active.inPlayer.dir) {
     const { dir, title } = active.inPlayer;
     const r = await updateCallerMemory(ph, m => { const e = m.library.find(x => x.dir === dir); if (e) e.favorite = true; return !!e; });
-    const ref = await sysClip(active, r.saved && r.result ? `${title} נשמר בסימניות. ממשיכה בהשמעה` : 'לא הצלחתי לשמור את הסימנייה', 15000);
+    const ref = await sysClip(active, r.saved && r.result ? `${title} נשמר בסימניות. ממשיך בהשמעה` : 'לא הצלחתי לשמור את הסימנייה', 15000);
     return res.send(`id_list_message=${ref}&go_to_folder=${dir}`);
   }
 
@@ -10858,9 +11439,10 @@ async function handleBookmarks(req, res) {
   const prompt = `סימניה ${bs.idx + 1} מתוך ${items.length}: ${cur.title}. להפעלה הקש 1, להסרה 3, לסימניה הבאה 5, לקודמת 6, לחזרה לשיחה 8 או 0.`;
   cleanupReplyFiles(bs);
   bs.n++; bs.p = 'BM' + bs.e + bs.n;
-  const built = await ttsUploadChain(bs, prompt, Date.now() + 30000, { voice: VOICE_BY[bs.vc], pace: bs.pace }, 'bm' + bs.e + bs.n);
-  bs.rFiles = built.files;
-  return res.send('read=' + built.chain + '=' + bs.p + ',no,1,1,9' + TAP_EMPTY);
+  const built = await ttsUploadChain(bs, prompt, Date.now() + 30000, { voice: VOICE_BY[bs.vc], pace: bs.pace }, 'bm' + bs.e + bs.n).catch(() => null);
+  bs.rFiles = (built && built.files) ? built.files : [];
+  const chain = (built && built.chain) ? built.chain : await sysClip({ d: chatDir }, prompt, 15000);
+  return res.send('read=' + chain + '=' + bs.p + ',no,1,1,9' + TAP_EMPTY);
 }
 
 // ============================================================================
@@ -10899,15 +11481,16 @@ async function handleHistory(req, res) {
   hs.t = Date.now();
 
   const convs = mem.conversations;
-  if (!convs.length) return leave('אין לך עדיין שיחות שמורות בהיסטוריה. עוברת לשיחה חדשה', hs);
+  if (!convs.length) return leave('אין לך עדיין שיחות שמורות בהיסטוריה. עובר לשיחה חדשה', hs);
   if (hs.idx >= convs.length) hs.idx = 0;
 
   const say = async (text, prefix, wait = 9) => {
     cleanupReplyFiles(hs);
     hs.n++; hs.p = prefix + hs.e + hs.n;
-    const built = await ttsUploadChain(hs, text, Date.now() + 45000, { voice: VOICE_BY[hs.vc], pace: hs.pace }, prefix.toLowerCase() + hs.e + hs.n);
-    hs.rFiles = built.files;
-    return res.send('read=' + built.chain + '=' + hs.p + ',no,1,1,' + wait + TAP_EMPTY);
+    const built = await ttsUploadChain(hs, text, Date.now() + 45000, { voice: VOICE_BY[hs.vc], pace: hs.pace }, prefix.toLowerCase() + hs.e + hs.n).catch(() => null);
+    hs.rFiles = (built && built.files) ? built.files : [];
+    const chain = (built && built.chain) ? built.chain : await sysClip({ d: chatDir }, text, 15000);
+    return res.send('read=' + chain + '=' + hs.p + ',no,1,1,' + wait + TAP_EMPTY);
   };
 
   const d = hs.p ? digitsOf(q[hs.p]) : '';
@@ -11049,7 +11632,7 @@ async function runSelftest() {
 
   await Promise.all([
     check('gemini_text', KEYS.length, async () => {
-      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: 'עני במילה אחת: תקין' }] }] }, deadline, 'minimal');
+      const r = await textGen({ contents: [{ role: 'user', parts: [{ text: 'ענה במילה אחת: תקין' }] }] }, deadline, 'minimal');
       must(responseText(r), 'תשובה ריקה');
       return { model: r._model };
     }),
@@ -11080,11 +11663,10 @@ async function runSelftest() {
       return { model: CF_IMAGE_MODEL, accounts: CF_ACCOUNTS.length };
     }),
     check('backup_image_search', true, async () => {
-      const urls = await openverseImageUrls('Jerusalem', deadline);
-      if (urls.length) return { source: 'Openverse', results: urls.length };
-      const wiki = await wikimediaImageUrls('Jerusalem', deadline);
-      must(wiki.length, 'לא חזרו תמונות');
-      return { source: 'Wikimedia', results: wiki.length };
+      const found = await searchWebImagesMultiEngine({ query: 'Jerusalem', queryEnglish: 'Jerusalem', limit: 2 });
+      const urls = (found && Array.isArray(found.urls)) ? found.urls : [];
+      must(urls.length > 0, 'לא חזרו תמונות');
+      return { sources: (found && found.sources) || [], results: urls.length };
     }),
     check('youtube', YOUTUBE_KEY, async () => {
       const r = await youtubeLookup('ניגון', false, deadline, 1);
@@ -13285,7 +13867,7 @@ async function runRecordLiveStream(args, t) {
     tzintuk_registered: tz.registered === true,
     instruction_to_model: tz.registered === true
       ? `אשר בקצרה שהקלטת ${mediaMode === 'video' ? 'הווידאו באיכות ' + videoQuality + ' של ' : ''}${st.name} למשך ${mins} דקות החלה ברקע ושיישלח צנתוק בסיום.`
-      : `אשר בקצרה שהקלטת ${mediaMode === 'video' ? 'הווידאו באיכות ' + videoQuality + ' של ' : ''}${st.name} למשך ${mins} דקות החלה ברקע. הציעי להירשם לצנתוקים בחינם (register_tzintuk) כדי לקבל צלצול התרעה בסיום ההקלטה.`
+      : `אשר בקצרה שהקלטת ${mediaMode === 'video' ? 'הווידאו באיכות ' + videoQuality + ' של ' : ''}${st.name} למשך ${mins} דקות החלה ברקע. הצע להירשם לצנתוקים בחינם (register_tzintuk) כדי לקבל צלצול התרעה בסיום ההקלטה.`
   };
 }
 
@@ -13830,11 +14412,11 @@ async function setupYemotExtensionsOnBoot() {
       await writeYemotText(`ivr2:${radioDir}/ext.ini`, `type=api\ntitle=רדיו וערוצי חדשות חי\napi_link=${PUBLIC_URL}/radio${keyQ}`, 10000);
       await writeYemotText(`ivr2:${radioDir}/99/ext.ini`, `type=api\ntitle=הערת שרת להקלטות מתוזמנות\napi_link=${PUBLIC_URL}/wake-recordings${keyQ}`, 10000);
       if (TTS_KEYS.length || CLOUD_TTS_KEY) {
-        sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v6_nahum').catch(() => {});
-        sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v5_nahum').catch(() => {});
+        await sysClip({ d: radioDir }, RADIO_MENU_SPEECH, 18000, 'rad_menu_v6_nahum').catch(() => {});
+        await sysClip({ d: radioDir }, TV_NEWS_MENU_SPEECH, 18000, 'rad_tv_menu_v5_nahum').catch(() => {});
+        await sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 12000, 'rad_conn_v6_nahum').catch(() => {});
+        await sysClip({ d: radioDir }, 'עוד רגע', 12000, 'rad_wait_v6_nahum').catch(() => {});
       }
-      sysClip({ d: radioDir }, 'מתחבר כעת לשידור החי, רק רגע', 12000, 'rad_conn_v6_nahum').catch(() => {});
-      sysClip({ d: radioDir }, 'עוד רגע', 12000, 'rad_wait_v6_nahum').catch(() => {});
       console.log(`live radio & TV news relay configured on ${radioDir} -> ${PUBLIC_URL}/radio (wake: ${radioDir}/99)`);
     } catch (e) {
       console.error('live radio setup note:', e.message);
@@ -13891,6 +14473,36 @@ async function setupYemotExtensionsOnBoot() {
   }
 }
 
+async function migrateLegacyPlayerInisOnBoot() {
+  if (!TOKEN || !MEDIA_PLAYER_EXT || !PLAYER_API_ENABLED) return;
+  const rootPath = `ivr2:/${MEDIA_PLAYER_EXT}`;
+  const rootDir = await ymGet('GetIVR2Dir', { path: rootPath }, 10000).catch(() => null);
+  const phoneDirs = (rootDir && Array.isArray(rootDir.dirs) ? rootDir.dirs : [])
+    .map(d => d && d.name)
+    .filter(n => /^\d{7,15}$/.test(String(n || '')));
+  let migrated = 0, inspected = 0;
+  for (const ph of phoneDirs) {
+    if (inspected >= 60) break;
+    const phDir = await ymGet('GetIVR2Dir', { path: `${rootPath}/${ph}` }, 10000).catch(() => null);
+    const slots = (phDir && Array.isArray(phDir.dirs) ? phDir.dirs : []).map(d => d && d.name).filter(Boolean);
+    for (const slot of slots) {
+      if (inspected >= 60) break;
+      inspected++;
+      const iniPath = `${rootPath}/${ph}/${slot}/ext.ini`;
+      const cur = await readYemotText(iniPath).catch(() => null);
+      const txt = cur && cur.status === 'ok' ? String(cur.contents || '') : '';
+      if (/control_play[4679]=send_api/.test(txt)) {
+        const titleM = /^title=(.+)$/m.exec(txt);
+        const cleanTitle = (titleM && titleM[1] ? titleM[1] : 'השמעה').trim();
+        await writeYemotText(iniPath, playerIni(cleanTitle), 10000).catch(() => {});
+        migrated++;
+      }
+      await sleep(120);
+    }
+  }
+  if (migrated) console.log(`player INI migration: updated ${migrated}/${inspected} legacy folders to clean controls`);
+}
+
 // ============================================================================
 // סנכרון בעליית השרת: טעינת קבצי הקול הקיימים, ניקוי זמניים והפעלת משימות מחזוריות
 // ============================================================================
@@ -13899,7 +14511,6 @@ async function syncAudioRegistryAndCatalogOnBoot() {
   loadReminderIndex().catch(() => {});
   loadFollowIndex().catch(() => {});
   loadScheduledRecordings(true).then(() => checkScheduledRecordings(false)).catch(() => {});
-  setupYemotExtensionsOnBoot().catch(() => {});
   syncSavedCookiesToDownloader(false).catch(() => {});
   setInterval(() => { checkScheduledRecordings(false).catch(e => console.error('scheduled rec:', e.message)); }, 30000).unref();
   setInterval(() => { if (!isSleepHoursIsrael()) getMusicCatalog(true).catch(() => {}); }, 30 * 60000).unref();
@@ -13933,7 +14544,43 @@ async function syncAudioRegistryAndCatalogOnBoot() {
   const entries = saved.entries || {};
   const activeVoiceKey = ttsVoiceKey(VOICE);
 
-  const dirs = uniqueList(['/' + CHAT_EXT, EXT_FIRST.d, LIVE_STREAM_EXT ? '/' + LIVE_STREAM_EXT : '']);
+  const mainDir = '/' + CHAT_EXT;
+  const greeting = (Object.values(EXTS).find(e => e.d === mainDir) || EXT_FIRST).g;
+  const corePrompts = [
+    { id: 'sys_open', text: joinGreeting(greeting) },
+    { id: 'sys_menu', text: MENU },
+    { id: 'sys_rec', text: 'דבר אחרי הצליל' },
+    { id: 'sys_ack', text: 'רגע אחד' },
+    ...WAIT_PHRASES.map((text, idx) => ({ id: `sys_wait_${idx}`, text })),
+    { id: 'sys_kb', text: KB_START },
+    { id: 'sys_more', text: `${KB_MORE}. ${MENU}` },
+    { id: 'sys_back', text: BACK_FROM_PLAYER },
+    { id: 'sys_bg', text: BG_OFFER },
+    { id: 'sys_err', text: `${ERR}. ${MENU}` }
+  ];
+  const protectedByKey = {};
+  for (const item of corePrompts) {
+    protectedByKey[mainDir + '/' + clipHashName(activeVoiceKey, item.text, 'sp')] = { text: item.text, semanticId: item.id, dir: mainDir };
+  }
+  for (const ft of FIXED_PROMPTS) {
+    const clean = String(ft || '').replace(/\s+/g, ' ').trim();
+    if (clean) protectedByKey[mainDir + '/' + clipHashName(activeVoiceKey, clean, 'sp')] = { text: clean, semanticId: 'fixed', dir: mainDir };
+  }
+  if (LIVE_STREAM_EXT) {
+    const radioDir = '/' + LIVE_STREAM_EXT;
+    const radioFixed = [
+      { id: 'rad_menu_v6_nahum', text: RADIO_MENU_SPEECH },
+      { id: 'rad_tv_menu_v5_nahum', text: TV_NEWS_MENU_SPEECH },
+      { id: 'rad_conn_v6_nahum', text: 'מתחבר כעת לשידור החי, רק רגע' },
+      { id: 'rad_wait_v6_nahum', text: 'עוד רגע' }
+    ];
+    for (const rf of radioFixed) {
+      const clean = String(rf.text || '').replace(/\s+/g, ' ').trim();
+      protectedByKey[radioDir + '/' + clipHashName(activeVoiceKey, clean, 'sp')] = { text: clean, semanticId: rf.id, dir: radioDir };
+    }
+  }
+
+  const dirs = uniqueList([mainDir, EXT_FIRST.d, LIVE_STREAM_EXT ? '/' + LIVE_STREAM_EXT : '']);
   let purgedLegacy = 0;
   for (const d of dirs) {
     const onDisk = await listYemotWavSet(d);
@@ -13945,13 +14592,22 @@ async function syncAudioRegistryAndCatalogOnBoot() {
       } else if (wavName.startsWith('sp')) {
         const k = d + '/' + wavName;
         const meta = entries[k];
-        // מנקה אוטומטית הקלטות ישנות של תהילה שאינן בקול הגברי החדש של נחום (_nahum6)
-        if (!meta || meta.voice !== activeVoiceKey) {
+        const prot = protectedByKey[k];
+        if (meta && meta.voice === activeVoiceKey) {
+          sysReady[k] = true;
+        } else if (prot) {
+          sysReady[k] = true;
+          sysRegistry[k] = {
+            name: wavName, dir: d, text: prot.text,
+            voice: activeVoiceKey, semanticId: prot.semanticId,
+            updatedAt: (meta && meta.updatedAt) || Date.now()
+          };
+          registryDirty = true;
+        } else {
+          // מנקה אוטומטית הקלטות ישנות שאינן בקול הגברי הפעיל של נחום
           del(wavName, d);
           purgedLegacy++;
           registryDirty = true;
-        } else {
-          sysReady[k] = true;
         }
       }
     }
@@ -13961,43 +14617,33 @@ async function syncAudioRegistryAndCatalogOnBoot() {
     if (!meta.semanticId && !FIXED_PROMPTS.has(meta.text) && Date.now() - (meta.updatedAt || 0) > 7 * 86400000) {
       del(meta.name, meta.dir);
       delete sysReady[k];
+      delete sysRegistry[k];
       registryDirty = true;
       continue;
     }
-    sysRegistry[k] = meta;
+    if (!sysRegistry[k]) sysRegistry[k] = meta;
   }
 
-  const mainDir = '/' + CHAT_EXT;
   // העלאת מוזיקת המעליות הרגועה לשימוש קבוע בזמני ההמתנה
   ensureElevatorMusicClip(mainDir).catch(() => {});
 
-  if (!TTS_KEYS.length && !CLOUD_TTS_KEY) return;
-  const greeting = (Object.values(EXTS).find(e => e.d === mainDir) || EXT_FIRST).g;
-  const corePrompts = [
-    { id: 'sys_open', text: `${greeting}. ${MENU_OPEN}` },
-    { id: 'sys_menu', text: MENU },
-    { id: 'sys_rec', text: 'דבר אחרי הצליל' },
-    { id: 'sys_ack', text: 'רגע אחד' },
-    ...WAIT_PHRASES.map((text, idx) => ({ id: `sys_wait_${idx}`, text })),
-    { id: 'sys_kb', text: KB_START },
-    { id: 'sys_more', text: `${KB_MORE}. ${MENU}` },
-    { id: 'sys_back', text: BACK_FROM_PLAYER },
-    { id: 'sys_bg', text: BG_OFFER },
-    { id: 'sys_err', text: `${ERR}. ${MENU}` }
-  ];
-
   let reused = 0, created = 0;
-  for (const item of corePrompts) {
-    const key = mainDir + '/' + clipHashName(activeVoiceKey, item.text);
-    if (sysReady[key]) {
-      reused++;
-      if (item.id === 'sys_err') fallbackErrClipRef = 'f-' + key;
-      continue;
+  if (TTS_KEYS.length || CLOUD_TTS_KEY) {
+    for (const item of corePrompts) {
+      const key = mainDir + '/' + clipHashName(activeVoiceKey, item.text, 'sp');
+      if (sysReady[key]) {
+        reused++;
+        if (item.id === 'sys_err') fallbackErrClipRef = 'f-' + key;
+        continue;
+      }
+      await sysClip({ d: mainDir }, item.text, 20000, item.id);
+      created++;
+      await sleep(TTS_ENGINE === 'cloud' ? 350 : 6500);
     }
-    await sysClip({ d: mainDir }, item.text, 20000, item.id);
-    created++;
-    await sleep(TTS_ENGINE === 'cloud' ? 350 : 6500);
   }
+
+  await setupYemotExtensionsOnBoot().catch(e => console.error('ext boot setup:', e.message));
+  migrateLegacyPlayerInisOnBoot().catch(e => console.error('ini migrate:', e.message));
   await persistAudioRegistry();
   console.log(`audio sync (Nahum ${activeVoiceKey}): ${reused} reused, ${created} generated, ${purgedLegacy} legacy clips purged`);
 }
@@ -14048,7 +14694,7 @@ module.exports = {
     isCallerActiveInYemot, sendYemotTzintukDetailed, sendYemotTzintuk, completeBackgroundTask,
     activeLiveRecordings, recordingBitrateProfile, startLiveRecordingJob, stopLiveRecordingJob,
     scheduleLiveRecording, cancelScheduledRecording, checkScheduledRecordings, hasUpcomingScheduledRecording,
-    runRecordLiveStream, handleLiveRadio, handleMediaPlayer, handlePlayer, handleRootResume, parseCtl,
+    runRecordLiveStream, handleLiveRadio, handleMediaPlayer, handlePlayer, handleRootResume, handleRouteMenuKey, parseCtl,
     MENU_OPEN, DEFAULT_GREET, RESUME_EXT, VOICE, VOICE_BY, cloudVoiceName, ttsVoiceKey,
     resumeLastPlace, describeLastActivity, GENERAL_NEWS_FEEDS, AI_TECH_FEEDS, FINANCE_NEWS_FEEDS,
     runFindAndEmailDocument, runSearchAndEmailImages, runSearchGlobalMedia, runEmailMedia, runDownloadWebpage,

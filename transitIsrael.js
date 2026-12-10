@@ -270,146 +270,353 @@ function parseLiveArrivalsFromCurlBus(code, curlBusJson, { lineFilter = '', limi
   };
 }
 
-// לוחות זמנים מלאים של קו אוטובוס מול משרד התחבורה (OpenBus Stride GTFS) — כולל ראשון, אחרון, תדירות וסינון שעה
-async function queryMotLineSchedule({ lineNumber, city = '', agency = '', dateStr = '', fromTime = '', hoursAhead = 6, timeoutMs = 9500 } = {}) {
+// נירמול שמות ערים ואבחנה חדה בין ערים דומות (כגון "מודיעין" מול "מודיעין עילית")
+function normTransitText(s) {
+  return String(s || '')
+    .replace(/["'״׳`\-_/\\.,()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanSpokenRouteName(raw) {
+  return String(raw || '')
+    .replace(/<->/g, ' אל ')
+    .replace(/-\d{1,2}#?$/g, '')
+    .replace(/#/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cityMatchesText(haystackRaw, cityRaw) {
+  const hay = normTransitText(haystackRaw);
+  const q = normTransitText(cityRaw);
+  if (!hay || !q) return false;
+
+  // מודיעין עילית / קריית ספר
+  if (/מודיעין\s*עילית|קריי?ת\s*ספר/.test(q)) {
+    return /מודיעין\s*עילית|קריי?ת\s*ספר/.test(hay);
+  }
+  // מודיעין (מכבים-רעות / מרכז) — לעולם לא להתבלבל עם "מודיעין עילית"!
+  if (/^מודיעין(?:\s*(?:מכבים|רעות|מרכז|עירוני|מערב|דרום))*$/.test(q)) {
+    const stripped = hay.replace(/מודיעין\s*עילית/g, ' ');
+    return /מודיעין/.test(stripped);
+  }
+  // תל אביב
+  if (/^תל\s*אביב|ת\s*א|תא$/.test(q)) {
+    return /תל\s*אביב|יפו/.test(hay);
+  }
+  // באר שבע
+  if (/^באר\s*שבע|ב\s*ש|בש$/.test(q)) {
+    return /באר\s*שבע/.test(hay);
+  }
+  // פתח תקווה
+  if (/^פתח\s*תקוו?ה|פ\s*ת|פת$/.test(q)) {
+    return /פתח\s*תקוו?ה/.test(hay);
+  }
+  // בני ברק
+  if (/^בני\s*ברק|ב\s*ב|בב$/.test(q)) {
+    return /בני\s*ברק/.test(hay);
+  }
+  // בית שמש
+  if (/^בית\s*שמש/.test(q)) {
+    return /בית\s*שמש/.test(hay);
+  }
+  // ירושלים
+  if (/^ירושלים/.test(q)) {
+    return /ירושלים/.test(hay);
+  }
+  // כל עיר אחרת (כולל קרית/קריית)
+  const qAlt = q.replace(/קריית/g, 'קרית');
+  const hAlt = hay.replace(/קריית/g, 'קרית');
+  return hAlt.includes(qAlt) || (q.length >= 4 && hAlt.includes(q));
+}
+
+function parseClockInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  let m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (m) {
+    const h = Math.min(23, Math.max(0, Number(m[1])));
+    const mn = Math.min(59, Math.max(0, Number(m[2])));
+    return { str: `${String(h).padStart(2, '0')}:${String(mn).padStart(2, '0')}`, min: h * 60 + mn };
+  }
+  m = /^(\d{1,2})$/.exec(s);
+  if (m) {
+    const h = Math.min(23, Math.max(0, Number(m[1])));
+    return { str: `${String(h).padStart(2, '0')}:00`, min: h * 60 };
+  }
+  return null;
+}
+
+// לוחות זמנים מלאים של קו אוטובוס מול משרד התחבורה (OpenBus Stride GTFS) — כולל מסלולי א/ב, כיוון מוצא->יעד, השלמת לוח יומי מלא וטווח שעות
+async function queryMotLineSchedule({
+  lineNumber,
+  originCity = '',
+  destinationCity = '',
+  city = '',
+  agency = '',
+  dateStr = '',
+  fromTime = '',
+  toTime = '',
+  hoursAhead = 6,
+  timeoutMs = 9500
+} = {}) {
   const line = String(lineNumber || '').replace(/^קו\s*/i, '').trim();
   if (!line) return { error: 'יש לציין מספר קו לבדיקת לוח זמנים' };
 
   const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '').trim())
     ? String(dateStr).trim()
     : getIsraelTodayStr();
-  const prevDate = getIsraelTodayStr(new Date(Date.parse(targetDate + 'T12:00:00Z') - 86400000));
+  const targetMs = Date.parse(targetDate + 'T12:00:00Z');
+  const d14Ago = getIsraelTodayStr(new Date(targetMs - 14 * 86400000));
+  const prevDate = getIsraelTodayStr(new Date(targetMs - 86400000));
+  const dow7Ago = getIsraelTodayStr(new Date(targetMs - 7 * 86400000));
 
-  let routes = [];
-  for (const d of [targetDate, prevDate]) {
-    const u = new URL('https://open-bus-stride-api.hasadna.org.il/gtfs_routes/list');
-    u.searchParams.set('route_short_name', line);
-    u.searchParams.set('date_from', d);
-    u.searchParams.set('date_to', d);
-    u.searchParams.set('limit', '40');
-    if (agency) u.searchParams.set('agency_name', agency);
-    if (city) u.searchParams.set('route_long_name_contains', city);
-    try {
-      const r = await fetch(u.toString(), { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutMs) });
-      if (!r.ok) continue;
-      const rows = await r.json().catch(() => []);
-      if (Array.isArray(rows) && rows.length) {
-        routes = rows;
-        break;
-      }
-    } catch (e) {}
+  const orig = String(originCity || '').trim();
+  const dest = String(destinationCity || '').trim();
+  const singleCity = String(city || '').trim();
+  const anyCityFilter = Boolean(orig || dest || singleCity);
+
+  // מועמדי קו: למשל "15" -> ["15", "15א", "15ב"], או "15א" -> ["15א", "15"]
+  const variantCandidates = [];
+  if (/^\d+$/.test(line)) {
+    variantCandidates.push(`${line}א`, `${line}ב`);
+  } else if (/^\d+[א-ת]+$/.test(line)) {
+    variantCandidates.push(line.replace(/[א-ת]+$/, ''));
   }
 
-  if (!routes.length && city) {
+  // רמז לחיפוש ב-Stride: שים לב שאם הביקוש הוא "מודיעין עילית" או "מודיעין", שניהם מכילים "מודיעין" או "מודיעין עילית"
+  const cityHints = [];
+  const pushHint = h => {
+    const clean = String(h || '').replace(/["'״׳]/g, '').trim();
+    if (clean && !cityHints.includes(clean)) cityHints.push(clean);
+  };
+  if (orig) pushHint(orig);
+  if (singleCity) pushHint(singleCity);
+  if (dest) pushHint(dest);
+  // אם עיר דו-מילתית כמו "מודיעין עילית" לא החזירה תוצאות, השורה יכולה לכלול שם קצר יותר ("קריית ספר" / "מודיעין")
+  if (!cityHints.length) cityHints.push('');
+
+  const fetchRoutesCandidate = async (candLine, hintText) => {
     const u = new URL('https://open-bus-stride-api.hasadna.org.il/gtfs_routes/list');
-    u.searchParams.set('route_short_name', line);
-    u.searchParams.set('date_from', prevDate);
+    u.searchParams.set('route_short_name', candLine);
+    u.searchParams.set('date_from', d14Ago);
     u.searchParams.set('date_to', targetDate);
+    u.searchParams.set('order_by', 'date desc');
     u.searchParams.set('limit', '60');
+    if (agency) u.searchParams.set('agency_name', agency);
+    if (hintText) u.searchParams.set('route_long_name_contains', hintText);
     try {
       const r = await fetch(u.toString(), { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutMs) });
-      if (r.ok) {
-        const rows = await r.json().catch(() => []);
-        if (Array.isArray(rows)) {
-          const cityNorm = city.replace(/["'״׳-]/g, ' ').trim();
-          const matched = rows.filter(rt => String(rt.route_long_name || '').includes(cityNorm));
-          routes = matched.length ? matched : rows;
-        }
+      if (!r.ok) return [];
+      const rows = await r.json().catch(() => []);
+      return Array.isArray(rows) ? rows : [];
+    } catch (e) {
+      return [];
+    }
+  };
+
+  let allFetchedRoutes = [];
+  const gatherRoutes = async (candLine) => {
+    let found = [];
+    for (const h of cityHints) {
+      const rows = await fetchRoutesCandidate(candLine, h);
+      if (rows.length) found.push(...rows);
+      if (found.length >= 25) break;
+    }
+    if (!found.length && anyCityFilter) {
+      // חיפוש לפי קו ב-14 הימים האחרונים בלי route_long_name_contains (למשל כי ב-GTFS כתוב "קריית ספר" במקום "מודיעין עילית") וסינון מקומי!
+      const rawAll = await fetchRoutesCandidate(candLine, '');
+      if (rawAll.length) found.push(...rawAll);
+    }
+    return found;
+  };
+
+  const exactRows = await gatherRoutes(line);
+  allFetchedRoutes.push(...exactRows);
+
+  const filterByCities = (rows) => {
+    if (!anyCityFilter) return rows;
+    return rows.filter(rt => {
+      const rn = String(rt.route_long_name || '');
+      if (orig && dest) return cityMatchesText(rn, orig) || cityMatchesText(rn, dest);
+      const targetCity = orig || dest || singleCity;
+      return cityMatchesText(rn, targetCity);
+    });
+  };
+
+  let cityMatchedRoutes = filterByCities(allFetchedRoutes);
+
+  // האם לקו המדויק אין כלל התאמה עירונית, או שהמסלול של הקו המדויק מיושן (>3 ימים אחורה) בעוד לווריאנט (למשל 15א) יש מסלול פעיל היום/אתמול?
+  const exactLatestDate = cityMatchedRoutes.reduce((mx, r) => (r.date > mx ? r.date : mx), '');
+  const exactIsStaleOrMissing = !cityMatchedRoutes.length || (exactLatestDate < prevDate && variantCandidates.length > 0);
+  if (exactIsStaleOrMissing && variantCandidates.length) {
+    const varResults = await Promise.all(variantCandidates.map(v => gatherRoutes(v)));
+    for (const vr of varResults) allFetchedRoutes.push(...vr);
+    cityMatchedRoutes = filterByCities(allFetchedRoutes);
+  }
+
+  // שמירה קשיחה: אם המשתמש ביקש עיר מסוימת, לעולם לא חוזרים לקו מעיר אחרת (למשל נצרת/אילת)!
+  if (!cityMatchedRoutes.length) {
+    const descParts = [`קו ${line}`];
+    if (orig && dest) descParts.push(`מ-${orig} אל ${dest}`);
+    else if (orig || dest || singleCity) descParts.push(`באזור ${orig || dest || singleCity}`);
+    return {
+      status: 'not_found',
+      line,
+      error: `לא נמצא ${descParts.join(' ')} בלוח הזמנים של משרד התחבורה.`,
+      suggestion: 'אפשר לבדוק מסלול חלופי ב-google_maps_route או לברר מספר קו אחר.'
+    };
+  }
+
+  // ניקוד כיוון והעדפת קו/וריאנט עדכני
+  const scoreRoute = (rt) => {
+    const rawName = String(rt.route_long_name || '');
+    const halves = rawName.split('<->');
+    const left = halves[0] || rawName;
+    const right = halves.slice(1).join(' ') || rawName;
+
+    let directionMatch = 'city';
+    let dirScore = 10;
+    if (orig && dest) {
+      const leftOrig = cityMatchesText(left, orig);
+      const rightDest = cityMatchesText(right, dest);
+      const leftDest = cityMatchesText(left, dest);
+      const rightOrig = cityMatchesText(right, orig);
+      if (leftOrig && rightDest) {
+        directionMatch = 'requested';
+        dirScore = 100;
+      } else if (leftDest && rightOrig) {
+        directionMatch = 'reverse';
+        dirScore = 50;
+      } else if (cityMatchesText(rawName, orig) && cityMatchesText(rawName, dest)) {
+        directionMatch = 'both_cities';
+        dirScore = 70;
+      } else {
+        dirScore = 15;
       }
-    } catch (e) {}
+    } else if (orig) {
+      if (cityMatchesText(left, orig)) { directionMatch = 'requested'; dirScore = 80; }
+      else if (cityMatchesText(right, orig)) { directionMatch = 'reverse'; dirScore = 40; }
+    } else if (dest) {
+      if (cityMatchesText(right, dest)) { directionMatch = 'requested'; dirScore = 80; }
+      else if (cityMatchesText(left, dest)) { directionMatch = 'reverse'; dirScore = 40; }
+    }
+
+    const isExactLine = String(rt.route_short_name || '').trim() === line;
+    const recencyScore = rt.date >= prevDate ? 30 : (rt.date >= dow7Ago ? 15 : 5);
+    const exactScore = isExactLine ? 12 : 0;
+    return { directionMatch, score: dirScore + recencyScore + exactScore };
+  };
+
+  // קיבוץ לפי (line_ref + agency + short_name + direction) לשמירת ההיסטוריה לימי גיבוי + שמירת הרשומה העדכנית ביותר
+  const byGroupKey = new Map();
+  for (const rt of cityMatchedRoutes) {
+    const gk = `${rt.route_short_name}|${rt.agency_name}|${rt.route_direction}|${rt.line_ref || rt.id}`;
+    if (!byGroupKey.has(gk)) byGroupKey.set(gk, []);
+    byGroupKey.get(gk).push(rt);
   }
 
-  if (!routes.length) {
-    return { status: 'not_found', error: `לא נמצא קו ${line}${city ? ` באזור ${city}` : ''} בנתוני משרד התחבורה.` };
+  const ranked = [];
+  for (const groupRows of byGroupKey.values()) {
+    groupRows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    const latest = groupRows[0];
+    const sc = scoreRoute(latest);
+    ranked.push({ latest, history: groupRows, ...sc });
+  }
+  ranked.sort((a, b) => (b.score - a.score) || String(b.latest.date || '').localeCompare(String(a.latest.date || '')));
+
+  // אם המשתמש ציין מוצא + יעד ויש התאמה מדויקת לכיוון המבוקש — נעדיף עד 3 מסלולים בכיוון המבוקש + מקסימום 1 הפוך; אחרת עד 4
+  let pickedRanked = [];
+  const hasReqDir = ranked.some(x => x.directionMatch === 'requested');
+  if (orig && dest && hasReqDir) {
+    const reqList = ranked.filter(x => x.directionMatch === 'requested' || x.directionMatch === 'both_cities').slice(0, 3);
+    const revList = ranked.filter(x => x.directionMatch === 'reverse').slice(0, 1);
+    pickedRanked = [...reqList, ...revList];
+  } else {
+    pickedRanked = ranked.slice(0, 4);
   }
 
-  const uniqueRoutes = [];
-  const seenKey = new Set();
-  for (const rt of routes) {
-    const k = `${rt.agency_name}|${rt.route_direction}|${rt.route_long_name}`;
-    if (seenKey.has(k)) continue;
-    seenKey.add(k);
-    uniqueRoutes.push(rt);
-    if (uniqueRoutes.length >= 4) break;
-  }
-
-  const dayStartIso = `${targetDate}T01:30:00Z`;
-  const dayEndIso = `${targetDate}T23:59:59Z`;
-
-  // חישוב שעת הסינון המבוקשת (HH:MM) בישראל להצגת "יציאות קרובות"
+  // חישוב חלון השעות המבוקש (from_time .. to_time)
+  const parsedFrom = parseClockInput(fromTime);
+  const parsedTo = parseClockInput(toTime);
   const isToday = targetDate === getIsraelTodayStr();
-  let filterMinOfDay = 0;
-  const fm = /^(\d{1,2}):(\d{2})$/.exec(String(fromTime || '').trim());
-  if (fm) {
-    filterMinOfDay = Number(fm[1]) * 60 + Number(fm[2]);
+  let filterMinStart = 0;
+  let filterMinEnd = 24 * 60 + 180;
+  if (parsedFrom && parsedTo) {
+    filterMinStart = parsedFrom.min;
+    filterMinEnd = parsedTo.min >= parsedFrom.min ? parsedTo.min : parsedFrom.min + Math.max(2, Number(hoursAhead) || 6) * 60;
+  } else if (parsedFrom) {
+    filterMinStart = parsedFrom.min;
+    filterMinEnd = filterMinStart + Math.max(2, Math.min(20, Number(hoursAhead) || 6)) * 60;
+  } else if (parsedTo) {
+    filterMinStart = 0;
+    filterMinEnd = parsedTo.min;
   } else if (isToday) {
     const nowHHMM = fmtTimeIsrael(Date.now());
-    const nm = /^(\d{1,2}):(\d{2})$/.exec(nowHHMM);
-    if (nm) filterMinOfDay = Math.max(0, Number(nm[1]) * 60 + Number(nm[2]) - 5);
+    const pNow = parseClockInput(nowHHMM);
+    if (pNow) filterMinStart = Math.max(0, pNow.min - 5);
+    filterMinEnd = filterMinStart + Math.max(2, Math.min(20, Number(hoursAhead) || 6)) * 60;
   }
+
   const toMinOfDay = hhmm => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''));
     return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
   };
 
-  const schedules = await Promise.all(uniqueRoutes.map(async rt => {
-    const fetchDayRides = async (params) => {
-      const u = new URL('https://open-bus-stride-api.hasadna.org.il/gtfs_rides/list');
-      for (const [k, v] of Object.entries(params)) u.searchParams.set(k, String(v));
-      u.searchParams.set('order_by', 'start_time asc');
-      u.searchParams.set('limit', '140');
-      try {
-        const r = await fetch(u.toString(), { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutMs) });
-        if (!r.ok) return [];
-        const rides = await r.json().catch(() => []);
-        return Array.isArray(rides) ? [...new Set(rides.map(rd => fmtTimeIsrael(rd.start_time)).filter(Boolean))] : [];
-      } catch (e) { return []; }
-    };
+  const fetchRouteRides = async (routeId) => {
+    const u = new URL('https://open-bus-stride-api.hasadna.org.il/gtfs_rides/list');
+    u.searchParams.set('gtfs_route_id', String(routeId));
+    u.searchParams.set('order_by', 'start_time asc');
+    u.searchParams.set('limit', '200');
+    try {
+      const r = await fetch(u.toString(), { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutMs) });
+      if (!r.ok) return [];
+      const rides = await r.json().catch(() => []);
+      if (!Array.isArray(rides)) return [];
+      const uniqueTimes = [...new Set(rides.map(rd => fmtTimeIsrael(rd.start_time)).filter(Boolean))];
+      uniqueTimes.sort((a, b) => toMinOfDay(a) - toMinOfDay(b));
+      return uniqueTimes;
+    } catch (e) {
+      return [];
+    }
+  };
 
-    let allTimes = await fetchDayRides({
-      gtfs_route_id: rt.id,
-      start_time_from: dayStartIso,
-      start_time_to: dayEndIso
-    });
+  const schedules = await Promise.all(pickedRanked.map(async ({ latest: rt, history, directionMatch }) => {
+    let allTimes = await fetchRouteRides(rt.id);
+    let effectiveDate = rt.date;
     let scheduleSourceNote = '';
-    if (!allTimes.length && rt.line_ref) {
-      const dayOfWeek = new Date(Date.parse(targetDate + 'T12:00:00Z')).getUTCDay();
-      const shiftDays = (dayOfWeek === 5 || dayOfWeek === 6 || dayOfWeek === 0) ? 7 : 1;
-      const shiftMs = shiftDays * 86400000;
-      const fbDate = getIsraelTodayStr(new Date(Date.parse(targetDate + 'T12:00:00Z') - shiftMs));
-      const fbFrom = `${fbDate}T01:30:00Z`;
-      const fbTo = `${fbDate}T23:59:59Z`;
-      let fbRouteId = null;
-      try {
-        const ru = new URL('https://open-bus-stride-api.hasadna.org.il/gtfs_routes/list');
-        ru.searchParams.set('route_short_name', rt.route_short_name);
-        ru.searchParams.set('line_refs', String(rt.line_ref));
-        ru.searchParams.set('date_from', fbDate);
-        ru.searchParams.set('date_to', fbDate);
-        ru.searchParams.set('limit', '5');
-        const rr = await fetch(ru.toString(), { headers: { Accept: 'application/json', 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutMs) });
-        if (rr.ok) {
-          const rRows = await rr.json().catch(() => []);
-          const exact = Array.isArray(rRows) && (rRows.find(x => String(x.line_ref) === String(rt.line_ref)) || rRows[0]);
-          if (exact && exact.id) fbRouteId = exact.id;
+
+    // הגנה קריטית מפני יום חלקי/בוקר מוקדם (כשלמשל ב-Stride יש רק נסיעה אחת להיום!): משלימים מהמופע השלם העדכני ביותר של אותו line_ref
+    if (allTimes.length < 3) {
+      const backups = [
+        ...history.filter(h => h.id !== rt.id && h.date === dow7Ago),
+        ...history.filter(h => h.id !== rt.id && h.date === prevDate),
+        ...history.filter(h => h.id !== rt.id)
+      ];
+      const triedIds = new Set([rt.id]);
+      for (const bk of backups) {
+        if (!bk || triedIds.has(bk.id)) continue;
+        triedIds.add(bk.id);
+        const fbTimes = await fetchRouteRides(bk.id);
+        if (fbTimes.length > allTimes.length) {
+          allTimes = fbTimes;
+          effectiveDate = bk.date;
+          if (bk.date === dow7Ago) scheduleSourceNote = 'לפי לוח זמנים של אותו יום בשבוע שעבר';
+          else if (bk.date === prevDate) scheduleSourceNote = 'לפי לוח זמנים של אתמול';
+          else scheduleSourceNote = `לפי לוח זמנים עדכני מ-${bk.date}`;
+          if (allTimes.length >= 3) break;
         }
-      } catch (e) {}
-      if (fbRouteId) {
-        allTimes = await fetchDayRides({
-          gtfs_route_id: fbRouteId,
-          start_time_from: fbFrom,
-          start_time_to: fbTo
-        });
       }
-      if (allTimes.length) scheduleSourceNote = shiftDays === 7 ? 'לפי לוח זמנים של אותו יום בשבוע שעבר' : 'לפי לוח זמנים עדכני של אתמול';
     }
 
     const minsList = allTimes.map(toMinOfDay).filter(m => m >= 0);
-    const maxWindowMin = filterMinOfDay + Math.max(2, Math.min(20, hoursAhead)) * 60;
-    const upcoming = allTimes.filter(t => {
+    const windowCap = (parsedFrom && parsedTo) ? 30 : 12;
+    const windowTimes = allTimes.filter(t => {
       const m = toMinOfDay(t);
-      return m >= filterMinOfDay && m <= maxWindowMin;
+      return m >= filterMinStart && m <= filterMinEnd;
     });
+
     let avgFreqMin = null;
     if (minsList.length >= 2) {
       const gaps = [];
@@ -420,28 +627,66 @@ async function queryMotLineSchedule({ lineNumber, city = '', agency = '', dateSt
       if (gaps.length) avgFreqMin = Math.round(gaps.reduce((a, b) => a + b, 0) / gaps.length);
     }
 
+    const lineActual = String(rt.route_short_name || line).trim();
+    const variantNote = lineActual !== line ? `גרסת הקו הפעילה (${lineActual})` : '';
+    const noteCombined = [variantNote, scheduleSourceNote].filter(Boolean).join(', ');
+
     return {
       route_id: rt.id,
-      line: rt.route_short_name,
+      line: lineActual,
       agency: rt.agency_name || operatorNameHe(rt.operator_ref),
       direction: rt.route_direction,
-      route_name: String(rt.route_long_name || '').replace(/<->/g, ' אל '),
-      date: rt.date,
+      direction_match: directionMatch,
+      route_name: cleanSpokenRouteName(rt.route_long_name),
+      date: effectiveDate,
       total_daily_rides: allTimes.length,
       first_departure: allTimes[0] || null,
       last_departure: allTimes.length ? allTimes[allTimes.length - 1] : null,
       avg_frequency_min: avgFreqMin,
-      upcoming_departures: upcoming.slice(0, 12),
+      upcoming_departures: windowTimes.slice(0, windowCap),
       all_departures: allTimes,
-      ...(scheduleSourceNote ? { note: scheduleSourceNote } : {})
+      ...(noteCombined ? { note: noteCombined } : {})
     };
   }));
+
+  // עדיפות ראשונה בתשובה המדוברת לכיוון המבוקש (ולכאלה שיש בהם נסיעות בפועל!)
+  const withRides = schedules.filter(s => s.total_daily_rides > 0);
+  const pool = withRides.length ? withRides : schedules;
+  const primary = pool[0];
+  const windowLabel = (parsedFrom && parsedTo)
+    ? `בין ${parsedFrom.str} ל-${parsedTo.str}`
+    : (parsedFrom ? `החל מהשעה ${parsedFrom.str}` : (parsedTo ? `עד השעה ${parsedTo.str}` : 'בשעות הקרובות'));
+
+  const spokenParts = [];
+  if (primary) {
+    const variantLead = primary.line !== line ? `קו ${primary.line} (הגרסה הפעילה של קו ${line})` : `קו ${primary.line}`;
+    const depText = primary.upcoming_departures.length
+      ? `${windowLabel} יש ${primary.upcoming_departures.length} יציאות בשעות ${primary.upcoming_departures.join(', ')}.`
+      : (primary.total_daily_rides
+        ? `${windowLabel} לא נמצאו יציאות. סך הכול ביום זה יש ${primary.total_daily_rides} נסיעות, אוטובוס ראשון ב-${primary.first_departure} ואחרון ב-${primary.last_departure}.`
+        : `לא נמצאו נסיעות מתוכננות בתאריך זה.`);
+    const metaTail = (primary.first_departure && primary.last_departure)
+      ? `אוטובוס ראשון ב-${primary.first_departure}, אחרון ב-${primary.last_departure}${primary.avg_frequency_min ? `, תדירות ממוצעת כל כ-${primary.avg_frequency_min} דקות` : ''}.`
+      : '';
+    spokenParts.push(`לוח הזמנים של ${variantLead} בחברת ${primary.agency || 'קווים'}, במסלול ${primary.route_name}: ${depText} ${metaTail}`.replace(/\s+/g, ' ').trim());
+
+    const rev = pool.find(s => s !== primary && (s.direction_match === 'reverse' || s.direction !== primary.direction));
+    if (rev && rev.total_daily_rides) {
+      const revWindow = rev.upcoming_departures.length
+        ? `${windowLabel}: ${rev.upcoming_departures.slice(0, 6).join(', ')}`
+        : `ראשון ב-${rev.first_departure}, אחרון ב-${rev.last_departure}`;
+      spokenParts.push(`בכיוון הנגדי (${rev.route_name}): ${revWindow}.`);
+    }
+  }
 
   return {
     status: 'ok',
     line,
+    matched_lines: [...new Set(schedules.map(s => s.line))],
     date: targetDate,
-    schedules
+    window: { from_time: parsedFrom ? parsedFrom.str : '', to_time: parsedTo ? parsedTo.str : '' },
+    schedules,
+    recommended_spoken_response: spokenParts.join(' ')
   };
 }
 
@@ -450,6 +695,8 @@ module.exports = {
   operatorNameHe,
   getIsraelTodayStr,
   fmtTimeIsrael,
+  cityMatchesText,
+  parseClockInput,
   fetchCurlBusFull,
   parseStopFromCurlBus,
   searchStopsBusNearby,
