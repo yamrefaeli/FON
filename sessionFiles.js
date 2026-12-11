@@ -83,8 +83,12 @@ function registerSessionFile(sOrTurn, {
   const isText = /^(text\/|application\/(json|xml|javascript))/.test(mime)
     || /\.(txt|md|html|htm|css|js|ts|py|json|csv|xml|sql|svg|yaml|yml|ini|sh|bat)$/i.test(cleanName);
 
+  const agentHolder = (sOrTurn && sOrTurn.agentState) || (s && s.agentState) || null;
+  const turnNo = Number((agentHolder && agentHolder.turnSeq) || 0);
+
   const rec = {
     id,
+    turnNo,
     filename: cleanName,
     kind, // 'audio' | 'video' | 'image' | 'html' | 'code' | 'document' | 'zip' | 'file'
     mimeType: mime,
@@ -99,6 +103,9 @@ function registerSessionFile(sOrTurn, {
   };
 
   s.sessionFiles[id] = rec;
+  if (agentHolder && agentHolder.activeTask && Array.isArray(agentHolder.activeTask.filesCreated)) {
+    if (!agentHolder.activeTask.filesCreated.includes(id)) agentHolder.activeTask.filesCreated.push(id);
+  }
 
   // שמירה על תקרת קבצים לשיחה (עד 35 קבצים כדי להגן על דיסק Render)
   const all = Object.values(s.sessionFiles).sort((a, b) => a.createdAt - b.createdAt);
@@ -271,10 +278,28 @@ async function trimOrConvertSessionMedia(sOrTurn, idOrName, { ffmpegBin, targetF
 function buildSessionFilesPromptSummary(sOrTurn) {
   const list = listSessionFiles(sOrTurn);
   if (!list.length) return '';
-  const lines = list.slice(-15).map(f =>
-    `[${f.id}] ${f.filename} (${f.kind}, ${humanBytesHe(f.size)}${f.description ? ', ' + f.description.slice(0, 70) : ''})`
-  );
-  return `קבצים שכבר נוצרו/הורדו וזמינים בשיחה זו (אין צורך להוריד או לייצר מחדש — השתמשי ב-manage_session_files או ב-session_file_ids): ${lines.join(' | ')}.`;
+  const s = getTargetSession(sOrTurn);
+  const agentHolder = (sOrTurn && sOrTurn.agentState) || (s && s.agentState) || null;
+  const curTurn = Number((agentHolder && agentHolder.turnSeq) || 0);
+  const recent = list.slice(-15);
+  const fmt = (f, includeTurn) =>
+    `[${f.id}]${includeTurn && f.turnNo ? ` (תור ${f.turnNo})` : ''} ${f.filename} (${f.kind}, ${humanBytesHe(f.size)}${f.description ? ', ' + f.description.slice(0, 65) : ''})`;
+
+  if (curTurn > 0) {
+    const curFiles = recent.filter(f => Number(f.turnNo || 0) === curTurn);
+    const oldFiles = recent.filter(f => Number(f.turnNo || 0) !== curTurn);
+    const parts = [];
+    if (curFiles.length) {
+      parts.push(`קבצים שנוצרו בתור הנוכחי (תור #${curTurn} — זמינים לעבודה/עריכה ב-manage_session_files או session_file_ids): ${curFiles.map(f => fmt(f, false)).join(' | ')}.`);
+    }
+    if (oldFiles.length) {
+      parts.push(`קבצים מתורים קודמים בשיחה (השתמש ב-manage_session_files/session_file_ids אך ורק אם המתקשר התייחס אליהם במפורש — לעולם אל תשלח או תצרף קבצים ישנים למשימה חדשה!): ${oldFiles.map(f => fmt(f, true)).join(' | ')}.`);
+    }
+    return parts.join('\n');
+  }
+
+  const lines = recent.map(f => fmt(f, false));
+  return `קבצים שכבר נוצרו/הורדו וזמינים בשיחה זו (אין צורך להוריד או לייצר מחדש — השתמש ב-manage_session_files או ב-session_file_ids): ${lines.join(' | ')}.`;
 }
 
 function cleanupSessionFilesWorkspace(s) {

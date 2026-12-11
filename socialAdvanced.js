@@ -253,78 +253,339 @@ async function extractAudioFromMediaFile(ffmpegPath, inputPath, { maxSeconds = 3
 }
 
 // ============================================================================
-// 3. אריזת HTML אופליין מלא ב-Base64 (SingleFile) + סורק אתר רב-עמודי ל-ZIP
+// 3. הורדת HTML חכמה (Charset) + אריזת HTML אופליין מלאה ב-Base64 (SingleFile)
 // ============================================================================
-async function inlineHtmlAssetsBase64(html, baseUrl, { maxTotalBytes = 8 * 1024 * 1024, maxImages = 18, timeoutMs = 14000 } = {}) {
+function sniffHtmlCharset(contentType, rawBuf) {
+  const ctM = /charset\s*=\s*["']?([a-zA-Z0-9._-]+)/i.exec(String(contentType || ''));
+  const headStr = rawBuf.subarray(0, Math.min(rawBuf.length, 4096)).toString('latin1');
+  const metaM = /<meta\b[^>]*charset=["']?\s*([a-zA-Z0-9._-]+)/i.exec(headStr)
+    || /<meta\b[^>]*content=["'][^"']*charset=([a-zA-Z0-9._-]+)/i.exec(headStr);
+  const raw = String((ctM && ctM[1]) || (metaM && metaM[1]) || 'utf-8').toLowerCase().trim();
+  if (/1255|cp1255|hebrew/.test(raw)) return 'windows-1255';
+  if (/8859-8/.test(raw)) return 'iso-8859-8-i';
+  if (/1252|latin1|8859-1/.test(raw)) return 'windows-1252';
+  return 'utf-8';
+}
+
+async function fetchHtmlDocumentSmart(url, { timeoutMs = 16000, maxBytes = 5 * 1024 * 1024 } = {}) {
+  const r = await fetch(url, {
+    redirect: 'follow',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Upgrade-Insecure-Requests': '1'
+    },
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const ab = await r.arrayBuffer();
+  const buf = Buffer.from(ab).subarray(0, maxBytes);
+  const ct = r.headers.get('content-type') || '';
+  const charset = sniffHtmlCharset(ct, buf);
+  let html = '';
+  try {
+    html = new TextDecoder(charset).decode(buf);
+  } catch (e) {
+    html = buf.toString('utf8');
+  }
+  return { ok: r.ok, status: r.status, finalUrl: r.url || url, html, charset, contentType: ct };
+}
+
+function sniffImageMime(buf, contentType = '') {
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (ct.startsWith('image/')) return ct;
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  const head = buf.subarray(0, 200).toString('utf8').trimStart();
+  if (/^<(?:svg|\?xml)/i.test(head)) return 'image/svg+xml';
+  if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) return 'image/x-icon';
+  return '';
+}
+
+function parseTagAttributes(tagStr) {
+  const attrs = {};
+  for (const m of String(tagStr || '').matchAll(/([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+  }
+  return attrs;
+}
+
+function pickBestSrcFromSrcset(srcsetRaw) {
+  const items = String(srcsetRaw || '').split(',').map(part => {
+    const tokens = part.trim().split(/\s+/);
+    const url = tokens[0] || '';
+    const desc = tokens[1] || '';
+    const weight = /^\d+w$/i.test(desc) ? parseInt(desc, 10) : (/^\d+(?:\.\d+)?x$/i.test(desc) ? parseFloat(desc) * 1000 : 500);
+    return { url, weight };
+  }).filter(x => x.url && !/^data:/i.test(x.url));
+  if (!items.length) return '';
+  items.sort((a, b) => b.weight - a.weight);
+  return items[0].url;
+}
+
+async function inlineHtmlAssetsBase64(html, baseUrl, {
+  maxTotalBytes = 10 * 1024 * 1024,
+  maxImages = 30,
+  maxCss = 10,
+  timeoutMs = 16000,
+  localPageMap = null
+} = {}) {
   let out = String(html || '');
-  if (!out || !baseUrl) return { html: out, inlinedImages: 0, inlinedCss: 0 };
+  if (!out || !baseUrl) return { html: out, inlinedImages: 0, inlinedCss: 0, inlinedFonts: 0, inlinedFavicon: 0, inlinedBytes: 0 };
+
+  const baseTagM = /<base\b[^>]*\bhref=["']([^"']+)["'][^>]*>/i.exec(out);
+  let effectiveBase = baseUrl;
+  if (baseTagM && baseTagM[1]) {
+    try { effectiveBase = new URL(decodeEntities(baseTagM[1]), baseUrl).href; } catch (e) {}
+  }
+  // הסרת <base> ו-CSP כדי שקישורי אופליין data: וקישורים פנימיים יעבדו בחופשיות
+  out = out
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '');
+
+  if (/<head[^>]*>/i.test(out) && !/<meta\b[^>]*charset=/i.test(out.slice(0, 4000))) {
+    out = out.replace(/<head[^>]*>/i, m => `${m}\n<meta charset="utf-8">`);
+  }
+
   const deadline = Date.now() + timeoutMs;
   let usedBytes = 0;
   let inlinedImages = 0;
   let inlinedCss = 0;
+  let inlinedFonts = 0;
+  let inlinedFavicon = 0;
 
-  const resolveUrl = (rel) => {
-    try { return new URL(decodeEntities(rel), baseUrl).href; } catch (e) { return ''; }
+  const resolveUrl = (rel, relBase = effectiveBase) => {
+    try {
+      const cleaned = decodeEntities(String(rel || '')).trim();
+      if (!cleaned || /^(?:javascript:|mailto:|tel:|#|blob:)/i.test(cleaned)) return '';
+      return new URL(cleaned, relBase).href;
+    } catch (e) { return ''; }
   };
 
-  // 1. הטמעת גיליונות CSS חיצוניים (עד 4 קבצים, עד 500KB כל אחד)
-  const cssLinks = [...out.matchAll(/<link\b[^>]*rel=["'][^"']*stylesheet[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>/gi)].slice(0, 4);
-  for (const m of cssLinks) {
-    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
-    const cssUrl = resolveUrl(m[1]);
-    if (!cssUrl || !/^https?:\/\//i.test(cssUrl)) continue;
+  const inlineAssetDataUri = async (absUrl, maxAssetBytes = 350 * 1024, accept = '*/*') => {
+    if (!absUrl || !/^https?:\/\//i.test(absUrl)) return null;
+    if (Date.now() > deadline || usedBytes >= maxTotalBytes) return null;
     try {
-      const r = await fetch(cssUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(4000) });
-      if (!r.ok) continue;
-      const txt = (await r.text()).slice(0, 450 * 1024);
-      if (txt.length && usedBytes + txt.length <= maxTotalBytes) {
-        usedBytes += txt.length;
-        inlinedCss++;
-        out = out.replace(m[0], `<style data-inlined-from="${escHtml(cssUrl)}">\n${txt}\n</style>`);
-      }
-    } catch (e) {}
-  }
-
-  // 2. הטמעת תמונות כ-Base64 Data URI (עד maxImages תמונות, כל תמונה עד 900KB, סה"כ עד maxTotalBytes)
-  const imgTags = [...out.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)];
-  const uniqueImgSrcs = [];
-  const seenSrc = new Set();
-  for (const m of imgTags) {
-    const rawSrc = m[1];
-    if (!rawSrc || /^data:/i.test(rawSrc)) continue;
-    if (seenSrc.has(rawSrc)) continue;
-    seenSrc.add(rawSrc);
-    uniqueImgSrcs.push(rawSrc);
-    if (uniqueImgSrcs.length >= maxImages) break;
-  }
-
-  for (let i = 0; i < uniqueImgSrcs.length; i += 4) {
-    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
-    const slice = uniqueImgSrcs.slice(i, i + 4);
-    const fetched = await Promise.allSettled(slice.map(async rawSrc => {
-      const absUrl = resolveUrl(rawSrc);
-      if (!absUrl || !/^https?:\/\//i.test(absUrl)) return null;
-      const r = await fetch(absUrl, { headers: { 'User-Agent': BROWSER_UA, Accept: 'image/*,*/*' }, signal: AbortSignal.timeout(4500) });
+      const r = await fetch(absUrl, {
+        headers: { 'User-Agent': BROWSER_UA, Referer: effectiveBase, Accept: accept },
+        signal: AbortSignal.timeout(4500)
+      });
       if (!r.ok) return null;
-      const ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      if (!ct.startsWith('image/')) return null;
       const cl = Number(r.headers.get('content-length') || 0);
-      if (cl > 900 * 1024) return null;
+      if (cl > maxAssetBytes) return null;
       const buf = Buffer.from(await r.arrayBuffer());
-      if (buf.length < 64 || buf.length > 900 * 1024) return null;
-      return { rawSrc, dataUri: `data:${ct};base64,${buf.toString('base64')}`, bytes: buf.length };
+      if (!buf.length || buf.length > maxAssetBytes || usedBytes + buf.length > maxTotalBytes) return null;
+      let ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!ct || ct === 'application/octet-stream') {
+        const imgCt = sniffImageMime(buf, '');
+        if (imgCt) ct = imgCt;
+        else if (/\.woff2(\?|$)/i.test(absUrl)) ct = 'font/woff2';
+        else if (/\.woff(\?|$)/i.test(absUrl)) ct = 'font/woff';
+        else if (/\.ttf(\?|$)/i.test(absUrl)) ct = 'font/ttf';
+        else ct = 'application/octet-stream';
+      }
+      return { dataUri: `data:${ct};base64,${buf.toString('base64')}`, bytes: buf.length, mime: ct };
+    } catch (e) { return null; }
+  };
+
+  const inlineCssUrls = async (cssText, cssBaseUrl, allowFontInline = true) => {
+    let txt = String(cssText || '');
+    const refs = [...txt.matchAll(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi)];
+    const done = new Set();
+    let count = 0;
+    for (const m of refs) {
+      if (count >= 16 || Date.now() > deadline || usedBytes >= maxTotalBytes) break;
+      const origRef = m[2];
+      if (!origRef || /^data:|#/i.test(origRef) || done.has(origRef)) continue;
+      done.add(origRef);
+      const abs = resolveUrl(origRef, cssBaseUrl);
+      if (!abs) continue;
+      const isFont = /\.(?:woff2?|ttf|eot|otf)(\?|$)/i.test(abs);
+      if (isFont && !allowFontInline) {
+        txt = txt.split(origRef).join(abs);
+        continue;
+      }
+      const res = await inlineAssetDataUri(abs, isFont ? 260 * 1024 : 380 * 1024);
+      if (res) {
+        usedBytes += res.bytes;
+        if (isFont) inlinedFonts++;
+        else inlinedImages++;
+        count++;
+        txt = txt.split(origRef).join(res.dataUri);
+      } else {
+        txt = txt.split(origRef).join(abs);
+      }
+    }
+    return txt;
+  };
+
+  // 1. הטמעת גיליונות CSS ו-Favicon מכל תגי <link> בכל סדר תכונות
+  const linkTags = [...out.matchAll(/<link\b[^>]*>/gi)];
+  const fetchedCssUrls = new Set();
+  for (const m of linkTags) {
+    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
+    const tag = m[0];
+    const attrs = parseTagAttributes(tag);
+    const rel = String(attrs.rel || '').toLowerCase();
+    const href = attrs.href || '';
+    if (!href || /^data:/i.test(href)) continue;
+
+    if (rel.includes('stylesheet') && inlinedCss < maxCss) {
+      const cssUrl = resolveUrl(href);
+      if (!cssUrl || !/^https?:\/\//i.test(cssUrl) || fetchedCssUrls.has(cssUrl)) continue;
+      fetchedCssUrls.add(cssUrl);
+      try {
+        const r = await fetch(cssUrl, { headers: { 'User-Agent': BROWSER_UA, Referer: effectiveBase }, signal: AbortSignal.timeout(4500) });
+        if (!r.ok) continue;
+        let cssTxt = (await r.text()).slice(0, 500 * 1024);
+        // תמיכה ברמת @import אחת
+        const impMatches = [...cssTxt.matchAll(/@import\s+(?:url\(\s*)?['"]([^'"]+)['"]\s*\)?\s*;/gi)].slice(0, 3);
+        for (const im of impMatches) {
+          const impUrl = resolveUrl(im[1], cssUrl);
+          if (!impUrl || fetchedCssUrls.has(impUrl)) continue;
+          fetchedCssUrls.add(impUrl);
+          try {
+            const ir = await fetch(impUrl, { headers: { 'User-Agent': BROWSER_UA, Referer: cssUrl }, signal: AbortSignal.timeout(3500) });
+            if (ir.ok) {
+              const itxt = await inlineCssUrls((await ir.text()).slice(0, 250 * 1024), impUrl, false);
+              cssTxt = cssTxt.replace(im[0], itxt);
+            }
+          } catch (e) {}
+        }
+        cssTxt = await inlineCssUrls(cssTxt, cssUrl, true);
+        if (cssTxt.length && usedBytes + cssTxt.length <= maxTotalBytes) {
+          usedBytes += cssTxt.length;
+          inlinedCss++;
+          const mediaAttr = attrs.media ? ` media="${escHtml(attrs.media)}"` : '';
+          out = out.replace(tag, `<style data-inlined-from="${escHtml(cssUrl)}"${mediaAttr}>\n${cssTxt}\n</style>`);
+        }
+      } catch (e) {}
+    } else if (/\bicon\b/i.test(rel) && !inlinedFavicon) {
+      const iconUrl = resolveUrl(href);
+      const res = await inlineAssetDataUri(iconUrl, 120 * 1024, 'image/*,*/*');
+      if (res) {
+        usedBytes += res.bytes;
+        inlinedFavicon++;
+        out = out.replace(tag, `<link rel="icon" type="${res.mime}" href="${res.dataUri}">`);
+      }
+    }
+  }
+
+  // הטמעת url(...) בתוך תגי <style> קיימים בדף
+  const styleBlocks = [...out.matchAll(/<style\b(?![^>]*data-inlined-from)[^>]*>([\s\S]*?)<\/style>/gi)].slice(0, 8);
+  for (const sb of styleBlocks) {
+    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
+    const updated = await inlineCssUrls(sb[1], effectiveBase, false);
+    if (updated !== sb[1]) {
+      out = out.replace(sb[0], sb[0].replace(sb[1], updated));
+    }
+  }
+
+  // 2. הטמעת תמונות (כולל data-src / data-original / lazy-load / srcset / <picture>) כ-Base64
+  const imgMatches = [...out.matchAll(/<img\b[^>]*>/gi)];
+  const candidates = [];
+  const urlMap = new Map();
+  for (const m of imgMatches) {
+    const tag = m[0];
+    const attrs = parseTagAttributes(tag);
+    let chosen = '';
+    for (const key of ['data-src', 'data-original', 'data-lazy-src', 'data-url', 'src']) {
+      const v = attrs[key];
+      if (!v) continue;
+      if (/^data:image\/svg|blank\.gif|spacer|1x1|placeholder/i.test(v)) continue;
+      if (/^data:/i.test(v)) { chosen = ''; break; }
+      chosen = v;
+      break;
+    }
+    if (!chosen && (attrs['data-srcset'] || attrs.srcset)) {
+      chosen = pickBestSrcFromSrcset(attrs['data-srcset'] || attrs.srcset);
+    }
+    const absUrl = chosen ? resolveUrl(chosen) : '';
+    if (!absUrl || !/^https?:\/\//i.test(absUrl)) continue;
+    if (!urlMap.has(absUrl)) {
+      if (urlMap.size >= maxImages) continue;
+      urlMap.set(absUrl, null);
+    }
+    candidates.push({ tag, absUrl });
+  }
+
+  const uniqueUrls = [...urlMap.keys()];
+  for (let i = 0; i < uniqueUrls.length; i += 5) {
+    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
+    const slice = uniqueUrls.slice(i, i + 5);
+    const fetched = await Promise.allSettled(slice.map(async absUrl => {
+      const r = await fetch(absUrl, {
+        headers: { 'User-Agent': BROWSER_UA, Referer: effectiveBase, Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!r.ok) return null;
+      const cl = Number(r.headers.get('content-length') || 0);
+      if (cl > 1200 * 1024) return null;
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length < 40 || buf.length > 1200 * 1024) return null;
+      const mime = sniffImageMime(buf, r.headers.get('content-type') || '');
+      if (!mime) return null;
+      return { absUrl, dataUri: `data:${mime};base64,${buf.toString('base64')}`, bytes: buf.length };
     }));
     for (const res of fetched) {
       if (res.status === 'fulfilled' && res.value && usedBytes + res.value.bytes <= maxTotalBytes) {
         usedBytes += res.value.bytes;
         inlinedImages++;
-        out = out.split(`"${res.value.rawSrc}"`).join(`"${res.value.dataUri}"`)
-                 .split(`'${res.value.rawSrc}'`).join(`'${res.value.dataUri}'`);
+        urlMap.set(res.value.absUrl, res.value.dataUri);
       }
     }
   }
 
-  return { html: out, inlinedImages, inlinedCss, inlinedBytes: usedBytes };
+  for (const { tag, absUrl } of candidates) {
+    const dataUri = urlMap.get(absUrl);
+    if (!dataUri) continue;
+    let newTag = tag
+      .replace(/\s+(?:data-src|data-original|data-lazy-src|data-url|srcset|data-srcset|loading)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    if (/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i.test(newTag)) {
+      newTag = newTag.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `src="${dataUri}"`);
+    } else {
+      newTag = newTag.replace(/^<img\b/i, `<img src="${dataUri}"`);
+    }
+    out = out.replace(tag, newTag);
+  }
+  // ניקוי תגי <source> בתוך <picture> שכבר הוטמעה בהם תמונה
+  out = out.replace(/<picture\b[^>]*>([\s\S]*?)<\/picture>/gi, (blk, inner) => {
+    if (!inner.includes('src="data:image/')) return blk;
+    return `<picture>${inner.replace(/<source\b[^>]*>/gi, '')}</picture>`;
+  });
+
+  // 3. הטמעת background-image ב-inline styles
+  const bgMatches = [...out.matchAll(/background(?:-image)?\s*:\s*url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi)].slice(0, 12);
+  for (const m of bgMatches) {
+    if (Date.now() > deadline || usedBytes >= maxTotalBytes) break;
+    const raw = m[2];
+    if (!raw || /^data:/i.test(raw)) continue;
+    const abs = resolveUrl(raw);
+    const res = await inlineAssetDataUri(abs, 450 * 1024, 'image/*,*/*');
+    if (res) {
+      usedBytes += res.bytes;
+      inlinedImages++;
+      out = out.replace(m[0], `background-image:url("${res.dataUri}")`);
+    }
+  }
+
+  // 4. המרת קישורי <a href> לכתובות לוקליות בתוך ZIP (אם מופו) או לכתובות מוחלטות
+  out = out.replace(/<a\b([^>]*)\bhref=(["'])([^"'#]+)\2/gi, (full, pre, q, href) => {
+    const rawHref = decodeEntities(href).trim();
+    if (!rawHref || /^(?:javascript:|mailto:|tel:|#)/i.test(rawHref)) return full;
+    const abs = resolveUrl(rawHref);
+    if (!abs) return full;
+    if (localPageMap && typeof localPageMap.get === 'function') {
+      const localTarget = localPageMap.get(abs) || localPageMap.get(abs.replace(/\/$/, ''));
+      if (localTarget) return `<a${pre}href="${escHtml(localTarget)}"`;
+    }
+    return `<a${pre}href="${escHtml(abs)}"`;
+  });
+
+  return { html: out, inlinedImages, inlinedCss, inlinedFonts, inlinedFavicon, inlinedBytes: usedBytes };
 }
 
 // חילוץ קישורים פנימיים מאותו דומיין מתוך עמוד HTML (לסורק האתר הרב-עמודי ל-ZIP)
@@ -434,7 +695,7 @@ function buildMediaAlbumIndexHtml({
       <p>${escHtml(subtitle || `${items.length} פריטים`)} ${stampHe ? `• ${escHtml(stampHe)}` : ''} • נוצר ע"י נחום AI</p>
     </header>
     <section class="grid">${cards}</section>
-    <footer class="ftr">אינדקס אלבום מסודר • נחום AI v7.0.0</footer>
+    <footer class="ftr">אינדקס אלבום מסודר • נחום AI v8.0.0</footer>
   </div>
 </body>
 </html>`;
@@ -444,6 +705,7 @@ module.exports = {
   extractSocialVideoMeta,
   searchSocialPlatformVideos,
   extractAudioFromMediaFile,
+  fetchHtmlDocumentSmart,
   inlineHtmlAssetsBase64,
   extractInternalPageLinks,
   buildMediaAlbumIndexHtml
